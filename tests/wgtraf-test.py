@@ -16,6 +16,7 @@ import importlib.util
 import io
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -85,14 +86,14 @@ class System:
 
 def wg(*argv):
     """Run a wgtraf command line: (exit status, what it printed, what it wrote to stderr)."""
-    out, err = [], io.StringIO()
+    out, printed, err = [], io.StringIO(), io.StringIO()
     wt.emit = out.append
-    with contextlib.redirect_stderr(err):
+    with contextlib.redirect_stderr(err), contextlib.redirect_stdout(printed):
         try:
             rc = wt.main(list(argv))
         except SystemExit as e:
             rc = e.code
-    return rc, "\n".join(str(x) for x in out), err.getvalue().strip()
+    return rc, "\n".join([str(x) for x in out] + printed.getvalue().splitlines()), err.getvalue().strip()
 
 
 def read(path):
@@ -557,6 +558,8 @@ F = [
           peer(PB, "203.0.113.9:51820", "10.8.0.3/32", T0 + 2, 1500, 500, "25", "c2VjcmV0"),
           peer(E, "(none)", "10.8.0.9/32", 0, 0, 0)),
 ]
+REPLAY = os.path.join(TMP, "replay.txt")
+write(REPLAY, "".join("@ %d\n%s" % (T0 + i, f) for i, f in enumerate(F)))
 parsed = wt.parse_dump(F[0])
 check("dump: tunnels and peers are read, and the private and preshared keys are not kept",
       (["wg0"], 51820, 3, False, True),
@@ -632,6 +635,116 @@ mon.reset()
 check("monitor: reset clears the session figures, not the tunnels' own counters", (0, 0, 0.0, 10),
       (mon.srx, al.srx, mon.peak_rx, al.rx))
 
+# -------------------------------------------------------------------- alerts
+
+check("alert rate: bits a second and the seconds it must last",
+      [(6250000.0, 10.0), (62500.0, 30.0), (125000000.0, 5.0)],
+      [wt.parse_rate(x) for x in ("50M", "500k:30", "1Gbit/s:5")])
+for bad in ("fast", "0", "50X", ""):
+    try:
+        got = wt.parse_rate(bad)
+    except wt.Fail:
+        got = "refused"
+    check("alert rate: %r is refused" % bad, "refused", got)
+
+
+def busy(rx, key=PA):
+    return wt.parse_dump(frame(iface(), peer(key, "198.51.100.7:40000", "10.8.0.2/32", T0 - 10, rx, 0)))
+
+
+mon = wt.Monitor()
+mon.limit = (100000, 2)             # 800 kb/s for two seconds
+for i, rx in enumerate((0, 125000, 250000, 375000, 500000, 500000, 500000)):
+    mon.update(busy(rx), cache.load(), T0 + i)
+check("alert rate: an event once a peer has stayed above it long enough, and one when it ends",
+      [(T0 + 3, "alice", "rate", "at 1.0 Mb/s, above 800.0 kb/s for 2s"),
+       (T0 + 5, "alice", "rate-ok", "back under 800.0 kb/s")],
+      [(e[0], e[2], e[3], e[4]) for e in mon.events])
+check("events: each carries the peer's public key, and is handed out once", ([PA, PA], []),
+      ([e[5] for e in mon.take()], mon.take()))
+mon = wt.Monitor()
+mon.limit = (100000, 2)
+for i, rx in enumerate((0, 125000, 250000, 250000, 375000, 500000)):
+    mon.update(busy(rx), cache.load(), T0 + i)
+check("alert rate: a burst shorter than that is not reported", [], list(mon.events))
+
+
+class Log:
+    LOG_WARNING, LOG_NOTICE = 4, 5
+
+    def __init__(self):
+        self.lines = []
+
+    def syslog(self, priority, text):
+        self.lines.append((priority, text))
+
+
+EVS = [(T0, "wg0", "bob", "down", "no handshake for 3m 20s", PB),
+       (T0 + 1, "wg0", "alice", "rekey", "new handshake", PA),
+       (T0 + 2, "wg0", "", "tun-up", "tunnel is up", "")]
+n = wt.Notifier()
+n.log = Log()
+n.handle(EVS)
+check("syslog: trouble is a warning, the rest a notice, and routine rekeys are left out",
+      [(4, "wg0 bob down: no handshake for 3m 20s"), (5, "wg0 tun-up: tunnel is up")], n.log.lines)
+HOOK = os.path.join(TMP, "hook.py")
+HOOKED = os.path.join(TMP, "hooked")
+os.mkdir(HOOKED)
+write(HOOK, "import os, sys\ne = os.environ\n"
+            "with open(os.path.join(sys.argv[1], e['WGTRAF_TIME'] + e['WGTRAF_EVENT']), 'w') as f:\n"
+            "    f.write('|'.join(e['WGTRAF_' + k] for k in ('EVENT', 'TUNNEL', 'PEER', 'KEY', 'TEXT', 'TIME')))\n")
+
+
+def hooked():
+    """What the hook was told, one line per run, oldest event first; and forget it."""
+    out = []
+    for name in sorted(os.listdir(HOOKED)):
+        out.append(read(os.path.join(HOOKED, name)))
+        os.unlink(os.path.join(HOOKED, name))
+    return out
+
+
+q = shlex.quote
+PY = sys.executable.replace("\\", "/")
+HOOK_CMD = "%s %s %s" % (q(PY), q(HOOK.replace("\\", "/")), q(HOOKED.replace("\\", "/")))
+n = wt.Notifier(HOOK_CMD, kinds=wt.EVENT_KINDS)
+n.handle(EVS)
+n.close()
+check("hook: the command runs once per event with the details in its environment",
+      ["down|wg0|bob|%s|no handshake for 3m 20s|%d" % (PB, T0), "rekey|wg0|alice|%s|new handshake|%d" % (PA, T0 + 1),
+       "tun-up|wg0|||tunnel is up|%d" % (T0 + 2)], hooked())
+check("hook: all ran and none failed", (3, 0, 0), (n.started, n.failed, n.dropped))
+n = wt.Notifier("%s -c %s" % (q(PY), q("import time; time.sleep(30)")), kinds=wt.EVENT_KINDS)
+n.handle([EVS[0]] * 250)
+check("hook: at most four at once, a bounded queue, the rest dropped and counted", (4, 196, 50),
+      (len(n.running), len(n.queue), n.dropped))
+n.queue.clear()
+n.TIMEOUT = 0.2
+import time     # noqa: E402
+time.sleep(0.4)
+n.tick()
+check("hook: a command that runs too long is killed and counted as failed", (0, 4), (len(n.running), n.failed))
+n = wt.Notifier("/nonexistent/wgtraf-hook")
+n.handle([EVS[0]])
+check("hook: a command that cannot be started is counted, not fatal", (1, 0), (n.failed, len(n.running)))
+check("notify: the default leaves out the routine events; 'all' and lists are accepted",
+      (False, True, ("up", "down")), ("rekey" in wt.parse_kinds(None), "rekey" in wt.parse_kinds("all"),
+                                      wt.parse_kinds("up, down")))
+rc, out, err = wg("watch", "--replay", REPLAY, "--dir", M)
+check("watch: one line per event", (0, ["wg0 alice rekey new handshake",
+                                        "wg0 alice roam 198.51.100.7:40000 -> 198.51.100.99:41000",
+                                        "wg0 bob up handshake from 203.0.113.9:51820"]),
+      (rc, [x.split(" ", 2)[2] for x in out.splitlines()]))
+rc, out, err = wg("watch", "--replay", REPLAY, "--dir", M, "--quiet", "--on-event", HOOK_CMD)
+check("watch --quiet --on-event: nothing printed, the command told of what matters",
+      (0, "", ["roam", "up"]), (rc, out, sorted(x.split("|")[0] for x in hooked())))
+rc, out, err = wg("watch", "--replay", REPLAY, "--dir", M, "--on-event", HOOK_CMD, "--notify", "nonsense")
+check("watch --notify: an unknown event is refused", (1, True), (rc, "is not an event" in err))
+rc, out, err = wg("watch", "--replay", REPLAY, "--dir", M, "--notify", "up")
+check("watch --notify: needs somewhere to send them", (1, True), (rc, "needs --on-event or --syslog" in err))
+rc, out, err = wg("watch", "--replay", REPLAY, "--dir", M, "--alert-rate", "quick")
+check("watch --alert-rate: a bad rate is refused", (1, True), (rc, "is not a rate" in err))
+
 # ---------------------------------------------------------- screens, as text
 
 mon = wt.Monitor()
@@ -690,8 +803,6 @@ if have_screen:
     import select
     import struct
     import termios
-    REPLAY = os.path.join(TMP, "replay.txt")
-    write(REPLAY, "".join("@ %d\n%s" % (T0 + i, f) for i, f in enumerate(F)))
 
     def screen(extra, cols=80, lines=24):
         master, slave = pty.openpty()

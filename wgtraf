@@ -19,6 +19,7 @@ r reset the session counters, F2 (or w) save the screen to a text file.
 
 Commands (wgtraf COMMAND --help for each):
   monitor                      the display (the default)
+  watch                        no display: events to stdout, syslog or a command
   status, top                  the same figures as text or JSON
   list, check                  tunnels configured here; problems in them
   add, remove, set, import     a tunnel
@@ -41,13 +42,15 @@ import ipaddress
 import json
 import os
 import re
+import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import time
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 RELEASED = "2026-12-16"
 
 DEFAULT_DIR = "/etc/wireguard"
@@ -73,7 +76,11 @@ F2_SEQUENCES = ("OQ", "[12~", "[[B", "[2Q")
 STATE_TAG = {"up": "ok", "down": "err", "idle": "body", "never": "body", "susp": "warn", "off": "resp"}
 EVENT_TAG = {"up": "ok", "tun-up": "ok", "resume": "ok", "down": "err", "tun-dn": "err",
              "removed": "warn", "susp": "warn", "roam": "resp", "rekey": "body", "idle": "body",
-             "added": "resp"}
+             "added": "resp", "rate": "err", "rate-ok": "ok"}
+EVENT_KINDS = ("tun-up", "tun-dn", "up", "down", "idle", "rekey", "roam", "added", "removed", "susp",
+               "resume", "rate", "rate-ok")
+NOTIFY_DEFAULT = tuple(k for k in EVENT_KINDS if k not in ("rekey", "idle"))    # those two are routine
+URGENT = ("tun-dn", "down", "rate")
 
 DRY = False
 
@@ -907,6 +914,8 @@ class PeerStat:
         self.rx_rate = self.tx_rate = 0.0
         self.srx = self.stx = 0             # bytes seen since the monitor started (or was reset)
         self.state = "off"
+        self.over = None                    # since when it has been above the alert rate
+        self.alert = False
         self.hist = collections.deque(maxlen=HIST)
 
     @property
@@ -950,8 +959,10 @@ class Monitor:
 
     def __init__(self, only=None):
         self.only = only
+        self.limit = None                   # (bytes a second, seconds): the alert rate
         self.tunnels = {}
         self.events = collections.deque(maxlen=2000)
+        self.fresh = collections.deque(maxlen=2000)     # events nobody has taken yet
         self.hist = collections.deque(maxlen=HIST)
         self.started = self.last = None
         self.error = None
@@ -972,7 +983,32 @@ class Monitor:
                 p.hist.clear()
 
     def event(self, ts, iface, who, kind, text):
-        self.events.append((ts, iface, who, kind, text))
+        """Record an event. who: a peer, or "" for the tunnel itself."""
+        ev = (ts, iface, getattr(who, "label", who), kind, text, getattr(who, "key", ""))
+        self.events.append(ev)
+        self.fresh.append(ev)
+
+    def take(self):
+        """The events since the last call."""
+        out = list(self.fresh)
+        self.fresh.clear()
+        return out
+
+    def watch_rate(self, name, p, now):
+        """The 'rate' event: a peer at or above the alert rate for the time asked, and its end."""
+        rate, hold = self.limit
+        both = p.rx_rate + p.tx_rate
+        if both >= rate:
+            if p.over is None:
+                p.over = now
+            if not p.alert and now - p.over >= hold:
+                p.alert = True
+                self.event(now, name, p, "rate", "at %s, above %s for %s"
+                           % (fmt_rate(both), fmt_rate(rate), fmt_age(now - p.over)))
+        else:
+            if p.alert:
+                self.event(now, name, p, "rate-ok", "back under %s" % fmt_rate(rate))
+            p.over, p.alert = None, False
 
     def update(self, dump, confs, now):
         first = self.last is None
@@ -1034,23 +1070,25 @@ class Monitor:
                 p.hist.append((p.rx_rate, p.tx_rate))
                 if not was_live:
                     if was_up:
-                        self.event(now, name, p.label, "resume" if was_susp else "added",
+                        self.event(now, name, p, "resume" if was_susp else "added",
                                    "back in the tunnel" if was_susp else "peer added")
                     continue
                 if p.handshake and p.handshake != prev_hs:
                     if prev_state != "up":
-                        self.event(now, name, p.label, "up",
+                        self.event(now, name, p, "up",
                                    "handshake" + (" from " + p.endpoint if p.endpoint else ""))
                     else:
-                        self.event(now, name, p.label, "rekey", "new handshake")
+                        self.event(now, name, p, "rekey", "new handshake")
                 elif prev_state == "up" and p.state != "up":
-                    self.event(now, name, p.label, p.state, "no handshake for " + fmt_age(now - p.handshake))
+                    self.event(now, name, p, p.state, "no handshake for " + fmt_age(now - p.handshake))
                 if prev_ep and p.endpoint and prev_ep != p.endpoint:
-                    self.event(now, name, p.label, "roam", "%s -> %s" % (prev_ep, p.endpoint))
+                    self.event(now, name, p, "roam", "%s -> %s" % (prev_ep, p.endpoint))
+                if self.limit:
+                    self.watch_rate(name, p, now)
             for key in [k for k in t.peers if k not in seen and k not in known]:
                 p = t.peers.pop(key)
                 if p.live and t.up and not first:
-                    self.event(now, name, p.label, "removed", "peer removed")
+                    self.event(now, name, p, "removed", "peer removed")
             for key, s in known.items():
                 if key in seen:
                     continue
@@ -1059,10 +1097,11 @@ class Monitor:
                     p = t.peers[key] = PeerStat(name, key)
                 p.name = s.name
                 if p.live and t.up and not first:
-                    self.event(now, name, p.label, "susp" if s.suspended else "removed",
+                    self.event(now, name, p, "susp" if s.suspended else "removed",
                                "suspended" if s.suspended else "out of the running tunnel")
                 p.live, p.suspended = False, s.suspended
                 p.rx_rate = p.tx_rate = 0.0
+                p.over, p.alert = None, False
                 p.allowed = ", ".join(s.values("AllowedIPs"))
                 p.endpoint = s.get("Endpoint") or ""
                 p.state = peer_state(p, now)
@@ -1257,7 +1296,7 @@ def detail_lines(p, now, width, height):
 
 def event_lines(events, width):
     out = []
-    for ts, iface, who, kind, text in events:
+    for ts, iface, who, kind, text, _ in events:
         line = "%s  %s %s %-7s %s" % (time.strftime("%H:%M:%S", time.localtime(ts)), cell(iface, 8),
                                       cell(who or "-", 14), kind, text)
         out.append((line.ljust(width)[:width], EVENT_TAG.get(kind, "body")))
@@ -1265,9 +1304,131 @@ def event_lines(events, width):
 
 
 def event_text(ev):
-    ts, iface, who, kind, text = ev
+    ts, iface, who, kind, text, _ = ev
     return "%s %s %s %s %s" % (time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts)), iface, who or "-",
                                 kind, text)
+
+
+# -------------------------------------------------------------------- alerts
+
+def parse_rate(text):
+    """--alert-rate: '50M' or '50M:30' as (bytes a second, seconds held). Bits a second, k, M or G."""
+    m = re.match(r"^(\d+(?:\.\d+)?)([kmg]?)(?:b(?:it)?(?:/s)?)?(?::(\d+(?:\.\d+)?))?$", (text or "").strip(), re.I)
+    if not m or not float(m.group(1)):
+        raise Fail("--alert-rate: %r is not a rate like 50M or 50M:30 (bits a second, then seconds)" % text)
+    bits = float(m.group(1)) * {"": 1, "k": 1e3, "m": 1e6, "g": 1e9}[m.group(2).lower()]
+    return bits / 8, float(m.group(3)) if m.group(3) else 10.0
+
+
+def parse_kinds(text):
+    """--notify: which events to pass on."""
+    if not text:
+        return NOTIFY_DEFAULT
+    if text.strip().lower() == "all":
+        return EVENT_KINDS
+    kinds = split_list(text)
+    for k in kinds:
+        if k not in EVENT_KINDS:
+            raise Fail("--notify: %r is not an event (%s, or 'all')" % (k, ", ".join(EVENT_KINDS)))
+    return tuple(kinds)
+
+
+class Notifier:
+    """Passes events on: to syslog, and to a command run once per event, without a shell, with the
+    details in WGTRAF_* environment variables. A slow command never holds up the monitor."""
+    MAX_RUNNING, MAX_QUEUE, TIMEOUT = 4, 200, 30.0
+
+    def __init__(self, cmd=None, use_syslog=False, kinds=None):
+        self.argv = shlex.split(cmd) if cmd else None
+        if cmd and not self.argv:
+            raise Fail("--on-event: no command given")
+        self.kinds = frozenset(kinds or NOTIFY_DEFAULT)
+        self.queue, self.running = collections.deque(), []
+        self.dropped = self.failed = self.started = 0
+        self.log = None
+        if use_syslog:
+            try:
+                import syslog
+            except ImportError:
+                raise Fail("--syslog: this system has no syslog")
+            syslog.openlog("wgtraf", syslog.LOG_PID, syslog.LOG_DAEMON)
+            self.log = syslog
+
+    @staticmethod
+    def line(ev):
+        _, iface, who, kind, text, _ = ev
+        return "%s%s %s: %s" % (iface, " " + who if who else "", kind, text)
+
+    @staticmethod
+    def env(ev):
+        ts, iface, who, kind, text, key = ev
+        return dict(os.environ, WGTRAF_EVENT=kind, WGTRAF_TUNNEL=iface, WGTRAF_PEER=who, WGTRAF_KEY=key,
+                    WGTRAF_TEXT=text, WGTRAF_TIME=str(int(ts)))
+
+    def handle(self, events):
+        for ev in events:
+            if ev[3] not in self.kinds:
+                continue
+            if self.log:
+                self.log.syslog(self.log.LOG_WARNING if ev[3] in URGENT else self.log.LOG_NOTICE, self.line(ev))
+            if self.argv:
+                if len(self.queue) >= self.MAX_QUEUE:
+                    self.dropped += 1
+                else:
+                    self.queue.append(ev)
+        self.tick()
+
+    def tick(self):
+        now, keep = time.monotonic(), []
+        for p, since in self.running:
+            rc = p.poll()
+            if rc is None and now - since > self.TIMEOUT:
+                p.kill()
+                p.wait()
+                rc = -1
+            if rc is None:
+                keep.append((p, since))
+            elif rc:
+                self.failed += 1
+        self.running = keep
+        while self.queue and len(self.running) < self.MAX_RUNNING:
+            ev = self.queue.popleft()
+            try:
+                p = subprocess.Popen(self.argv, env=self.env(ev), stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except OSError:
+                self.failed += 1
+                continue
+            self.started += 1
+            self.running.append((p, now))
+
+    def close(self, wait=10.0):
+        """Let what is queued and running finish, for a while."""
+        until = time.monotonic() + wait
+        while (self.queue or self.running) and time.monotonic() < until:
+            self.tick()
+            time.sleep(0.05)
+        for p, _ in self.running:
+            p.kill()
+            p.wait()
+        self.running = []
+
+
+def make_notifier(a):
+    kinds = parse_kinds(a.notify)
+    if not (a.on_event or a.syslog):
+        if a.notify:
+            raise Fail("--notify needs --on-event or --syslog to pass the events to")
+        return None
+    return Notifier(a.on_event, a.syslog, kinds)
+
+
+class Stop(Exception):
+    """Asked to end (SIGTERM)."""
+
+
+def _stop(*_):
+    raise Stop()
 
 
 # ------------------------------------------------------------------- display
@@ -1469,7 +1630,8 @@ class Display:
             right = "up %s  %s " % (fmt_dur(time.time() - (self.mon.started or time.time())),
                                     time.strftime("%H:%M:%S"))
         self.put(0, 0, (left + " " * w)[:w - len(right)] + right, self.a["bar"])
-        note = self.mon.error or ("PAUSED" if self.paused else "")
+        over = sum(1 for t in self.mon.tunnels.values() for p in t.peers.values() if p.alert)
+        note = self.mon.error or ("PAUSED" if self.paused else "%d OVER THE ALERT RATE" % over if over else "")
         if note and len(left) + 6 < w - len(right):
             self.put(0, len(left) + 2, (" %s " % note)[:w - len(right) - len(left) - 3],
                      self.a["err"] | self.c.A_REVERSE)
@@ -1696,13 +1858,15 @@ def read_escape(scr):
     return "F2" if seq in F2_SEQUENCES else "esc" if not seq else None
 
 
-def run_ui(scr, args, mon, cache, frames):
+def run_ui(scr, args, mon, cache, frames, notifier=None):
     import curses
     disp = Display(scr, mon, args, readonly=frames is not None)
     if frames is not None:
         confs = cache.load()
         for ts, text in frames:
             mon.update(parse_dump(text), confs, ts)
+        if notifier:
+            notifier.handle(mon.take())
     scr.timeout(100)
     started, next_poll, next_draw = time.time(), 0.0, 0.0
     typed = list(args.keys or "")
@@ -1715,6 +1879,10 @@ def run_ui(scr, args, mon, cache, frames):
             except Fail as e:
                 mon.error = str(e)
             disp.want_poll, disp.dirty, next_poll = False, True, now + args.interval
+            if notifier:
+                notifier.handle(mon.take())
+        if notifier:
+            notifier.tick()
         if disp.dirty or now >= next_draw:
             disp.draw()
             next_draw = now + 1.0
@@ -1737,11 +1905,15 @@ def run_ui(scr, args, mon, cache, frames):
             return
 
 
-def run_dump(args, mon, cache, frames):
-    """--dump: one line per event instead of the display."""
+def run_dump(args, mon, cache, frames, notifier=None, quiet=False):
+    """No display: one line per event on stdout, and whatever the notifier does with them."""
     def flush():
-        while mon.events:
-            print(event_text(mon.events.popleft()), flush=True)
+        events = mon.take()
+        if not quiet:
+            for ev in events:
+                print(event_text(ev), flush=True)
+        if notifier:
+            notifier.handle(events)
 
     if frames is not None:
         confs = cache.load()
@@ -1749,10 +1921,17 @@ def run_dump(args, mon, cache, frames):
             mon.update(parse_dump(text), confs, ts)
             flush()
         return 0
-    while True:
-        mon.update(parse_dump(live_dump()), cache.load(), time.time())
-        flush()
-        time.sleep(args.interval)
+    try:
+        signal.signal(signal.SIGTERM, _stop)
+    except (ValueError, OSError):
+        pass
+    try:
+        while True:
+            mon.update(parse_dump(live_dump()), cache.load(), time.time())
+            flush()
+            time.sleep(args.interval)
+    except Stop:
+        return 0
 
 
 # ------------------------------------------------------------------ commands
@@ -1766,8 +1945,14 @@ def cmd_monitor(a):
     else:
         live_dump()         # fail here, in plain text, rather than behind the display
     mon, cache = Monitor(a.interface), ConfCache(a.dir)
+    mon.limit = parse_rate(a.alert_rate) if a.alert_rate else None
+    notifier = make_notifier(a)
     if a.dump:
-        return run_dump(a, mon, cache, frames)
+        try:
+            return run_dump(a, mon, cache, frames, notifier, getattr(a, "quiet", False))
+        finally:
+            if notifier:
+                notifier.close()
     if not os.path.isdir(a.save_dir):
         raise Fail("--save-dir %s is not a directory" % a.save_dir)
     try:
@@ -1777,8 +1962,17 @@ def cmd_monitor(a):
         raise Fail("the display needs Python's curses module, which this system lacks; "
                    "'wgtraf status' and 'wgtraf top' work without it")
     locale.setlocale(locale.LC_ALL, "")
-    curses.wrapper(run_ui, a, mon, cache, frames)
+    try:
+        curses.wrapper(run_ui, a, mon, cache, frames, notifier)
+    finally:
+        if notifier:
+            notifier.close()
     return 0
+
+
+def cmd_watch(a):
+    a.dump, a.save_dir = True, "."
+    return cmd_monitor(a)
 
 
 def sample(a):
@@ -2311,6 +2505,18 @@ def build_parser():
         sp.set_defaults(fn=fn)
         return sp
 
+    def alerting(sp):
+        sp.add_argument("--on-event", metavar="CMD",
+                        help="run CMD, without a shell, once per event; the details are in WGTRAF_EVENT, "
+                             "WGTRAF_TUNNEL, WGTRAF_PEER, WGTRAF_KEY, WGTRAF_TEXT and WGTRAF_TIME")
+        sp.add_argument("--syslog", action="store_true", help="log events to syslog")
+        sp.add_argument("--notify", metavar="EVENTS",
+                        help="which events go to --on-event and --syslog: a comma list, or 'all' "
+                             "(default: all but rekey and idle)")
+        sp.add_argument("--alert-rate", metavar="RATE[:SECONDS]",
+                        help="add a 'rate' event when a peer stays at or above RATE (bits a second: "
+                             "500k, 50M, 1G) for SECONDS (default 10), and 'rate-ok' when it ends")
+
     def sampling(sp, seconds):
         sp.add_argument("-i", "--interface", metavar="TUNNEL", help="only this tunnel")
         sp.add_argument("-s", "--seconds", type=float, default=seconds,
@@ -2332,6 +2538,15 @@ def build_parser():
     sp.add_argument("--snapshot", metavar="FILE", help=argparse.SUPPRESS)       # test aid: save the screen
     sp.add_argument("--snapshot-after", type=float, default=0.0, help=argparse.SUPPRESS)
     sp.add_argument("--keys", help=argparse.SUPPRESS)                           # test aid: type these first
+    alerting(sp)
+
+    sp = cmd(sub, "watch", cmd_watch, "no display: print one line per event, and pass events to syslog "
+                                      "or a command; made to run as a service")
+    sp.add_argument("-i", "--interface", metavar="TUNNEL", help="only this tunnel")
+    sp.add_argument("--interval", type=float, default=1.0, help="seconds between samples (default 1)")
+    sp.add_argument("-q", "--quiet", action="store_true", help="print nothing: only notify")
+    sp.add_argument("--replay", metavar="FILE", help="read a recording instead of the running tunnels")
+    alerting(sp)
 
     sp = cmd(sub, "status", cmd_status, "tunnels and peers with their state and throughput, as text")
     sampling(sp, 1.0)

@@ -13,7 +13,7 @@ Python 3 standard library only.
   tunnel.
 
 ```
- wgtraf 0.1.0  WireGuard tunnels                                                   replay  10:14:50
+ wgtraf 0.2.0  WireGuard tunnels                                                   replay  10:14:50
 ┌─ Overall flow ───────────────────────────────────────────────────────────────────────────────────┐
 │Rx now               31.9 Mb/s   Rx history, full scale 44.2 Mb/s                                 │
 │Tx now               14.0 Mb/s      ## ###   ##       #     # #   #  #  #     ####      #    #  # │
@@ -86,6 +86,7 @@ when the peer is removed or suspended, as wg-quick would do at start.
 | Command | What it does |
 | --- | --- |
 | `wgtraf` or `wgtraf monitor` | The display. `--page traffic` starts on the traffic page. |
+| `wgtraf watch` | No display: one line per event, and events to syslog or a command. |
 | `wgtraf status` | Tunnels and peers with state and throughput, as text; `--json`. |
 | `wgtraf top` | The top users, as text; `--sort rate\|session\|total\|handshake`, `--json`. |
 | `wgtraf list` | The tunnels configured here: state, boot, port, address, peers. |
@@ -139,8 +140,31 @@ suspended. `off`: in the file but not in a running tunnel.
 
 **Events.** `up`, `rekey` (the two-minute handshake of a busy peer), `idle`,
 `down`, `roam` (the endpoint changed), `added`, `removed`, `susp`, `resume`,
-`tun-up`, `tun-dn`. `wgtraf monitor --dump` prints them one per line instead
-of the display, for a log.
+`tun-up`, `tun-dn`, and with `--alert-rate`, `rate` and `rate-ok`.
+
+## Alerts, and running as a service
+
+`wgtraf watch` is the monitor without the display: it prints one line per
+event and can pass them on.
+
+```sh
+wgtraf watch --syslog                               # to syslog (trouble as warnings)
+wgtraf watch --quiet --on-event /usr/local/bin/tell-me
+wgtraf watch --alert-rate 50M:30 --on-event ...     # a peer above 50 Mb/s for 30 s
+```
+
+- `--on-event CMD` runs the command once per event, without a shell, with
+  `WGTRAF_EVENT`, `WGTRAF_TUNNEL`, `WGTRAF_PEER`, `WGTRAF_KEY` (the peer's
+  public key), `WGTRAF_TEXT` and `WGTRAF_TIME` in its environment. At most
+  four run at once; one that takes over 30 seconds is stopped.
+- `--notify EVENTS` chooses which events are passed on (a comma list, or
+  `all`). By default everything but `rekey` and `idle`, which are routine.
+- `--alert-rate RATE[:SECONDS]` adds a `rate` event when one peer stays at or
+  above the rate (bits a second: `500k`, `50M`, `1G`) for that long (default
+  10 seconds), and `rate-ok` when it ends.
+
+The display takes the same four options. A unit file for systemd is in
+[contrib/wgtraf-watch.service](contrib/wgtraf-watch.service).
 
 ## Suspending
 

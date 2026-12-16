@@ -1,0 +1,17 @@
+# Events from every WireGuard tunnel to syslog, all day.
+#   install -m 644 contrib/wgtraf-watch.service /etc/systemd/system/
+#   systemctl enable --now wgtraf-watch
+# Add --on-event /path/to/command to be told as well, and --alert-rate 50M:30
+# for an event when one peer stays above 50 Mb/s for half a minute.
+[Unit]
+Description=wgtraf: WireGuard tunnel events
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/wgtraf watch --quiet --syslog
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

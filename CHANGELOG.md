@@ -6,6 +6,21 @@ All notable changes to wgtraf. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-16
+
+### Added
+- **`wgtraf watch`:** the monitor without the display, made to run as a
+  service: one line per event on stdout (`--quiet` for none).
+- **`--on-event CMD`** runs a command once per event, without a shell, with
+  the details in `WGTRAF_*` environment variables; **`--syslog`** logs them.
+  `--notify` chooses the events (default: all but `rekey` and `idle`).
+- **`--alert-rate RATE[:SECONDS]`:** `rate` and `rate-ok` events when a peer
+  stays at or above a rate; the display's title bar counts the peers over it.
+- `contrib/wgtraf-watch.service`, a systemd unit.
+
+### Changed
+- Events carry the peer's public key.
+
 ## [0.1.0] - 2026-12-16
 
 First version.

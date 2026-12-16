@@ -79,6 +79,15 @@ keys can impersonate them.
   monitor does not report every existing peer as new.
 - A tunnel coming up or going down is one event, not one per peer.
 
+## Alerts
+
+`Notifier` is dnstraf's, cut down: syslog, and a command run once per event
+with no shell and the details in the environment (nothing from a peer ever
+reaches a command line). Commands run in the background, four at a time, with
+a bounded queue and a timeout, so a hook that hangs cannot stall the monitor.
+The monitor keeps two lists of events: `events` for the screen, and `fresh`,
+which `take()` empties, for whoever passes them on.
+
 ## The display
 
 - Each screen is built as plain text rows by functions that know nothing of
