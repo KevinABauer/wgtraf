@@ -6,6 +6,23 @@ All notable changes to wgtraf. The format follows
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-16
+
+### Added
+- **Expiry:** `peer add --expires WHEN` and `peer set --expires WHEN|none`.
+  A peer whose date has passed is suspended (kept in the file), and `resume`
+  refuses it until it has a new date.
+- **Timed suspension:** `suspend TUNNEL [PEER] --for WHEN` brings the peer or
+  tunnel back by itself. In the display, `x` and `X` offer an hour (`h`) and a
+  day (`d`) besides "until resumed" (`y`).
+- **`wgtraf due`** does what has come due; `--list` shows the schedule. It is
+  run by the timer in `contrib/`, by `wgtraf watch`, and by the display while
+  it is open.
+- `peer list` shows the expiry date and why a peer is suspended; so does the
+  detail page.
+- A lock on the directory while a file is changed, so that the timer, the
+  display and a command never write over each other.
+
 ## [0.2.0] - 2026-12-16
 
 ### Added

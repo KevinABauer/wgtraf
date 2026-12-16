@@ -13,7 +13,7 @@ Python 3 standard library only.
   tunnel.
 
 ```
- wgtraf 0.2.0  WireGuard tunnels                                                   replay  10:14:50
+ wgtraf 0.3.0  WireGuard tunnels                                                   replay  10:14:50
 ┌─ Overall flow ───────────────────────────────────────────────────────────────────────────────────┐
 │Rx now               31.9 Mb/s   Rx history, full scale 44.2 Mb/s                                 │
 │Tx now               14.0 Mb/s      ## ###   ##       #     # #   #  #  #     ####      #    #  # │
@@ -97,8 +97,9 @@ when the peer is removed or suspended, as wg-quick would do at start.
 | `wgtraf remove TUNNEL` | Take it down and set its file aside as `TUNNEL.conf.removed-DATE`. `--purge` deletes it. |
 | `wgtraf up\|down\|restart TUNNEL` | Now. |
 | `wgtraf enable\|disable TUNNEL` | At boot (systemd's `wg-quick@`). |
-| `wgtraf suspend TUNNEL [PEER]` | Suspend a tunnel, or one peer of it. |
+| `wgtraf suspend TUNNEL [PEER]` | Suspend a tunnel, or one peer of it. `--for 2h` brings it back by itself. |
 | `wgtraf resume TUNNEL [PEER]` | Bring it back. |
+| `wgtraf due` | Suspend peers whose expiry date has passed, end timed suspensions. `--list` shows the schedule. |
 | `wgtraf peer add\|remove\|set\|list TUNNEL ...` | The peers of a tunnel. |
 
 Every command takes `--dir DIR` (default `/etc/wireguard`, or `$WGTRAF_DIR`)
@@ -124,7 +125,8 @@ A peer is named by its name, its public key, or the start of its public key.
 | F2 or `w` | Save the screen to a text file in `--save-dir` |
 | `q` | Quit |
 
-`x` and `X` always ask first, naming the peer or tunnel. While the cursor is
+`x` and `X` always ask first, naming the peer or tunnel: `y` suspends until
+resumed, `h` for an hour, `d` for a day. While the cursor is
 on the first row it stays there, on whoever is first now; once moved it stays
 on that peer as the list reorders.
 
@@ -178,6 +180,31 @@ The display takes the same four options. A unit file for systemd is in
   back and restores the boot setting.
 
 Do not suspend the tunnel you are logged in through.
+
+## Expiry and timed suspension
+
+```sh
+wgtraf peer add wg0 contractor --expires 30d       # or a date: --expires 2027-01-31
+wgtraf peer set wg0 contractor --expires 2027-03-01
+wgtraf suspend wg0 alice-laptop --for 2h           # back by itself in two hours
+wgtraf suspend wg1 --for '2027-01-31 06:00'        # a whole tunnel, until a date
+wgtraf due --list                                  # what is scheduled
+```
+
+Times are `90m`, `12h`, `30d`, `4w` from now, or a date in local time. They are
+kept in the file as `# Expires = ...` and `# Resume = ...` comments (in UTC).
+Nothing happens at that moment by itself: `wgtraf due` does what has come due,
+so something has to run it. Any one of these will do:
+
+- the timer in [contrib](contrib/wgtraf-due.timer), which runs it every minute;
+- `wgtraf watch` running as a service;
+- the display, while it is open.
+
+An expired peer is suspended, not removed, and keeps its date. `resume`
+refuses it until it has a new date (`peer set --expires 30d`, or `none`).
+
+wgtraf takes a lock (`.wgtraf.lock` in the directory) while it changes a file,
+so the timer, the display and a command can not write over each other.
 
 ## The files
 

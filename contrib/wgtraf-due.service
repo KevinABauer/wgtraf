@@ -1,0 +1,8 @@
+# Does what is due once: suspends peers whose expiry date has passed and ends
+# timed suspensions. Started every minute by wgtraf-due.timer.
+[Unit]
+Description=wgtraf: expiries and timed suspensions
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/wgtraf due --quiet

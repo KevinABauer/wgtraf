@@ -21,6 +21,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 sys.dont_write_bytecode = True      # no __pycache__ next to the tool
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -493,6 +494,96 @@ check("and --dir=DIR too: a running tunnel with no file there is still listed", 
 rc, out, err = wg("--version")
 check("--version", 0, rc)
 
+# ------------------------------------------------- expiry, timed suspension
+
+NOW = 1800000000.0
+check("when: minutes, hours, days and weeks from now",
+      [NOW + 5400, NOW + 43200, NOW + 30 * 86400, NOW + 28 * 86400],
+      [wt.parse_when(x, "--for", NOW) for x in ("90m", "12h", "30d", "4W")])
+check("when: a date is local time; the stored form is UTC and reads back",
+      (time.mktime((2027, 3, 1, 18, 30, 0, 0, 0, -1)), "2027-01-15T03:00:00Z", 1800000000.0),
+      (wt.parse_when("2027-03-01 18:30", "--for", NOW), wt.iso(wt.from_iso("2027-01-15T03:00:00Z")),
+       wt.from_iso(wt.iso(NOW))))
+for bad, why in (("soon", "is not a time"), ("2020-01-01", "not in the future"), ("0h", "not in the future")):
+    try:
+        got = wt.parse_when(bad, "--for", NOW)
+    except wt.Fail as e:
+        got = why in str(e)
+    check("when: %r is refused" % bad, True, got)
+check("when: how long until, or since", ["in 2h 00m", "5m 00s ago"],
+      [wt.fmt_left(NOW + 7200, NOW), wt.fmt_left(NOW - 300, NOW)])
+
+
+def backdate(peer, key, seconds=60):
+    """Move a date in wg0's file into the past, as if the time had come."""
+    c = wt.Conf.parse(read(path))
+    (c.find_peer(peer) if peer else c.interface).cset(key, wt.iso(time.time() - seconds))
+    write(path, c.text())
+
+
+sysm.up.add("wg0")
+rc, out, err = wg("peer", "add", "wg0", "guest", "--expires", "30d")
+left = wt.from_iso(wt.Conf.parse(read(path)).find_peer("guest").cget("Expires")) - time.time()
+check("peer add --expires: the date is kept in the file", (0, True, True),
+      (rc, abs(left - 30 * 86400) < 60, "it expires" in out))
+rc, out, err = wg("due", "--list")
+check("due --list: what is scheduled", (0, True),
+      (rc, any(x.split()[:3] == ["wg0", "guest", "expires"] and "in 29d 23h" in x for x in out.splitlines())))
+rc, out, err = wg("due")
+check("due: nothing yet", (0, "Nothing is due."), (rc, out))
+backdate("guest", "Expires")
+sysm.take()
+rc, out, err = wg("due")
+guest = wt.Conf.parse(read(path)).find_peer("guest")
+check("due: a peer whose date has passed is suspended",
+      (0, True, True, True), (rc, guest.suspended, "guest on wg0 expired, so suspended" in out,
+                              guest.get("PublicKey") not in sysm.synced["wg0"]))
+rc, out, err = wg("due", "--quiet")
+check("due: and only once", (0, ""), (rc, out))
+rc, out, err = wg("resume", "wg0", "guest")
+check("resume: an expired peer needs a new date first", (1, True), (rc, "expired" in err and "--expires" in err))
+rc, out, err = wg("peer", "list", "wg0")
+check("peer list: shows the date and why it is suspended", True,
+      any(x.startswith("guest") and "suspended expired " in x for x in out.splitlines()))
+rc, out, err = wg("peer", "set", "wg0", "guest", "--expires", "7d")
+rc2, out2, err2 = wg("resume", "wg0", "guest")
+check("peer set --expires: a new date, then it can be resumed", (0, True, 0, False),
+      (rc, "still suspended" in out, rc2, wt.Conf.parse(read(path)).find_peer("guest").suspended))
+rc, out, err = wg("peer", "set", "wg0", "guest", "--expires", "none")
+check("peer set --expires none: no date", None, wt.Conf.parse(read(path)).find_peer("guest").cget("Expires"))
+rc, out, err = wg("suspend", "wg0", "guest", "--for", "2h")
+guest = wt.Conf.parse(read(path)).find_peer("guest")
+check("suspend --for: suspended, with the time to bring it back", (0, True, True, True),
+      (rc, guest.suspended, abs(wt.from_iso(guest.cget("Resume")) - time.time() - 7200) < 60, " until " in out))
+rc, out, err = wg("due", "--list")
+check("due --list: shows when it comes back", True,
+      any(x.split()[:3] == ["wg0", "guest", "resumes"] for x in out.splitlines()))
+rc, out, err = wg("suspend", "wg0", "guest", "--for", "3h")
+check("suspend --for: again changes the time", (0, True), (rc, "now until" in out))
+backdate("guest", "Resume")
+rc, out, err = wg("due")
+guest = wt.Conf.parse(read(path)).find_peer("guest")
+check("due: a timed suspension that is over ends", (0, False, None, True),
+      (rc, guest.suspended, guest.cget("Resume"), "guest on wg0 resumed" in out))
+rc, out, err = wg("suspend", "wg0", "--for", "1h")
+check("suspend TUNNEL --for: down, with the time to bring it back", (0, [], True),
+      (rc, sorted(sysm.up), wt.from_iso(wt.Conf.parse(read(path)).interface.cget("Resume")) > time.time()))
+backdate(None, "Resume")
+rc, out, err = wg("due")
+it = wt.Conf.parse(read(path)).interface
+check("due: and the tunnel comes back", (0, ["wg0"], None, None),
+      (rc, sorted(sysm.up), it.cget("Suspended"), it.cget("Resume")))
+rc, out, err = wg("suspend", "wg0", "guest", "--for", "2020-01-01")
+check("suspend --for: a time in the past is refused", (1, True, False),
+      (rc, "not in the future" in err, wt.Conf.parse(read(path)).find_peer("guest").suspended))
+with wt.Lock(D):
+    with wt.Lock(D):
+        depth = wt._LOCKS[os.path.abspath(D)][0]
+check("lock: whoever holds it may take it again, and it is let go at the end", (2, {}), (depth, wt._LOCKS))
+if os.name == "posix":
+    check("lock: it is a file in the directory", True, os.path.exists(os.path.join(D, ".wgtraf.lock")))
+wg("peer", "remove", "wg0", "guest")
+
 # ------------------------------------------------------------------ monitor
 
 M = os.path.join(TMP, "mon")
@@ -626,6 +717,21 @@ check("monitor: a peer suspended in the file and out of the tunnel is shown as s
 mon.events.clear()
 mon.update(wt.parse_dump(reset), confs, T0 + 205)
 check("monitor: and resumed", ([("alice", "resume")], True), ([(e[2], e[3]) for e in mon.events], al.live))
+soon = confs["wg0"].copy()
+soon.find_peer("alice").cset("Expires", wt.iso(T0 + 86400 + 206))
+mon.update(wt.parse_dump(reset), dict(confs, wg0=soon), T0 + 206)
+shown = "".join(wt.detail_lines(al, T0 + 206, 78, 20))
+check("monitor: a peer's expiry date is shown in its detail", (T0 + 86400 + 206.0, True),
+      (al.expires, "Expires" in shown and "(in 1d 00h)" in shown))
+late = soon.copy()
+late.find_peer("alice").cset("Expires", wt.iso(T0))
+late.find_peer("alice").suspended = True
+mon.events.clear()
+mon.update(wt.parse_dump(gone), dict(confs, wg0=late), T0 + 207)
+check("monitor: a peer suspended because it expired says so",
+      (True, True), (mon.events[-1][4].startswith("suspended: expired "),
+                     "Suspended         expired " in "".join(wt.detail_lines(al, T0 + 207, 78, 20))))
+mon.update(wt.parse_dump(reset), confs, T0 + 208)
 only = wt.Monitor("wg1")
 only.update(wt.parse_dump(F[0]), cache.load(), T0)
 check("monitor -i: only the tunnel asked for", ["wg1"], sorted(only.tunnels))
@@ -720,7 +826,6 @@ check("hook: at most four at once, a bounded queue, the rest dropped and counted
       (len(n.running), len(n.queue), n.dropped))
 n.queue.clear()
 n.TIMEOUT = 0.2
-import time     # noqa: E402
 time.sleep(0.4)
 n.tick()
 check("hook: a command that runs too long is killed and counted as failed", (0, 4), (len(n.running), n.failed))
@@ -851,10 +956,13 @@ if have_screen:
     check("display: t again goes back", True, "─ Events ─" in s)
     s = screen(["--keys", "tx"])
     check("display: x on the traffic page asks before suspending the top user", True,
-          s.rstrip("\n").split("\n")[-1].startswith(" Suspend alice on wg0? y/n"))
+          s.rstrip("\n").split("\n")[-1].startswith(" Suspend alice on wg0? y = yes, h = for an hour"))
     s = screen(["--sort", "name", "--keys", "tx"])
     check("display: whatever the order, the cursor starts on the first row", True,
-          s.rstrip("\n").split("\n")[-1].startswith(" Suspend alice on wg0? y/n"))
+          s.rstrip("\n").split("\n")[-1].startswith(" Suspend alice on wg0? y = yes"))
+    s = screen(["--keys", "txh"])
+    check("display: h would suspend for an hour; a replay refuses", " This is a replay: nothing was changed",
+          s.rstrip("\n").split("\n")[-1])
     s = screen(["--keys", "txn"])
     check("display: any key but y changes nothing", " Nothing changed", s.rstrip("\n").split("\n")[-1])
     s = screen(["--keys", "txy"])
@@ -862,10 +970,10 @@ if have_screen:
           s.rstrip("\n").split("\n")[-1])
     s = screen(["--keys", "tX"])
     check("display: X asks about the whole tunnel", True,
-          s.rstrip("\n").split("\n")[-1].startswith(" Suspend tunnel wg0? It goes down for all 4 peers. y/n"))
+          s.rstrip("\n").split("\n")[-1].startswith(" Suspend tunnel wg0, down for all 4 peers? y = yes"))
     s = screen(["--keys", "\tx"])
     check("display: Tab moves to the tunnels, where x means the tunnel", True,
-          s.rstrip("\n").split("\n")[-1].startswith(" Suspend tunnel wg0?"))
+          s.rstrip("\n").split("\n")[-1].startswith(" Suspend tunnel wg0, down"))
     s = screen(["--filter", "carol", "--keys", "x"])
     check("display: a suspended peer is offered to be resumed", True,
           s.rstrip("\n").split("\n")[-1].startswith(" Resume carol on wg0? y/n"))

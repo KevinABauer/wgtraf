@@ -25,7 +25,8 @@ Commands (wgtraf COMMAND --help for each):
   add, remove, set, import     a tunnel
   up, down, restart            a tunnel now
   enable, disable              a tunnel at boot
-  suspend, resume              a tunnel, or one peer of it
+  suspend, resume              a tunnel, or one peer of it (suspend --for 2h)
+  due                          suspend peers that have expired, end timed suspensions
   peer add|remove|set|list     the peers of a tunnel
 
 Needs root, and wg and wg-quick (wireguard-tools) on Linux. Python standard
@@ -36,7 +37,9 @@ Author: Kevin Bauer <kevin@bauer.jp>  Licence: MIT
 
 import argparse
 import base64
+import calendar
 import collections
+import contextlib
 import difflib
 import ipaddress
 import json
@@ -50,12 +53,18 @@ import sys
 import tempfile
 import time
 
-VERSION = "0.2.0"
+try:
+    import fcntl
+except ImportError:          # not a Unix: no locking, and no tunnels to manage either
+    fcntl = None
+
+VERSION = "0.3.0"
 RELEASED = "2026-12-16"
 
 DEFAULT_DIR = "/etc/wireguard"
 ALIVE = 180               # seconds after a handshake during which a peer counts as up
 HIST = 600                # samples of rate history kept (per peer, and overall)
+DUE_EVERY = 30            # seconds between looks at what is due, while the monitor or watch runs
 SUSP = "#suspended#"      # prefix of every line of a suspended [Peer] block
 FIRST_PORT = 51820
 IFACE_RE = re.compile(r"^[A-Za-z0-9_=+.-]{1,15}$")
@@ -138,6 +147,50 @@ def fmt_age(sec):
 def fmt_dur(sec):
     sec = int(max(sec, 0))
     return "%d:%02d:%02d" % (sec // 3600, sec % 3600 // 60, sec % 60)
+
+
+def iso(ts):
+    """A time as it is kept in the files: UTC, 2027-01-31T09:00:00Z."""
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
+
+
+def from_iso(text):
+    try:
+        return float(calendar.timegm(time.strptime((text or "").strip(), "%Y-%m-%dT%H:%M:%SZ")))
+    except ValueError:
+        return None
+
+
+def local(ts):
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))
+
+
+def fmt_left(ts, now):
+    return "in " + fmt_age(ts - now) if ts > now else fmt_age(now - ts) + " ago"
+
+
+def parse_when(text, what, now=None):
+    """A time to come: 90m, 12h, 30d, 4w from now, or a date (2027-01-31, '2027-01-31 18:00'), local time."""
+    now = time.time() if now is None else now
+    text = (text or "").strip()
+    m = re.match(r"^(\d+)\s*([mhdw])$", text, re.I)
+    ts = None
+    if m:
+        ts = now + int(m.group(1)) * {"m": 60, "h": 3600, "d": 86400, "w": 604800}[m.group(2).lower()]
+    else:
+        ts = from_iso(text)
+        for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M", "%Y-%m-%d"):
+            if ts is None:
+                try:
+                    ts = time.mktime(time.strptime(text, fmt))
+                except (ValueError, OverflowError):
+                    pass
+    if ts is None:
+        raise Fail("%s: %r is not a time: 90m, 12h, 30d or 4w from now, or a date like 2027-01-31 "
+                   "or '2027-01-31 18:00'" % (what, text))
+    if ts <= now:
+        raise Fail("%s: %s is not in the future" % (what, text))
+    return ts
 
 
 def cell(text, width, right=False):
@@ -635,6 +688,42 @@ def write_private(path, text):
         raise
 
 
+_LOCKS = {}
+
+
+class Lock:
+    """One wgtraf at a time changes the files of a directory: the commands, the display and the
+    timer may all be at it. May be taken again by whoever holds it."""
+
+    def __init__(self, d):
+        self.d = os.path.abspath(d)
+
+    def __enter__(self):
+        count, f = _LOCKS.get(self.d, (0, None))
+        if not count and fcntl is not None and not DRY and os.path.isdir(self.d):
+            f = open(os.path.join(self.d, ".wgtraf.lock"), "w")
+            fcntl.flock(f, fcntl.LOCK_EX)
+        _LOCKS[self.d] = (count + 1, f)
+        return self
+
+    def __exit__(self, *_):
+        count, f = _LOCKS[self.d]
+        if count > 1:
+            _LOCKS[self.d] = (count - 1, f)
+            return
+        del _LOCKS[self.d]
+        if f is not None:
+            f.close()
+
+
+def held_why(s, now):
+    """Why a suspended peer is suspended, as far as the file says."""
+    gone, back = from_iso(s.cget("Expires")), from_iso(s.cget("Resume"))
+    if gone and gone <= now:
+        return "expired %s" % local(gone)
+    return "until %s" % local(back) if back else ""
+
+
 def load(d, iface):
     path = conf_path(d, check_iface(iface))
     if not os.path.exists(path):
@@ -779,34 +868,40 @@ def tunnel_boot(d, iface, on):
     emit("%s %s at boot" % (iface, "starts" if on else "no longer starts"))
 
 
-def suspend(d, iface, ident=None):
+def suspend(d, iface, ident=None, until=None, why=None):
     """Suspend a whole tunnel (down, and not started at boot), or one peer of it (out of the
-    running tunnel, kept in the file)."""
+    running tunnel, kept in the file). until: when 'wgtraf due' is to bring it back."""
     conf = load(d, iface)
-    if ident is None:
-        it = conf.interface
-        if it.cget("Suspended"):
-            emit("%s is already suspended" % iface)
-            return
+    stamp = iso(until) if until else None
+    whole = ident is None
+    s = conf.interface if whole else conf.find_peer(ident)
+    who = iface if whole else "%s on %s" % (s.name or (s.get("PublicKey") or "")[:10], iface)
+    if (s.cget("Suspended") if whole else s.suspended):
+        if stamp and s.cget("Resume") != stamp:
+            s.cset("Resume", stamp)
+            save(d, iface, conf)
+            emit("%s is already suspended; now until %s" % (who, local(until)))
+        else:
+            emit("%s is already suspended" % who)
+        return
+    ends = " until %s" % local(until) if until else ""
+    if whole:
         boot = unit_is("is-enabled", d, iface)
-        it.cset("Suspended", "boot" if boot else "yes")
+        s.cset("Suspended", "boot" if boot else "yes")
+        s.cset("Resume", stamp)
         save(d, iface, conf)
         if boot:
             run(["systemctl", "disable", unit(iface)], mutate=True)
         tunnel_down(d, iface, quiet=True)
-        emit("%s suspended: down%s until 'wgtraf resume %s'"
-             % (iface, ", not started at boot" if boot else "", iface))
-        return
-    p = conf.find_peer(ident)
-    who = p.name or (p.get("PublicKey") or "")[:10]
-    if p.suspended:
-        emit("%s on %s is already suspended" % (who, iface))
+        emit("%s suspended: down%s%s" % (iface, ", not started at boot" if boot else "",
+                                         ends or " until 'wgtraf resume %s'" % iface))
         return
     old = conf.copy()
-    p.suspended = True
+    s.suspended = True
+    s.cset("Resume", stamp)
     save(d, iface, conf)
     apply(d, iface, conf, old)
-    emit("%s on %s suspended: out of the running tunnel, kept in the file" % (who, iface))
+    emit("%s %s: out of the running tunnel, kept in the file%s" % (who, why or "suspended", ends))
 
 
 def resume(d, iface, ident=None):
@@ -818,6 +913,7 @@ def resume(d, iface, ident=None):
             emit("%s is not suspended" % iface)
             return
         it.cset("Suspended", None)
+        it.cset("Resume", None)
         save(d, iface, conf)
         if mark == "boot" and is_default(d):
             run(["systemctl", "enable", unit(iface)], mutate=True)
@@ -828,11 +924,58 @@ def resume(d, iface, ident=None):
     if not p.suspended:
         emit("%s on %s is not suspended" % (who, iface))
         return
+    gone = from_iso(p.cget("Expires"))
+    if gone and gone <= time.time():
+        raise Fail("%s on %s expired %s: give it a new date first with 'wgtraf peer set %s %s --expires WHEN' "
+                   "(or 'none')" % (who, iface, local(gone), iface, p.name or p.get("PublicKey")))
     old = conf.copy()
     p.suspended = False
+    p.cset("Resume", None)
     save(d, iface, conf)
     live = apply(d, iface, conf, old)
     emit("%s on %s resumed%s" % (who, iface, "" if live else " (the tunnel itself is down)"))
+
+
+def schedule(d, now=None):
+    """What the files say is to happen and when: (time, tunnel, peer or None, section, what), soonest
+    first. what: 'expires' (a peer is suspended then) or 'resumes' (a timed suspension ends)."""
+    now = time.time() if now is None else now
+    out = []
+    for name, conf in sorted(load_all(d).items()):
+        it = conf.interface
+        if it is None:
+            continue
+        back = from_iso(it.cget("Resume"))
+        if it.cget("Suspended") and back:
+            out.append((back, name, None, it, "resumes"))
+        for p in conf.peers:
+            gone, back = from_iso(p.cget("Expires")), from_iso(p.cget("Resume"))
+            if not p.get("PublicKey"):
+                continue
+            if gone and not p.suspended:
+                out.append((gone, name, p, p, "expires"))
+            elif p.suspended and back and not (gone and gone <= now):
+                out.append((back, name, p, p, "resumes"))
+    return sorted(out, key=lambda x: (x[0], x[1]))
+
+
+def due(d, now=None):
+    """Do what is due: suspend the peers whose time is up, end the timed suspensions that are over.
+    Returns how many things were done."""
+    now = time.time() if now is None else now
+    done = 0
+    for when, name, p, _, what in schedule(d, now):
+        if when > now:
+            continue
+        try:
+            if what == "expires":
+                suspend(d, name, p.get("PublicKey"), why="expired, so suspended")
+            else:
+                resume(d, name, p.get("PublicKey") if p is not None else None)
+            done += 1
+        except Fail as e:
+            emit("%s: %s" % (name, e))
+    return done
 
 
 def live_dump():
@@ -916,6 +1059,8 @@ class PeerStat:
         self.state = "off"
         self.over = None                    # since when it has been above the alert rate
         self.alert = False
+        self.expires = None                 # from the file: when it is to be suspended
+        self.why = ""                       # and, suspended, why
         self.hist = collections.deque(maxlen=HIST)
 
     @property
@@ -1061,6 +1206,7 @@ class Monitor:
                 t_rx += drx
                 t_tx += dtx
                 p.name = known[key].name if key in known else None
+                p.expires = from_iso(known[key].cget("Expires")) if key in known else None
                 p.endpoint, p.allowed, p.handshake = row["endpoint"], row["allowed"], row["handshake"]
                 p.keepalive, p.psk = row["keepalive"], row["psk"]
                 p.live, p.suspended = True, False
@@ -1096,9 +1242,12 @@ class Monitor:
                 if p is None:
                     p = t.peers[key] = PeerStat(name, key)
                 p.name = s.name
+                p.expires = from_iso(s.cget("Expires"))
+                p.why = held_why(s, now) if s.suspended else ""
                 if p.live and t.up and not first:
                     self.event(now, name, p, "susp" if s.suspended else "removed",
-                               "suspended" if s.suspended else "out of the running tunnel")
+                               ("suspended" + (": " + p.why if p.why else "")) if s.suspended
+                               else "out of the running tunnel")
                 p.live, p.suspended = False, s.suspended
                 p.rx_rate = p.tx_rate = 0.0
                 p.over, p.alert = None, False
@@ -1286,6 +1435,10 @@ def detail_lines(p, now, width, height):
            ("Endpoint", p.endpoint or "-"), ("Allowed IPs", p.allowed or "-"), ("Latest handshake", hs),
            ("Keepalive", "every %d s" % p.keepalive if p.keepalive else "off"),
            ("Preshared key", "yes" if p.psk else "no")]
+    if p.expires:
+        top.append(("Expires", "%s (%s)" % (local(p.expires), fmt_left(p.expires, now))))
+    if p.suspended:
+        top.append(("Suspended", p.why or "until resumed"))
     out = [("%-17s %s" % (k, v)).ljust(width)[:width] for k, v in top] + [" " * width]
     pairs = [("Rx now", fmt_rate(p.rx_rate)), ("Tx now", fmt_rate(p.tx_rate)),
              ("Rx session", fmt_bytes(p.srx)), ("Tx session", fmt_bytes(p.stx)),
@@ -1701,6 +1854,11 @@ class Display:
 
     # -- keys
     def ask_suspend(self, whole_tunnel):
+        def timed(fn, *args):
+            return {"y": lambda: self.act(fn, *args), "h": lambda: self.act(fn, *args + (time.time() + 3600,)),
+                    "d": lambda: self.act(fn, *args + (time.time() + 86400,))}
+
+        how = "y = yes, h = for an hour, d = for a day, n = no"
         if self.which() == "tunnels" or whole_tunnel:
             if self.which() == "tunnels":
                 t = self.selected("tunnels")
@@ -1712,22 +1870,26 @@ class Display:
             if not t.configured:
                 self.say("%s has no file in %s: nothing to suspend it with" % (t.name, self.args.dir), True)
             elif t.suspended:
-                self.confirm = ("Resume tunnel %s? y/n" % t.name, lambda: self.act(resume, t.name, None))
+                self.confirm = ("Resume tunnel %s? y/n" % t.name, {"y": lambda: self.act(resume, t.name, None)})
             else:
-                self.confirm = ("Suspend tunnel %s? It goes down for all %d peers. y/n" % (t.name, len(t.peers)),
-                                lambda: self.act(suspend, t.name, None))
+                self.confirm = ("Suspend tunnel %s, down for all %d peers? %s" % (t.name, len(t.peers), how),
+                                timed(suspend, t.name, None))
             return
         p = self.selected(self.plist())
         if p is None:
             return
-        verb, fn = ("Resume", resume) if p.suspended else ("Suspend", suspend)
-        self.confirm = ("%s %s on %s? y/n" % (verb, p.label, p.iface), lambda: self.act(fn, p.iface, p.key))
+        if p.suspended:
+            self.confirm = ("Resume %s on %s? y/n" % (p.label, p.iface),
+                            {"y": lambda: self.act(resume, p.iface, p.key)})
+        else:
+            self.confirm = ("Suspend %s on %s? %s" % (p.label, p.iface, how), timed(suspend, p.iface, p.key))
 
-    def act(self, fn, iface, key):
+    def act(self, fn, *args):
         if self.readonly:
             self.say("This is a replay: nothing was changed", True)
             return
-        ok, lines = capture(fn, self.args.dir, iface, key)
+        with Lock(self.args.dir):
+            ok, lines = capture(fn, self.args.dir, *args)
         self.say(lines[-1] if lines else "Done", not ok, 8)
         self.want_poll = True
 
@@ -1735,9 +1897,9 @@ class Display:
         c = self.c
         self.dirty = True
         if self.confirm:
-            _, fn = self.confirm
+            fn = self.confirm[1].get(chr(ch).lower()) if 0 < ch < 256 else None
             self.confirm = None
-            if ch in (ord("y"), ord("Y")):
+            if fn:
                 fn()
             else:
                 self.say("Nothing changed")
@@ -1868,7 +2030,7 @@ def run_ui(scr, args, mon, cache, frames, notifier=None):
         if notifier:
             notifier.handle(mon.take())
     scr.timeout(100)
-    started, next_poll, next_draw = time.time(), 0.0, 0.0
+    started, next_poll, next_draw, next_due = time.time(), 0.0, 0.0, 0.0
     typed = list(args.keys or "")
     while True:
         now = time.time()
@@ -1881,6 +2043,13 @@ def run_ui(scr, args, mon, cache, frames, notifier=None):
             disp.want_poll, disp.dirty, next_poll = False, True, now + args.interval
             if notifier:
                 notifier.handle(mon.take())
+        if frames is None and now >= next_due:
+            next_due = now + DUE_EVERY
+            with Lock(args.dir):
+                ok, said = capture(due, args.dir)
+            if said:
+                disp.say(said[-1], not ok, 8)
+                disp.want_poll = True
         if notifier:
             notifier.tick()
         if disp.dirty or now >= next_draw:
@@ -1925,9 +2094,18 @@ def run_dump(args, mon, cache, frames, notifier=None, quiet=False):
         signal.signal(signal.SIGTERM, _stop)
     except (ValueError, OSError):
         pass
+    next_due = 0.0
     try:
         while True:
-            mon.update(parse_dump(live_dump()), cache.load(), time.time())
+            now = time.time()
+            if now >= next_due:
+                next_due = now + DUE_EVERY
+                with Lock(args.dir):
+                    said = capture(due, args.dir)[1]
+                if not quiet:
+                    for line in said:
+                        print("%s %s" % (time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)), line), flush=True)
+            mon.update(parse_dump(live_dump()), cache.load(), now)
             flush()
             time.sleep(args.interval)
     except Stop:
@@ -2208,7 +2386,24 @@ def cmd_disable(a):
 
 
 def cmd_suspend(a):
-    suspend(a.dir, a.iface, a.peer)
+    suspend(a.dir, a.iface, a.peer, parse_when(a.until, "--for") if a.until else None)
+    return 0
+
+
+def cmd_due(a):
+    now = time.time()
+    if not a.list:
+        if not due(a.dir, now) and not a.quiet:
+            emit("Nothing is due.")
+        return 0
+    rows = [[name, (p.name or p.get("PublicKey")[:10]) if p is not None else "(the tunnel)", what, local(when),
+             fmt_left(when, now) if when > now else "due now"]
+            for when, name, p, _, what in schedule(a.dir, now)]
+    if not rows:
+        emit("Nothing is scheduled: no peer has an expiry date and no suspension has an end.")
+        return 0
+    for line in text_table(["Tunnel", "Peer", "What", "When", ""], rows):
+        emit(line)
     return 0
 
 
@@ -2280,13 +2475,16 @@ def cmd_peer_add(a):
             raise Fail("--qr needs the qrencode program")
         if a.server_endpoint:
             it.cset("Endpoint", server)
+    expires = parse_when(a.expires, "--expires") if a.expires else None
     old = conf.copy()
     psk = gen_psk() if a.psk else None
-    conf.add_peer(name, public, allowed, endpoint, keepalive, psk)
+    conf.add_peer(name, public, allowed, endpoint, keepalive, psk).cset("Expires", iso(expires) if expires else None)
     save(a.dir, a.iface, conf)
     live = apply(a.dir, a.iface, conf, old)
     emit("%s added to %s: %s%s" % (name, a.iface, ", ".join(allowed),
                                    "" if live else " (the tunnel is down: applied when it comes up)"))
+    if expires:
+        emit("it expires %s: 'wgtraf due' (the timer, or a running monitor) suspends it then" % local(expires))
     if not private:
         emit("this tunnel's public key, for the other side: %s" % own_public)
         if psk and not DRY:
@@ -2355,12 +2553,16 @@ def cmd_peer_set(a):
         p.set("PresharedKey", psk)
     elif a.no_psk:
         p.set("PresharedKey", None)
+    if a.expires is not None:
+        p.cset("Expires", None if cleared(a.expires) else iso(parse_when(a.expires, "--expires")))
     if not save(a.dir, a.iface, conf):
         emit("%s: nothing to change" % a.peer)
         return 0
     if not p.suspended:
         apply(a.dir, a.iface, conf, old)
     emit("%s on %s updated" % (p.name or a.peer, a.iface))
+    if a.expires is not None and p.suspended:
+        emit("it is still suspended: 'wgtraf resume %s %s' brings it back" % (a.iface, p.name or a.peer))
     if psk and not DRY:
         emit("new preshared key, for the other side: %s" % psk)
     return 0
@@ -2368,11 +2570,14 @@ def cmd_peer_set(a):
 
 def cmd_peer_list(a):
     conf = load(a.dir, a.iface)
+    now = time.time()
     rows = [[p.name or "-", p.get("PublicKey") or "-", ", ".join(p.values("AllowedIPs")) or "-",
              p.get("Endpoint") or "-", p.get("PersistentKeepalive") or "off",
-             "yes" if p.get("PresharedKey") else "no", "suspended" if p.suspended else "active"]
+             "yes" if p.get("PresharedKey") else "no",
+             local(from_iso(p.cget("Expires"))) if from_iso(p.cget("Expires")) else "-",
+             ("suspended " + held_why(p, now)).strip() if p.suspended else "active"]
             for p in conf.peers]
-    head = ["Name", "Public key", "Allowed IPs", "Endpoint", "Keepalive", "PSK", "State"]
+    head = ["Name", "Public key", "Allowed IPs", "Endpoint", "Keepalive", "PSK", "Expires", "State"]
     if a.json:
         emit(json.dumps([dict(zip([h.lower().replace(" ", "_") for h in head], r)) for r in rows], indent=2))
     elif not rows:
@@ -2500,9 +2705,9 @@ def build_parser():
     p.add_argument("--version", action="version", version="wgtraf %s (%s)" % (VERSION, RELEASED))
     sub = p.add_subparsers(dest="cmd", metavar="COMMAND")
 
-    def cmd(parent, name, fn, text):
+    def cmd(parent, name, fn, text, lock=True):
         sp = parent.add_parser(name, parents=[common], help=text, description=text[0].upper() + text[1:] + ".")
-        sp.set_defaults(fn=fn)
+        sp.set_defaults(fn=fn, lock=lock)
         return sp
 
     def alerting(sp):
@@ -2523,7 +2728,7 @@ def build_parser():
                         help="measure the rates over this long (default %g; 0 = no rates)" % seconds)
         sp.add_argument("--json", action="store_true", help="print JSON")
 
-    sp = cmd(sub, "monitor", cmd_monitor, "the full-screen display (the default command)")
+    sp = cmd(sub, "monitor", cmd_monitor, "the full-screen display (the default command)", lock=False)
     sp.add_argument("-i", "--interface", metavar="TUNNEL", help="only this tunnel")
     sp.add_argument("--page", choices=("monitor", "traffic"), default="monitor", help="start on this page")
     sp.add_argument("--sort", choices=SORTS, help="order of the peers and of the top users")
@@ -2541,25 +2746,25 @@ def build_parser():
     alerting(sp)
 
     sp = cmd(sub, "watch", cmd_watch, "no display: print one line per event, and pass events to syslog "
-                                      "or a command; made to run as a service")
+                                      "or a command; made to run as a service", lock=False)
     sp.add_argument("-i", "--interface", metavar="TUNNEL", help="only this tunnel")
     sp.add_argument("--interval", type=float, default=1.0, help="seconds between samples (default 1)")
     sp.add_argument("-q", "--quiet", action="store_true", help="print nothing: only notify")
     sp.add_argument("--replay", metavar="FILE", help="read a recording instead of the running tunnels")
     alerting(sp)
 
-    sp = cmd(sub, "status", cmd_status, "tunnels and peers with their state and throughput, as text")
+    sp = cmd(sub, "status", cmd_status, "tunnels and peers with their state and throughput, as text", lock=False)
     sampling(sp, 1.0)
     sp.add_argument("--sort", choices=SORTS, default="name", help="order of the peers (default name)")
 
-    sp = cmd(sub, "top", cmd_top, "the top users by traffic, as text")
+    sp = cmd(sub, "top", cmd_top, "the top users by traffic, as text", lock=False)
     sampling(sp, 2.0)
     sp.add_argument("--sort", choices=SORTS[1:], default="rate", help="what to rank by (default rate)")
     sp.add_argument("-c", "--count", type=int, default=10, help="how many (default 10)")
 
-    cmd(sub, "list", cmd_list, "the tunnels configured here")
+    cmd(sub, "list", cmd_list, "the tunnels configured here", lock=False)
 
-    sp = cmd(sub, "check", cmd_check, "look for problems in the tunnel files")
+    sp = cmd(sub, "check", cmd_check, "look for problems in the tunnel files", lock=False)
     sp.add_argument("iface", nargs="?", metavar="TUNNEL")
 
     sp = cmd(sub, "add", cmd_add, "make a new tunnel with a new key")
@@ -2609,6 +2814,15 @@ def build_parser():
         sp = cmd(sub, name, fn, text)
         sp.add_argument("iface", metavar="TUNNEL")
         sp.add_argument("peer", nargs="?", metavar="PEER", help="a peer's name or public key")
+        if name == "suspend":
+            sp.add_argument("--for", dest="until", metavar="WHEN",
+                            help="bring it back by itself after 90m, 12h, 30d or 4w, or at a date "
+                                 "(2027-01-31, '2027-01-31 18:00'); 'wgtraf due' does it")
+
+    sp = cmd(sub, "due", cmd_due, "do what is due: suspend the peers whose expiry date has passed, and "
+                                  "end the timed suspensions that are over; run it from a timer")
+    sp.add_argument("-l", "--list", action="store_true", help="show what is scheduled, and do nothing")
+    sp.add_argument("-q", "--quiet", action="store_true", help="say nothing when nothing is due")
 
     peer = sub.add_parser("peer", help="add, remove, change or list the peers of a tunnel",
                           description="The peers of a tunnel.")
@@ -2627,6 +2841,8 @@ def build_parser():
     sp.add_argument("--endpoint", metavar="HOST:PORT", help="where this side calls it")
     sp.add_argument("--keepalive", metavar="SECONDS", help="this side sends a keepalive this often")
     sp.add_argument("--psk", action="store_true", help="add a preshared key")
+    sp.add_argument("--expires", metavar="WHEN", help="suspend it by itself after 90m, 12h, 30d or 4w, or at "
+                    "a date (2027-01-31, '2027-01-31 18:00'); 'wgtraf due' does it")
     sp.add_argument("--server-endpoint", metavar="HOST[:PORT]",
                     help="the public name or address of this side, for the peer's configuration (remembered)")
     sp.add_argument("--client-allowed-ips", action="append", metavar="NET",
@@ -2651,6 +2867,7 @@ def build_parser():
     sp.add_argument("--keepalive", metavar="SECONDS")
     sp.add_argument("--new-psk", action="store_true", help="give it a new preshared key and print it")
     sp.add_argument("--no-psk", action="store_true", help="drop its preshared key")
+    sp.add_argument("--expires", metavar="WHEN", help="a new expiry: 30d, a date, or 'none'")
 
     sp = cmd(psub, "list", cmd_peer_list, "the peers in a tunnel's file")
     sp.add_argument("iface", metavar="TUNNEL")
@@ -2676,7 +2893,8 @@ def main(argv=None):
     args = build_parser().parse_args(argv)
     DRY = args.dry_run
     try:
-        return args.fn(args) or 0
+        with Lock(args.dir) if getattr(args, "lock", False) and hasattr(args, "dir") else contextlib.nullcontext():
+            return args.fn(args) or 0
     except Fail as e:
         print("wgtraf: %s" % e, file=sys.stderr)
         return 1

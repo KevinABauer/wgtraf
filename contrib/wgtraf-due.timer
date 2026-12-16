@@ -1,0 +1,13 @@
+#   install -m 644 contrib/wgtraf-due.service contrib/wgtraf-due.timer /etc/systemd/system/
+#   systemctl enable --now wgtraf-due.timer
+# Not needed where "wgtraf watch" runs as a service: it does the same.
+[Unit]
+Description=wgtraf: look for what is due, every minute
+
+[Timer]
+OnCalendar=minutely
+AccuracySec=5s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

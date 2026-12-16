@@ -50,6 +50,20 @@ Tunnels enabled at boot are started and stopped through
 systemd's idea of the unit stays true. systemd's unit only reads
 `/etc/wireguard`, so with `--dir` elsewhere wgtraf never calls systemctl.
 
+## Things that happen later
+
+Expiry dates and the end of a timed suspension are comments in the file
+(`# Expires`, `# Resume`, UTC). There is no daemon keeping time: `due()` reads
+the files and does what has come due, and is called by `wgtraf due` (from a
+timer), by `watch`, and by the display every 30 seconds. All three may run at
+once, which is what `Lock` is for (`flock` on `.wgtraf.lock`, re-entrant
+within a process, skipped where the directory does not exist yet).
+
+An expired peer keeps its `# Expires`: that is how `resume` knows to refuse it
+and how the screens know why it is suspended, with no second mark to keep in
+step. `peer set --expires` does not resume it by itself, since the file does
+not say whether expiry was the only reason it was suspended.
+
 ## Keys
 
 Private keys are 32 random bytes from the kernel, clamped; public keys are
