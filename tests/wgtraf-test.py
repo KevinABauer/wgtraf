@@ -1035,9 +1035,15 @@ check("screens: overall flow, figures on the left, history on the right",
 ok, said = wt.capture(wt.suspend, M, "wg9", None)
 check("display: a failed action comes back as one line", (False, True), (ok, said[-1].startswith("no tunnel wg9")))
 check("display: the key help fits the narrowest screen",
-      [" q quit  t traffic  Tab tunnels  d detail  x suspend  s sort  / filter",
-       " q quit  m monitor  x suspend user  X suspend tunnel  s sort  / filter"],
+      [" q quit  ? keys  t traffic  Tab tunnels  d detail  x suspend  a add",
+       " q quit  ? keys  m monitor  x suspend user  X suspend tunnel  e change"],
       [wt.key_help(page, 71) for page in ("monitor", "traffic")])
+ok, said = wt.run_command(D, ["peer", "set", "wg0", "alice", "--name", "alice"])
+ok2, said2 = wt.run_command(D, ["peer", "set", "wg0"])
+ok3, said3 = wt.run_command(D, ["peer", "set", "wg0", "nobody", "--name", "x"])
+check("display: its changes are wgtraf commands run in place; errors come back as a line",
+      ((True, ["alice: nothing to change"]), False, (False, True)),
+      ((ok, said), ok2, (ok3, said3[-1].startswith("no peer 'nobody'"))))
 frames = wt.parse_replay("@ 100\na\nb\n@ 101.5\nc\n")
 check("replay: frames under their times", [(100.0, "a\nb"), (101.5, "c")], frames)
 
@@ -1056,7 +1062,8 @@ if have_screen:
     import struct
     import termios
 
-    def screen(extra, cols=80, lines=24):
+    def screen(extra, cols=80, lines=24, live=False):
+        """The display's screen as text. live: not a replay, but the stand-in system below."""
         master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", lines, cols, 0, 0))
         shot = os.path.join(TMP, "screen.txt")
@@ -1064,8 +1071,11 @@ if have_screen:
             os.unlink(shot)
         env = {k: v for k, v in os.environ.items() if k not in ("LINES", "COLUMNS")}
         env.update(TERM="xterm-256color", WGTRAF_DIR=M, TZ="UTC")
-        p = subprocess.Popen([sys.executable, TOOL, "monitor", "--replay", REPLAY, "--snapshot", shot,
-                              "--save-dir", TMP] + extra, stdin=slave, stdout=slave, stderr=slave, env=env)
+        if live:
+            env.update(WGTRAF_DIR=LIVE, WG_FAKE=FAKE, PATH=BIN + os.pathsep + env.get("PATH", ""))
+        p = subprocess.Popen([sys.executable, TOOL, "monitor", "--snapshot", shot, "--save-dir", TMP]
+                             + ([] if live else ["--replay", REPLAY]) + extra,
+                             stdin=slave, stdout=slave, stderr=slave, env=env)
         os.close(slave)
         while True:
             if not select.select([master], [], [], 20)[0]:
@@ -1147,6 +1157,162 @@ if have_screen:
           (len(saved), bool(saved) and "─ Tunnels ─" in read(os.path.join(TMP, saved[0]))))
     s = screen([], 60, 15)
     check("display: a terminal that is too small says so", True, "wgtraf needs at least 72x20" in s)
+    s = screen(["--keys", "?"])
+    check("display: ? lists the keys", [True] * 3, [x in s for x in ("─ Keys ─", "the traffic page", "Esc back")])
+    s = screen(["--keys", "??"])
+    check("display: and ? again leaves", True, "─ Tunnels ─" in s)
+    s = screen(["--keys", "a"])
+    check("display: a asks where peers reach this server, when the tunnel does not say", True,
+          s.rstrip("\n").split("\n")[-1].startswith(" Public name or address of this server"))
+    s = screen(["--keys", "avpn.example.com\nzed"])
+    check("display: then the new peer's name, typed on the status line",
+          " Name for the new peer on wg0: zed_   (Enter, or Esc to leave it)", s.rstrip("\n").split("\n")[-1])
+    s = screen(["--keys", "avpn.example.com\nzed\n"])
+    check("display: a replay adds nothing", " This is a replay: nothing was changed", s.rstrip("\n").split("\n")[-1])
+    s = screen(["--keys", "a\x1b"])
+    check("display: Esc leaves a question unanswered", " Nothing changed", s.rstrip("\n").split("\n")[-1])
+    s = screen(["--keys", "e"])
+    check("display: e offers what can be changed", " Change alice: n name, l rate limit, q quota, e expiry",
+          s.rstrip("\n").split("\n")[-1])
+    s = screen(["--keys", "jD"])
+    check("display: j moves down; D asks before removing", " Remove bob from wg0 for good? y/n",
+          s.rstrip("\n").split("\n")[-1])
+    s = screen(["--keys", "\tu"])
+    check("display: u on a running tunnel offers to take it down", " Take tunnel wg0 down for all 4 peers? y/n",
+          s.rstrip("\n").split("\n")[-1])
+    s = screen(["--keys", "\tju"])
+    check("display: and on a suspended one to resume it", " Resume tunnel wg1? y/n", s.rstrip("\n").split("\n")[-1])
+    s = screen(["--keys", "R"])
+    check("display: R asks before restarting", True,
+          s.rstrip("\n").split("\n")[-1].startswith(" Restart tunnel wg0? Its 4 peers are cut off"))
+
+    # The display for real: no replay, but wg, wg-quick, tc, ip, systemctl and qrencode are stand-ins that
+    # answer from files and write down what they were asked. The tunnel is not called wg0 on purpose.
+    BIN, FAKE, LIVE = (os.path.join(TMP, x) for x in ("bin", "fake", "live"))
+    for x in (BIN, FAKE):
+        os.mkdir(x)
+    for name, body in (
+            ("wg", 'case "$1 $2" in "show all") if [ -s "$WG_FAKE/up" ]; then cat "$WG_FAKE/dump"; fi;; '
+                   '"show interfaces") cat "$WG_FAKE/up";; '
+                   'syncconf*) cp "$3" "$WG_FAKE/synced";; esac'),
+            ("wg-quick", 'if [ "$1" = up ]; then echo wgt9 > "$WG_FAKE/up"; else : > "$WG_FAKE/up"; fi'),
+            ("tc", ":"), ("ip", ":"), ("systemctl", "exit 1"),
+            ("qrencode", 'cat > /dev/null; for i in 1 2 3 4 5; do echo "QR QR QR QR"; done')):
+        write(os.path.join(BIN, name), '#!/bin/sh\necho "%s $*" >> "$WG_FAKE/calls"\n%s\n' % (name, body))
+        os.chmod(os.path.join(BIN, name), 0o755)
+    LCONF = os.path.join(LIVE, "wgt9.conf")
+    sysm.up.add("wgt9")
+    wg("--dir", LIVE, "add", "wgt9", "--address", "10.5.0.1/24", "--endpoint", "vpn.example.com")
+    for who in ("alice", "bob"):
+        wg("--dir", LIVE, "peer", "add", "wgt9", who)
+
+    def lconf():
+        return wt.Conf.parse(read(LCONF))
+
+    def called():
+        """What the stand-ins were asked since the last look, without the monitor's own reading."""
+        try:
+            out = [x for x in read(os.path.join(FAKE, "calls")).splitlines() if not x.startswith("wg show")]
+        except OSError:
+            out = []
+        write(os.path.join(FAKE, "calls"), "")
+        return out
+
+    def running_now():
+        rows = ["\t".join(["wgt9", "(hidden)", wt.public_of(lconf().interface.get("PrivateKey")), "51820", "off"])]
+        for i, p in enumerate(x for x in lconf().peers if not x.suspended):
+            rows.append("\t".join(["wgt9", p.get("PublicKey"), "(none)", "198.51.100.%d:4000" % (i + 7),
+                                    p.values("AllowedIPs")[0], str(int(time.time()) - 5), "1000", "2000", "off"]))
+        write(os.path.join(FAKE, "dump"), "\n".join(rows) + "\n")
+        write(os.path.join(FAKE, "up"), "wgt9\n")
+        called()
+
+    running_now()
+    s = screen([], live=True)
+    check("display, live: reads the running tunnel through wg", [True] * 3,
+          [x in s for x in ("│wgt9 ", " alice ", "198.51.100.8:4000")])
+    s = screen(["--keys", "xy"], live=True)
+    check("display, live: x then y suspends the peer: in the file, and out of the running tunnel",
+          (True, True, True, False),
+          ("alice on wgt9 suspended" in s.rstrip("\n").split("\n")[-1], lconf().find_peer("alice").suspended,
+           any(x.startswith("wg syncconf wgt9") for x in called()),
+           lconf().find_peer("alice").get("PublicKey") in read(os.path.join(FAKE, "synced"))))
+    running_now()
+    s = screen(["--keys", "xh"], live=True)
+    check("display, live: on a suspended peer x offers to resume, and h is not an answer to that",
+          (" Nothing changed", True), (s.rstrip("\n").split("\n")[-1], lconf().find_peer("alice").suspended))
+    s = screen(["--keys", "xy"], live=True)
+    check("display, live: x then y resumes it", (True, False),
+          ("alice on wgt9 resumed" in s, lconf().find_peer("alice").suspended))
+    running_now()
+    s = screen(["--keys", "jxh"], live=True)
+    back = wt.from_iso(lconf().find_peer("bob").cget("Resume")) - time.time()
+    check("display, live: x then h suspends for an hour", (True, True), (lconf().find_peer("bob").suspended,
+                                                                           3500 < back < 3700))
+    wg("--dir", LIVE, "resume", "wgt9", "bob")
+    running_now()
+    s = screen(["--keys", "acarol\n"], 100, 30, live=True)
+    carol = lconf().find_peer("carol")
+    check("display, live: a adds a peer and shows its configuration once",
+          (["10.5.0.4/32"], [True] * 5),
+          (carol.values("AllowedIPs"),
+           [x in s for x in ("─ New peer carol ─", "carol added to wgt9: 10.5.0.4/32", "│[Interface]",
+                             "│Endpoint = vpn.example.com:51820", "w save to a file")]))
+    shown = [x for x in s.split("\n") if x.startswith("│PrivateKey = ")][0].split()[2].rstrip("│")
+    check("display, live: the key on the screen is the new peer's own", carol.get("PublicKey"), wt.public_of(shown))
+    s = screen(["--keys", "adave\nw"], 100, 30, live=True)
+    saved = os.path.join(TMP, "dave.conf")
+    check("display, live: w saves that configuration to a file only its owner can read",
+          (True, 0o600, lconf().find_peer("dave").get("PublicKey")),
+          ("Saved " in s, os.stat(saved).st_mode & 0o777,
+           wt.public_of(wt.Conf.parse(read(saved)).interface.get("PrivateKey"))))
+    s = screen(["--keys", "aerin\nc"], 100, 30, live=True)
+    check("display, live: c shows it as a QR code", [True, True], [x in s for x in ("QR code (c hides it)", "QR QR QR QR")])
+    s = screen(["--keys", "afrank\n\x1b"], 100, 30, live=True)
+    check("display, live: Esc leaves that page, and the new peer is in the list (not yet in the tunnel)",
+          (True, True, False), ("─ Peers by name ─" in s, any(x.startswith("│wgt9") and " frank " in x and " off " in x
+                                                               for x in s.split("\n")), "PrivateKey" in s))
+    s = screen(["--keys", "a  \n"], live=True)
+    check("display, live: an empty name adds nothing", (" Nothing changed", 6),
+          (s.rstrip("\n").split("\n")[-1], len(lconf().peers)))
+    s = screen(["--keys", "abad name!\n"], live=True)
+    check("display, live: a name wgtraf refuses is refused on the status line", True,
+          "is not a peer name" in s.rstrip("\n").split("\n")[-1])
+    running_now()
+    s = screen(["--keys", "el2M\n"], live=True)
+    check("display, live: e then l sets a rate limit, and the kernel is told",
+          ("2M/2M", True), (lconf().find_peer("alice").cget("Limit"), "tc qdisc add dev wgt9 clsact" in called()))
+    s = screen(["--keys", "eq5G/day\n"], live=True)
+    s = screen(["--keys", "ee30d\n"], live=True)
+    s = screen(["--keys", "enalice-laptop\n"], live=True)
+    al9 = lconf().find_peer("alice-laptop")
+    check("display, live: e then q, e, n set a quota, an expiry and a new name",
+          ("5G/day", True, "2M/2M"), (al9.cget("Quota"), bool(al9.cget("Expires")), al9.cget("Limit")))
+    s = screen(["--keys", "elnonsense\n"], live=True)
+    check("display, live: a value wgtraf refuses changes nothing", (True, "2M/2M"),
+          ("is not a rate" in s.rstrip("\n").split("\n")[-1], lconf().find_peer("alice-laptop").cget("Limit")))
+    s = screen(["--keys", "Dn"], live=True)
+    check("display, live: D then anything but y removes nothing", 6, len(lconf().peers))
+    s = screen(["--keys", "Dy"], live=True)
+    check("display, live: D then y removes the peer", (5, False, True),
+          (len(lconf().peers), any(p.name == "alice-laptop" for p in lconf().peers), "removed from wgt9" in s))
+    called()
+    s = screen(["--keys", "\tuy"], live=True)
+    check("display, live: u then y takes the tunnel down", (True, True),
+          ("wgt9 is down" in s, any(x.startswith("wg-quick down ") for x in called())))
+    s = screen(["--keys", "\tuy"], live=True)
+    check("display, live: and up again", (True, True), ("wgt9 is up" in s, any(x.startswith("wg-quick up ") for x in called())))
+    s = screen(["--keys", "Ry"], live=True)
+    check("display, live: R then y restarts it", ["wg-quick down", "wg-quick up"],
+          [" ".join(x.split()[:2]) for x in called() if x.startswith("wg-quick")])
+    s = screen(["--keys", "\txy"], live=True)
+    check("display, live: x on the tunnels suspends the tunnel", ("yes", True),
+          (lconf().interface.cget("Suspended"), "wgt9 suspended" in s))
+    s = screen(["--keys", "\txy"], live=True)
+    check("display, live: and resumes it", (None, True), (lconf().interface.cget("Suspended"), "wgt9 is up" in s))
+    check("display, live: nothing but the stand-ins was ever run", [],
+          [x for x in read(os.path.join(FAKE, "calls")).splitlines()
+           if x.split()[0] not in ("wg", "wg-quick", "tc", "ip", "systemctl", "qrencode")])
     p = subprocess.run([sys.executable, TOOL, "monitor", "--replay", REPLAY, "--dump", "--dir", M],
                        stdout=subprocess.PIPE, universal_newlines=True, env=dict(os.environ, TZ="UTC"))
     check("monitor --dump: one line per event",

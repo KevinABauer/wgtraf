@@ -12,10 +12,11 @@ display:
     peak, average and history, the flow by tunnel, and the top users
   * a detail page (d or Enter) for the selected peer
 
-Keys: q quit, m monitor, t traffic, d or Enter detail, Tab tunnels/peers,
-arrows select, x suspend or resume the selected peer or tunnel, X suspend or
-resume the selected peer's whole tunnel, s sort, / filter, p or space pause,
-r reset the session counters, F2 (or w) save the screen to a text file.
+Keys: q quit, ? all the keys, m monitor, t traffic, d or Enter detail, Tab
+tunnels/peers, arrows select, x suspend or resume the selected peer or tunnel,
+X the selected peer's whole tunnel, a add a peer, e change one, D remove one,
+u tunnel up or down, R restart it, s sort, / filter, p or space pause, r reset
+the session counters, F2 (or w) save the screen to a text file.
 
 Commands (wgtraf COMMAND --help for each):
   monitor                      the display (the default)
@@ -44,6 +45,7 @@ import collections
 import contextlib
 import datetime
 import difflib
+import io
 import ipaddress
 import json
 import os
@@ -62,7 +64,7 @@ try:
 except ImportError:          # not a Unix: no locking, and no tunnels to manage either
     fcntl = None
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 RELEASED = "2026-12-16"
 
 DEFAULT_DIR = "/etc/wireguard"
@@ -1842,6 +1844,18 @@ def capture(fn, *args):
         emit = shown
 
 
+def run_command(d, argv):
+    """Run a wgtraf command line inside this process, for the display: (it worked, what it said)."""
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            args = build_parser().parse_args(list(argv) + ["--dir", d])
+    except SystemExit:
+        return False, ["wgtraf did not understand: %s" % " ".join(argv)]
+    with Lock(d):
+        ok, said = capture(args.fn, args)
+    return ok, [line for x in said for line in str(x).split("\n")]
+
+
 def save_text(directory, page, text, when=None):
     """Write a saved screen to a new file in DIRECTORY; never over an existing one."""
     stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(when))
@@ -1873,7 +1887,7 @@ class Display:
         self.sel = {"tunnels": None, "peers": None, "users": None}
         self.pin = {"tunnels": False, "peers": False, "users": False}
         self.paused = self.editing = self.want_poll = False
-        self.message = self.confirm = None
+        self.message = self.confirm = self.asking = self.text = None
         self.dirty = True
         try:
             curses.curs_set(0)
@@ -1896,10 +1910,12 @@ class Display:
                  "ok": curses.color_pair(5) | curses.A_BOLD, "err": curses.color_pair(6) | curses.A_BOLD,
                  "warn": curses.color_pair(2) | curses.A_BOLD, "bar": curses.color_pair(7) | curses.A_BOLD,
                  "head": curses.color_pair(1) | curses.A_BOLD, "sel": curses.color_pair(3) | curses.A_BOLD}
+            curses.init_pair(8, curses.COLOR_WHITE, curses.COLOR_BLACK)     # a QR code: light on dark
+            a["qr"] = curses.color_pair(8) | curses.A_BOLD
         else:
             n, b, r = curses.A_NORMAL, curses.A_BOLD, curses.A_REVERSE
             a = {"body": n, "title": b, "status": r, "resp": n, "ok": n, "err": b, "warn": b, "bar": r,
-                 "head": b, "sel": r}
+                 "head": b, "sel": r, "qr": n}
         self.a = a
         scr.bkgd(" ", a["body"])
 
@@ -2028,8 +2044,8 @@ class Display:
         if note and len(left) + 6 < w - len(right):
             self.put(0, len(left) + 2, (" %s " % note)[:w - len(right) - len(left) - 3],
                      self.a["err"] | self.c.A_REVERSE)
-        {"monitor": self.draw_monitor, "traffic": self.draw_traffic,
-         "detail": self.draw_detail}[self.page](1, 0, h - 2, w)
+        {"monitor": self.draw_monitor, "traffic": self.draw_traffic, "detail": self.draw_detail,
+         "text": self.draw_text}[self.page](1, 0, h - 2, w)
         self.draw_status(h - 1, w)
         scr.refresh()
 
@@ -2078,9 +2094,30 @@ class Display:
         self.box(y, x, h, w, "Peer %s on %s" % (p.label, p.iface), None,
                  [(line, "body") for line in detail_lines(p, self.now(), w - 2, h - 2)])
 
+    def draw_text(self, y, x, h, w):
+        t = self.text
+        if t["qr"]:
+            self.frame(y, x, h, w, "%s: QR code (c hides it)" % t["title"])
+            top = y + 1 + max((h - 2 - len(t["qr"])) // 2, 0)
+            left = x + 1 + max((w - 2 - max(len(q) for q in t["qr"])) // 2, 0)
+            for i, line in enumerate(t["qr"]):
+                self.put(top + i, left, line, self.a["qr"])
+            return
+        rows = [(line.ljust(w - 2)[:w - 2], "body") for line in t["lines"]]
+        t["off"] = max(0, min(t["off"], len(rows) - (h - 2)))
+        shown = rows[t["off"]:t["off"] + h - 2]
+        self.box(y, x, h, w, t["title"], None, shown)
+        if len(rows) > h - 2:
+            note = " %d-%d of %d " % (t["off"] + 1, t["off"] + len(shown), len(rows))
+            self.put(y + h - 1, max(x + 2, x + w - len(note) - 2), note, self.a["title"], w - 4)
+
     def draw_status(self, y, w):
         if self.confirm:
             self.put(y, 0, (" " + self.confirm[0]).ljust(w), self.a["err"] | self.c.A_REVERSE)
+            return
+        if self.asking:
+            self.put(y, 0, (" %s %s_   (Enter, or Esc to leave it)" % tuple(self.asking[:2])).ljust(w),
+                     self.a["status"] | self.c.A_BOLD)
             return
         if self.editing:
             self.put(y, 0, (" Filter: %s_   (Enter keeps it, Esc clears it)" % self.filter).ljust(w),
@@ -2090,48 +2127,201 @@ class Display:
             self.put(y, 0, (" " + self.message[0]).ljust(w), self.message[1])
             return
         self.message = None
-        self.put(y, 0, key_help(self.page, w - 1).ljust(w), self.a["status"])
+        page = ("secret" if self.text["secret"] else "help") if self.page == "text" else self.page
+        self.put(y, 0, key_help(page, w - 1).ljust(w), self.a["status"])
 
     # -- keys
+    def do(self, argv, done=None):
+        """Run a wgtraf command for the user. done: given what it said, when it worked."""
+        if self.readonly:
+            self.say("This is a replay: nothing was changed", True)
+            return
+        ok, lines = run_command(self.args.dir, argv)
+        self.want_poll = True
+        if ok and done:
+            done(lines)
+        else:
+            self.say(lines[-1] if lines else "Done", not ok, 8)
+
+    def ask(self, prompt, fn):
+        """Ask for a line of text on the status line; fn gets it."""
+        self.asking = [prompt, "", fn]
+
+    def target_tunnel(self):
+        """The tunnel under the cursor, or the selected peer's."""
+        if self.which() == "tunnels":
+            return self.selected("tunnels")
+        p = self.selected(self.plist())
+        return self.mon.tunnels.get(p.iface) if p else None
+
+    def own_tunnel(self):
+        t = self.target_tunnel()
+        if t is not None and not t.configured:
+            self.say("%s has no file in %s: wgtraf can not change it" % (t.name, self.args.dir), True)
+            return None
+        return t
+
     def ask_suspend(self, whole_tunnel):
-        def timed(fn, *args):
-            return {"y": lambda: self.act(fn, *args), "h": lambda: self.act(fn, *args + (time.time() + 3600,)),
-                    "d": lambda: self.act(fn, *args + (time.time() + 86400,))}
+        def timed(*argv):
+            return {"y": lambda: self.do(list(argv)), "h": lambda: self.do(list(argv) + ["--for", "1h"]),
+                    "d": lambda: self.do(list(argv) + ["--for", "1d"])}
 
         how = "y = yes, h = for an hour, d = for a day, n = no"
         if self.which() == "tunnels" or whole_tunnel:
-            if self.which() == "tunnels":
-                t = self.selected("tunnels")
-            else:
-                p = self.selected(self.plist())
-                t = self.mon.tunnels.get(p.iface) if p else None
+            t = self.own_tunnel()
             if t is None:
                 return
-            if not t.configured:
-                self.say("%s has no file in %s: nothing to suspend it with" % (t.name, self.args.dir), True)
-            elif t.suspended:
-                self.confirm = ("Resume tunnel %s? y/n" % t.name, {"y": lambda: self.act(resume, t.name, None)})
+            if t.suspended:
+                self.confirm = ("Resume tunnel %s? y/n" % t.name, {"y": lambda: self.do(["resume", t.name])})
             else:
                 self.confirm = ("Suspend tunnel %s, down for all %d peers? %s" % (t.name, len(t.peers), how),
-                                timed(suspend, t.name, None))
+                                timed("suspend", t.name))
             return
         p = self.selected(self.plist())
         if p is None:
             return
         if p.suspended:
             self.confirm = ("Resume %s on %s? y/n" % (p.label, p.iface),
-                            {"y": lambda: self.act(resume, p.iface, p.key)})
+                            {"y": lambda: self.do(["resume", p.iface, p.key])})
         else:
-            self.confirm = ("Suspend %s on %s? %s" % (p.label, p.iface, how), timed(suspend, p.iface, p.key))
+            self.confirm = ("Suspend %s on %s? %s" % (p.label, p.iface, how), timed("suspend", p.iface, p.key))
 
-    def act(self, fn, *args):
-        if self.readonly:
-            self.say("This is a replay: nothing was changed", True)
+    def add_peer(self):
+        t = self.own_tunnel()
+        if t is None:
             return
-        with Lock(self.args.dir):
-            ok, lines = capture(fn, self.args.dir, *args)
-        self.say(lines[-1] if lines else "Done", not ok, 8)
-        self.want_poll = True
+
+        def named(endpoint):
+            more = ["--server-endpoint", endpoint] if endpoint else []
+            self.ask("Name for the new peer on %s:" % t.name,
+                     lambda name: self.do(["peer", "add", t.name, name] + more,
+                                          lambda lines: self.show_config(name, lines)))
+
+        try:
+            known = load(self.args.dir, t.name).interface.cget("Endpoint")
+        except (Fail, OSError):
+            known = None
+        if known:
+            named(None)
+        else:
+            self.ask("Public name or address of this server, for the new peer's configuration:", named)
+
+    def show_config(self, name, lines):
+        """The page a new peer's configuration is shown on, once."""
+        start = lines.index("[Interface]") if "[Interface]" in lines else len(lines)
+        head = [x for x in lines[:start] if x and not x.startswith("#")]
+        if start == len(lines):
+            self.say(head[-1] if head else "Done")
+            return
+        self.text = {"title": "New peer %s" % name, "name": name, "off": 0, "qr": None,
+                     "secret": "\n".join(lines[start:]) + "\n",
+                     "lines": head + ["", "Its configuration, shown this once: the private key in it is kept nowhere.",
+                                      "w saves it to a file, c shows it as a QR code, Esc leaves.", ""] + lines[start:]}
+        if self.page != "text":
+            self.back = self.view()
+        self.page = "text"
+
+    def show_help(self):
+        self.text = {"title": "Keys", "name": None, "off": 0, "qr": None, "secret": None, "lines": HELP_LINES}
+        if self.page != "text":
+            self.back = self.view()
+        self.page = "text"
+
+    def remove_peer(self):
+        p = self.selected(self.plist())
+        if p is not None and self.which() != "tunnels":
+            self.confirm = ("Remove %s from %s for good? y/n" % (p.label, p.iface),
+                            {"y": lambda: self.do(["peer", "remove", p.iface, p.key])})
+
+    def edit_peer(self):
+        p = self.selected(self.plist())
+        if p is None or self.which() == "tunnels":
+            self.say("Move to a peer first (Tab)")
+            return
+
+        def change(option, prompt):
+            return lambda: self.ask(prompt % p.label, lambda text: self.do(["peer", "set", p.iface, p.key, option, text]))
+
+        self.confirm = ("Change %s: n name, l rate limit, q quota, e expiry" % p.label, {
+            "n": change("--name", "New name for %s:"),
+            "l": change("--limit", "Rate limit for %s (10M, 20M/5M down/up, none):"),
+            "q": change("--quota", "Quota for %s (50G, 2G/day, 20G/week, none):"),
+            "e": change("--expires", "%s expires (30d, 2027-01-31, none):")})
+
+    def up_down(self):
+        t = self.own_tunnel()
+        if t is None:
+            return
+        if t.suspended:
+            self.confirm = ("Resume tunnel %s? y/n" % t.name, {"y": lambda: self.do(["resume", t.name])})
+        elif t.up:
+            self.confirm = ("Take tunnel %s down for all %d peers? y/n" % (t.name, len(t.peers)),
+                            {"y": lambda: self.do(["down", t.name])})
+        else:
+            self.confirm = ("Bring tunnel %s up? y/n" % t.name, {"y": lambda: self.do(["up", t.name])})
+
+    def restart(self):
+        t = self.own_tunnel()
+        if t is not None:
+            self.confirm = ("Restart tunnel %s? Its %d peers are cut off for a moment. y/n" % (t.name, len(t.peers)),
+                            {"y": lambda: self.do(["restart", t.name])})
+
+    def leave_text(self):
+        self.text = None            # and with it the private key that was on the screen
+        self.page = self.back if self.back != "text" else "monitor"
+
+    def qr(self):
+        if self.text["qr"]:
+            self.text["qr"] = None
+            return
+        rc, out = run(["qrencode", "-t", "UTF8", "-m", "2"], check=False, stdin=self.text["secret"])
+        code = out.rstrip("\n").split("\n") if rc == 0 and out.strip() else []
+        h, w = self.scr.getmaxyx()
+        if not code:
+            self.say("A QR code needs the qrencode program, which is not installed", True)
+        elif len(code) > h - 4 or max(len(x) for x in code) > w - 2:
+            self.say("The QR code needs a terminal of at least %dx%d" % (max(len(x) for x in code) + 2, len(code) + 4),
+                     True)
+        else:
+            self.text["qr"] = code
+
+    def save_config(self):
+        name = re.sub(r"[^\w.-]", "_", self.text["name"]) + ".conf"
+        path = os.path.join(self.args.save_dir, name)
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(self.text["secret"])
+            self.say("Saved %s, readable by you only" % path, seconds=8)
+        except OSError as e:
+            self.say("Could not save %s: %s" % (path, e.strerror or e), True, 6)
+
+    def key_text(self, ch):
+        c, t = self.c, self.text
+        room = max(self.scr.getmaxyx()[0] - 4, 1)
+        last = max(len(t["lines"]) - room, 0)
+        if ch in (27, 10, 13, c.KEY_ENTER) or (ch in (ord("q"), ord("Q")) and t["secret"]):
+            self.leave_text()
+        elif ch in (ord("q"), ord("Q")):
+            return "quit"
+        elif ch in (ord("?"), ord("h")) and not t["secret"]:
+            self.leave_text()
+        elif ch == c.KEY_UP:
+            t["off"] = max(t["off"] - 1, 0)
+        elif ch == c.KEY_DOWN:
+            t["off"] = min(t["off"] + 1, last)
+        elif ch == c.KEY_PPAGE:
+            t["off"] = max(t["off"] - room, 0)
+        elif ch == c.KEY_NPAGE:
+            t["off"] = min(t["off"] + room, last)
+        elif ch == ord("c") and t["secret"]:
+            self.qr()
+        elif ch in (c.KEY_F2, ord("w"), ord("W")):
+            if t["secret"]:
+                self.save_config()
+            else:
+                self.save()
+        return None
 
     def key(self, ch):
         c = self.c
@@ -2144,6 +2334,25 @@ class Display:
             else:
                 self.say("Nothing changed")
             return None
+        if self.asking:
+            text, fn = self.asking[1], self.asking[2]
+            if ch in (10, 13, c.KEY_ENTER):
+                self.asking = None
+                text = text.strip()
+                if not text:
+                    self.say("Nothing changed")
+                elif text.startswith("-"):
+                    self.say("That can not start with a dash", True)
+                else:
+                    fn(text)
+            elif ch == 27:
+                self.asking = None
+                self.say("Nothing changed")
+            elif ch in (c.KEY_BACKSPACE, 127, 8):
+                self.asking[1] = text[:-1]
+            elif 32 <= ch < 127 and len(text) < 60:
+                self.asking[1] = text + chr(ch)
+            return None
         if self.editing:
             if ch in (10, 13, c.KEY_ENTER):
                 self.editing = False
@@ -2154,13 +2363,15 @@ class Display:
             elif 32 <= ch < 127 and len(self.filter) < 40:
                 self.filter += chr(ch).lower()
             return None
+        if self.page == "text":
+            return self.key_text(ch)
         if ch in (ord("q"), ord("Q")):
             return "quit"
         if ch in (ord("m"), ord("M")):
             self.page = "monitor"
         elif ch in (ord("t"), ord("T")):
             self.page = "monitor" if self.page == "traffic" else "traffic"
-        elif ch in (ord("d"), ord("D"), 10, 13, c.KEY_ENTER):
+        elif ch in (ord("d"), 10, 13, c.KEY_ENTER):
             if self.page == "detail":
                 self.page = self.back
             elif self.which() != "tunnels" and self.selected(self.plist()) is not None:
@@ -2172,9 +2383,9 @@ class Display:
                 self.filter = ""
         elif ch == 9 and self.page == "monitor":
             self.focus = "tunnels" if self.focus == "peers" else "peers"
-        elif ch == c.KEY_UP:
+        elif ch in (c.KEY_UP, ord("k")):
             self.move(-1)
-        elif ch == c.KEY_DOWN:
+        elif ch in (c.KEY_DOWN, ord("j")):
             self.move(1)
         elif ch == c.KEY_PPAGE:
             self.move(-10)
@@ -2191,13 +2402,25 @@ class Display:
             self.editing = True
         elif ch in (ord("p"), ord("P"), ord(" ")):
             self.paused = not self.paused
-        elif ch in (ord("r"), ord("R")):
+        elif ch == ord("r"):
             self.mon.reset()
             self.say("Session counters, peaks and events cleared")
         elif ch == ord("x"):
             self.ask_suspend(False)
         elif ch == ord("X"):
             self.ask_suspend(True)
+        elif ch == ord("a"):
+            self.add_peer()
+        elif ch == ord("e"):
+            self.edit_peer()
+        elif ch == ord("D"):
+            self.remove_peer()
+        elif ch == ord("u"):
+            self.up_down()
+        elif ch == ord("R"):
+            self.restart()
+        elif ch in (ord("?"), ord("h")):
+            self.show_help()
         elif ch in (c.KEY_F2, ord("w"), ord("W")):
             self.save()
         return None
@@ -2229,12 +2452,49 @@ class Display:
 
 
 KEY_HELP = {
-    "monitor": ("q quit", "t traffic", "Tab tunnels", "d detail", "x suspend", "s sort", "/ filter",
-                "F2 save", "p pause", "r reset"),
-    "traffic": ("q quit", "m monitor", "x suspend user", "X suspend tunnel", "s sort", "/ filter",
-                "r reset", "d detail", "F2 save", "p pause"),
-    "detail": ("q quit", "Esc back", "m monitor", "t traffic", "x suspend", "X suspend tunnel", "F2 save"),
+    "monitor": ("q quit", "? keys", "t traffic", "Tab tunnels", "d detail", "x suspend", "a add", "e change",
+                "D remove", "u up/down", "s sort", "/ filter", "F2 save"),
+    "traffic": ("q quit", "? keys", "m monitor", "x suspend user", "X suspend tunnel", "e change", "s sort",
+                "/ filter", "d detail", "r reset", "F2 save"),
+    "detail": ("q quit", "Esc back", "m monitor", "t traffic", "x suspend", "e change", "D remove", "F2 save"),
+    "secret": ("Esc back", "arrows scroll", "w save to a file", "c QR code"),
+    "help": ("Esc back", "arrows scroll", "q quit"),
 }
+HELP_LINES = """\
+Pages
+  m          the monitor page: tunnels, peers, events
+  t          the traffic page: overall flow, flow by tunnel, top users
+  d, Enter   detail of the selected peer (Esc goes back)
+  ?, h       this page
+
+Moving
+  Tab        on the monitor page: between the tunnels and the peers
+  arrows (or k and j), PgUp, PgDn, Home, End
+             move the cursor; on the first row it follows whoever is first
+  s          change the order: name, current rate, traffic this session,
+             total traffic, latest handshake
+  /          show only what matches (tunnel, name, endpoint, address, state, key)
+  p, space   pause
+  r          clear the session counters, peaks and events
+
+Peers
+  x          suspend or resume the selected peer (y, or h for an hour, d for a day)
+  a          add a peer to the selected tunnel: asks its name, then shows its
+             configuration once (w saves it to a file, c shows a QR code)
+  e          change the selected peer: n name, l rate limit, q quota, e expiry
+  D          remove the selected peer for good
+
+Tunnels
+  x          with the cursor on the tunnels: suspend or resume the tunnel
+  X          suspend or resume the selected peer's whole tunnel
+  u          take the tunnel down, or bring it up
+  R          restart the tunnel
+
+Other
+  F2, w      save the screen to a text file
+  q          quit
+
+Every change asks first, and is the same as the wgtraf command of that name.""".split("\n")
 
 
 def key_help(page, width):

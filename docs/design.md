@@ -156,8 +156,17 @@ which `take()` empties, for whoever passes them on.
   list sorted by rate would slide a different peer under the cursor between
   looking and pressing `x`. The question `x` asks names the peer, and acts on
   the one it named.
-- Suspending from the display calls the same functions as the command line,
-  with their messages caught and shown on the status line.
+- Everything the display changes is a wgtraf command line (`["peer", "set",
+  "wg0", KEY, "--limit", "2M"]`) handed to `run_command()`, which parses it
+  with the real parser and runs it in the same process under the lock, with
+  what it says caught for the status line. There is no second implementation
+  to drift, and the same list can be sent to another host.
+- A peer is named by its full public key in those commands, never by its
+  label, so a name that looks like an option or matches two peers cannot
+  send a change to the wrong one. Text typed at a prompt may not start with
+  a dash, for the same reason.
+- A new peer's configuration lives in `Display.text` only while its page is
+  open; leaving the page drops it.
 - The charts and bars are ASCII (`#`), not block characters, so they survive
   any terminal and the text screenshots.
 
@@ -175,6 +184,13 @@ which `take()` empties, for whoever passes them on.
   title is `─ Title ─`, not `┌ Title`.
 - Python on Windows has no curses: there the display tests are skipped and
   only the text builders run. Run the suite on Linux before a release.
+- A command's output can be one string of many lines (a configuration):
+  `run_command()` splits it, or the display cannot find `[Interface]` in it.
+- The live display tests put stand-ins for `wg`, `wg-quick`, `tc`, `ip`,
+  `systemctl` and `qrencode` first on `PATH`. A stand-in that exits non-zero
+  for "nothing to show" makes wgtraf refuse to start, as the real `wg` would.
+  The test tunnel is not called `wg0`, so that a stand-in that failed to
+  shadow the real command could not touch a real tunnel.
 
 ## Tests
 
@@ -183,7 +199,10 @@ with a recorder that plays `wg`, `wg-quick`, `systemctl` and `qrencode`, and
 runs every command against a temporary directory through `main()`. The
 monitor is fed made-up dumps. Where there is a pty the real display is drawn
 from a replay at 80x24, 120x32 and 200x50 with keys typed into it
-(`--keys`, `--snapshot`: undocumented test aids) and read back as text.
+(`--keys`, `--snapshot`: undocumented test aids) and read back as text. The
+display is also run for real, without `--replay`, against stand-in system
+commands, to check that each key changes the file and asks the system for
+the right thing.
 
 `tests/make-demo.py` writes a believable recording with documentation
 addresses; the screens in `docs/screenshots` are that recording at 100x30.

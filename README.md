@@ -13,7 +13,7 @@ Python 3 standard library only.
   tunnel.
 
 ```
- wgtraf 0.4.0  WireGuard tunnels                                                   replay  10:14:50
+ wgtraf 0.5.0  WireGuard tunnels                                                   replay  10:14:50
 ┌─ Overall flow ───────────────────────────────────────────────────────────────────────────────────┐
 │Rx now               31.9 Mb/s   Rx history, full scale 44.2 Mb/s                                 │
 │Tx now               14.0 Mb/s      ## ###   ##       #     # #   #  #  #     ####      #    #  # │
@@ -114,12 +114,18 @@ A peer is named by its name, its public key, or the start of its public key.
 
 | Key | |
 | --- | --- |
+| `?` or `h` | All the keys |
 | `m`, `t` | Monitor page, traffic page |
 | `d` or Enter | Detail of the selected peer; Esc goes back |
 | Tab | On the monitor page: move between the tunnels and the peers |
-| arrows, PgUp, PgDn, Home, End | Move the cursor |
+| arrows (or `k`, `j`), PgUp, PgDn, Home, End | Move the cursor |
 | `x` | Suspend or resume what is under the cursor: a peer, or a tunnel when the cursor is on the tunnels |
 | `X` | Suspend or resume the whole tunnel of the selected peer |
+| `a` | Add a peer to the selected tunnel: asks its name, then shows its configuration once |
+| `e` | Change the selected peer: `n` name, `l` rate limit, `q` quota, `e` expiry |
+| `D` | Remove the selected peer |
+| `u` | Take the selected tunnel down, or bring it up |
+| `R` | Restart the selected tunnel |
 | `s` | Change the order: name, current rate, traffic this session, total traffic, latest handshake |
 | `/` | Filter by tunnel, name, endpoint, address, state or key; Esc clears |
 | `p` or space | Pause |
@@ -127,8 +133,12 @@ A peer is named by its name, its public key, or the start of its public key.
 | F2 or `w` | Save the screen to a text file in `--save-dir` |
 | `q` | Quit |
 
-`x` and `X` always ask first, naming the peer or tunnel: `y` suspends until
-resumed, `h` for an hour, `d` for a day. While the cursor is
+Every change asks first, naming the peer or tunnel, and does exactly what the
+wgtraf command of that name does. For a suspension `y` means until resumed,
+`h` for an hour, `d` for a day. After `a`, the new peer's configuration is on
+the screen once: `w` saves it to a file only you can read (in `--save-dir`),
+`c` shows it as a QR code (needs `qrencode` and a tall enough terminal), and
+leaving the page forgets it. While the cursor is
 on the first row it stays there, on whoever is first now; once moved it stays
 on that peer as the list reorders.
 

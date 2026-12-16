@@ -6,6 +6,19 @@ All notable changes to wgtraf. The format follows
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-16
+
+### Added
+- **Managing from the display:** `a` adds a peer and shows its configuration
+  once (`w` saves it to a file, `c` shows a QR code); `e` changes the selected
+  peer's name, rate limit, quota or expiry; `D` removes it; `u` takes a tunnel
+  down or brings it up; `R` restarts it. Each asks first.
+- `?` (or `h`) lists the keys; `j` and `k` move the cursor like the arrows.
+
+### Changed
+- `D` and `R` are no longer the same as `d` and `r`: `D` removes a peer and
+  `R` restarts a tunnel.
+
 ## [0.4.0] - 2026-12-16
 
 ### Added
