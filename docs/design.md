@@ -1,0 +1,128 @@
+# wgtraf: design notes
+
+Why things are the way they are, and the traps that cost time.
+
+## Shape
+
+- **One file, standard library only**, like dnstraf: it has to run on a bare
+  server with nothing but Python 3 (3.8 and later) and wireguard-tools.
+- **No state of its own.** The wg-quick file is the only record. Peer names,
+  the public endpoint and DNS for generated configurations, and the suspended
+  marks are comments in it, so a tunnel can still be run with plain `wg-quick`
+  and edited by hand, and removing wgtraf loses nothing.
+- **It drives `wg`, `wg-quick`, `ip` and `systemctl`** rather than speaking
+  netlink. Every call goes through `run()`, which is what `--dry-run` and the
+  tests hook.
+
+## The file editor (`Section`, `Conf`)
+
+- A file is kept line for line in sections; reading and writing it back is
+  byte-identical apart from trailing whitespace. Unknown keys and comments
+  are never touched.
+- Comment lines directly above a `[Peer]` header travel with that peer (they
+  are its name in hand-written files, and should go when the peer goes).
+- A suspended peer is its whole block with `#suspended# ` in front of every
+  line. It was chosen over moving the block to another file because wg-quick
+  ignores it, the address stays visibly reserved, and one `sed` undoes it.
+- `Conf.stripped()` is the equivalent of `wg-quick strip`: only the keys `wg`
+  itself knows, and no suspended peers. It goes to `wg syncconf` through a
+  temporary 0600 file, so a change never restarts the tunnel.
+
+## Applying a change to a running tunnel
+
+`apply()` runs `wg syncconf`, then does the one thing wg-quick does at start
+that syncconf does not: routes for AllowedIPs outside the tunnel's own
+networks (`ip route replace` for new ones, `ip route del` for those no longer
+wanted, nothing when `Table = off`). A change of a default route (`/0`) is
+only announced, because wg-quick's policy routing for it is set up at start:
+`wgtraf restart` applies it. Address, MTU and DNS changes likewise need a
+restart, and `set` says so.
+
+## Suspending a tunnel
+
+Down, plus `# Suspended = yes` in `[Interface]`. If the tunnel was enabled at
+boot the unit is disabled and the mark is `boot`, so that resume can enable
+it again. `up` refuses a suspended tunnel so that "suspended" cannot be undone
+by accident.
+
+Tunnels enabled at boot are started and stopped through
+`systemctl start|stop wg-quick@NAME`, not `wg-quick` directly, so that
+systemd's idea of the unit stays true. systemd's unit only reads
+`/etc/wireguard`, so with `--dir` elsewhere wgtraf never calls systemctl.
+
+## Keys
+
+Private keys are 32 random bytes from the kernel, clamped; public keys are
+computed with an X25519 written here from RFC 7748 (checked against the RFC's
+vectors in the tests). It is not constant-time, which matters for a server
+doing handshakes and not for making a key once on the machine that owns it.
+Doing it here means generating a peer needs no `wg` binary and the tests need
+no WireGuard.
+
+A generated peer's private key is printed (or written with `-o`) once and
+kept nowhere. That is deliberate: a server that keeps its clients' private
+keys can impersonate them.
+
+## The monitor
+
+- The source is `wg show all dump`, polled once a second by default. That
+  output carries the private and preshared keys; `parse_dump()` drops them at
+  once and keeps only "has a preshared key".
+- `Monitor.update()` turns consecutive dumps into rates, session totals and
+  events. Counters that go backwards mean the tunnel restarted, and count as
+  no traffic rather than a huge negative rate.
+- Peer state comes from the latest handshake: WireGuard makes a new one about
+  every two minutes while there is traffic, so three minutes without one
+  means the session has lapsed. That is `idle` unless this side sends
+  keepalives, in which case there should have been one and the peer is `down`.
+- The first sample is a baseline: no rates and no events, so starting the
+  monitor does not report every existing peer as new.
+- A tunnel coming up or going down is one event, not one per peer.
+
+## The display
+
+- Each screen is built as plain text rows by functions that know nothing of
+  curses (`tunnel_table`, `peer_table`, `user_table`, `flow_table`,
+  `flow_lines`, `detail_lines`, `event_lines`). `Display` only frames and
+  colours them. That is what lets the tests check the screens anywhere.
+- `layout()` picks the optional columns that fit the width and shares what is
+  left among the columns that may grow, so 72 columns work and 200 are used.
+- Each list has its own cursor. On the first row it follows whoever is first;
+  moved elsewhere it stays on that peer while the list reorders. Otherwise a
+  list sorted by rate would slide a different peer under the cursor between
+  looking and pressing `x`. The question `x` asks names the peer, and acts on
+  the one it named.
+- Suspending from the display calls the same functions as the command line,
+  with their messages caught and shown on the status line.
+- The charts and bars are ASCII (`#`), not block characters, so they survive
+  any terminal and the text screenshots.
+
+## Traps
+
+- argparse: options shared by every command (`--dir`, `--dry-run`) live on
+  the subcommands. `main()` moves them there when they are given before the
+  command, since the top-level parser would otherwise take the bare word as
+  the start of `monitor`'s arguments.
+- Do not test with random keys where the order of peers matters: an unnamed
+  peer is shown by the start of its key, which sorts anywhere.
+- The filter also matches public keys, so a short filter can match a peer by
+  accident of its key.
+- Frame titles sit one cell in from the corner: a screen search for a box
+  title is `─ Title ─`, not `┌ Title`.
+- Python on Windows has no curses: there the display tests are skipped and
+  only the text builders run. Run the suite on Linux before a release.
+
+## Tests
+
+`tests/wgtraf-test.py` loads the single file as a module, replaces `run()`
+with a recorder that plays `wg`, `wg-quick`, `systemctl` and `qrencode`, and
+runs every command against a temporary directory through `main()`. The
+monitor is fed made-up dumps. Where there is a pty the real display is drawn
+from a replay at 80x24, 120x32 and 200x50 with keys typed into it
+(`--keys`, `--snapshot`: undocumented test aids) and read back as text.
+
+`tests/make-demo.py` writes a believable recording with documentation
+addresses; the screens in `docs/screenshots` are that recording at 100x30.
+
+Not covered by the offline suite: `wg syncconf`, `wg-quick` and `ip route`
+doing the real thing. That needs a machine with WireGuard and root.

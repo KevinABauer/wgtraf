@@ -1,0 +1,30 @@
+ wgtraf 0.1.0  WireGuard tunnels                                                   replay  10:14:50
+┌─ Overall flow ───────────────────────────────────────────────────────────────────────────────────┐
+│Rx now               31.9 Mb/s   Rx history, full scale 44.2 Mb/s                                 │
+│Tx now               14.0 Mb/s      ## ###   ##       #     # #   #  #  #     ####      #    #  # │
+│Rx peak              44.2 Mb/s   #################################################################│
+│Tx peak              67.8 Mb/s   Tx history, full scale 67.8 Mb/s                                 │
+│Rx session             285 MiB       #   #  ##  #  ## #                                           │
+│Tx session             285 MiB   ###.####################.###.##.###..##..##########..#.###.#####.│
+└──────────────────────────────────────────────────────────────────────────────────────────────────┘
+┌─ Flow by tunnel ─────────────────────────────────────────────────────────────────────────────────┐
+│Tunnel          State       Users   Rx b/s   Tx b/s    Session  Share Of all traffic              │
+│wg0             up            4/7     3.0M     8.9M    269 MiB    47% #############               │
+│wg1             up            1/1    28.9M     5.1M    301 MiB    53% ###############             │
+│wg2             suspended     0/1        -        -        0 B     0%                             │
+└──────────────────────────────────────────────────────────────────────────────────────────────────┘
+┌─ Top users by traffic this session ──────────────────────────────────────────────────────────────┐
+│  # User             Tunnel     Rx b/s   Tx b/s    Session  Share State Of all traffic       Total│
+│  1 toronto          wg1         28.9M     5.1M    301 MiB    53% up    ########           436 MiB│
+│  2 alice-laptop     wg0        781.2k     5.4M    198 MiB    35% up    #####             1.34 GiB│
+│  3 osaka-office     wg0          2.1M     2.6M   65.7 MiB    12% up    ##                 568 MiB│
+│  4 bob-phone        wg0         68.1k   742.9k   5.61 MiB     1% up                       711 MiB│
+│  5 frank-phone      wg0         22.1k    54.5k    333 KiB     0% up                       648 MiB│
+│  6 erin-laptop      wg0             0        0        0 B     0% idle                    1.02 GiB│
+│  7 carol-tablet     wg0             -        -        0 B     0% susp                           -│
+│  8 dave-desktop     wg0             0        0        0 B     0% never                        0 B│
+│  9 backup-site      wg2             -        -        0 B     0% off                            -│
+│                                                                                                  │
+│                                                                                                  │
+└──────────────────────────────────────────────────────────────────────────────────────────────────┘
+ q quit  m monitor  x suspend user  X suspend tunnel  s sort  / filter  r reset  d detail  F2 save

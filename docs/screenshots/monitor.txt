@@ -1,0 +1,30 @@
+ wgtraf 0.1.0  WireGuard tunnels                                                   replay  10:14:50
+┌─ Tunnels ────────────────────────────────────────────────────────────────────────────────────────┐
+│Tunnel       State      Port   Peers   Rx b/s   Tx b/s   Rx total   Tx total Rx session Tx session│
+│wg0          up        51820     4/7     3.0M     8.9M   1.63 GiB   2.61 GiB   60.6 MiB    209 MiB│
+│wg1          up        51821     1/1    28.9M     5.1M    299 MiB    137 MiB    224 MiB   76.8 MiB│
+│wg2          suspended     -     0/1        -        -          -          -        0 B        0 B│
+└──────────────────────────────────────────────────────────────────────────────────────────────────┘
+┌─ Peers by name ──────────────────────────────────────────────────────────────────────────────────┐
+│Tunnel   Peer           Endpoint               Handshk   Rx b/s   Tx b/s State Allowed IPs        │
+│wg0      alice-laptop   198.51.100.7:40000         39s   781.2k     5.4M up    10.8.0.2/32        │
+│wg0      bob-phone      203.0.113.201:40711         2s    68.1k   742.9k up    10.8.0.3/32        │
+│wg0      carol-tablet   -                            -        -        - susp  10.8.0.5/32        │
+│wg0      dave-desktop   -                        never        0        0 never 10.8.0.6/32        │
+│wg0      erin-laptop    198.51.100.88:38211     1h 31m        0        0 idle  10.8.0.7/32        │
+│wg0      frank-phone    198.51.100.140:9021     1m 43s    22.1k    54.5k up    10.8.0.8/32        │
+│wg0      osaka-office   203.0.113.9:51820       1m 39s     2.1M     2.6M up    10.8.0.4/32, 192.1~│
+│wg1      toronto        192.0.2.50:51821            5s    28.9M     5.1M up    10.9.0.2/32, 192.1~│
+│wg2      backup-site    -                            -        -        - off   10.10.0.2/32       │
+│                                                                                                  │
+│                                                                                                  │
+│                                                                                                  │
+└──────────────────────────────────────────────────────────────────────────────────────────────────┘
+┌─ Events ─────────────────────────────────────────────────────────────────────────────────────────┐
+│10:14:00  wg0      frank-phone    added   peer added                                              │
+│10:14:11  wg0      alice-laptop   rekey   new handshake                                           │
+│10:14:15  wg0      bob-phone      roam    198.51.100.23:51123 -> 203.0.113.201:40711              │
+│10:14:45  wg1      toronto        rekey   new handshake                                           │
+│10:14:48  wg0      bob-phone      rekey   new handshake                                           │
+└──────────────────────────────────────────────────────────────────────────────────────────────────┘
+ q quit  t traffic  Tab tunnels  d detail  x suspend  s sort  / filter  F2 save  p pause  r reset
