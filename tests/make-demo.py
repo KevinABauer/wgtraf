@@ -3,8 +3,12 @@
 tunnels' files and ninety seconds of 'wg show all dump' output for them. All
 names and addresses are documentation ones and the keys are made up.
 
-    python3 tests/make-demo.py /tmp/wgtraf-demo
-    ./wgtraf --dir /tmp/wgtraf-demo/wireguard --replay /tmp/wgtraf-demo/replay.txt
+    python3 tests/make-demo.py          # prints the wgtraf command to run
+    python3 tests/make-demo.py DIR      # into DIR, which must not exist yet
+
+Without DIR the recording goes to a new directory only you can read. It never
+writes into a directory that is already there: wgtraf is usually run as root,
+and a fixed name under /tmp could be a link somebody else put there.
 
 The screens in the README come from this (docs/screenshots).
 """
@@ -13,6 +17,7 @@ import hashlib
 import os
 import random
 import sys
+import tempfile
 
 
 def key(name):
@@ -37,9 +42,13 @@ TUNNELS = [("wg0", "10.8.0.1/24", 51820, False), ("wg1", "10.9.0.1/30", 51821, F
            ("wg2", "10.10.0.1/30", 51822, True)]
 
 
-def main(out):
+def main(out=None):
+    if out is None:
+        out = tempfile.mkdtemp(prefix="wgtraf-demo-")
+    else:
+        os.mkdir(out, 0o700)        # fails if it exists, link or not
     conf_dir = os.path.join(out, "wireguard")
-    os.makedirs(conf_dir, exist_ok=True)
+    os.mkdir(conf_dir, 0o700)
     for name, address, port, suspended in TUNNELS:
         lines = ["[Interface]"] + (["# Suspended = yes"] if suspended else [])
         lines += ["PrivateKey = " + key(name + " private"), "Address = " + address, "ListenPort = %d" % port]
@@ -94,6 +103,9 @@ def main(out):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
+    if len(sys.argv) > 2 or sys.argv[1:2] in (["-h"], ["--help"]):
         sys.exit(__doc__)
-    main(sys.argv[1])
+    try:
+        main(*sys.argv[1:])
+    except OSError as e:
+        sys.exit("make-demo: %s: %s" % (e.strerror, e.filename))

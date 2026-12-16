@@ -191,9 +191,11 @@ when the tunnel goes down, which drops the names and the suspended peers.
 ## Trying it without WireGuard
 
 ```sh
-python3 tests/make-demo.py /tmp/wgtraf-demo
-./wgtraf --dir /tmp/wgtraf-demo/wireguard --replay /tmp/wgtraf-demo/replay.txt
+python3 tests/make-demo.py        # or: make demo
 ```
+
+It writes a recording to a new private directory and prints the `wgtraf`
+command that plays it.
 
 `--replay` shows recorded `wg show all dump` output (each dump under a line
 `@ UNIX-TIME`) instead of the running tunnels, and changes nothing.

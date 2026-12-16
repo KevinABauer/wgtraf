@@ -19,4 +19,4 @@ test:
 
 # A recording to try the display with: no WireGuard or root needed.
 demo:
-	$(PYTHON) tests/make-demo.py /tmp/wgtraf-demo
+	$(PYTHON) tests/make-demo.py
