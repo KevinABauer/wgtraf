@@ -143,6 +143,26 @@ a bounded queue and a timeout, so a hook that hangs cannot stall the monitor.
 The monitor keeps two lists of events: `events` for the screen, and `fresh`,
 which `take()` empties, for whoever passes them on.
 
+## Ping
+
+`Prober` speaks ICMP itself (raw socket, falling back to the unprivileged
+datagram kind) rather than running `ping` once per peer per second. It never
+waits: each round sends one echo per target and collects whatever answers
+came in since the last round. Because answers are read up to a second late,
+the round trip is taken from the kernel's receive time (`SO_TIMESTAMP`), not
+from when wgtraf got round to reading. Every echo carries a random token so
+that other programs' pings, and the copies of our own requests a raw socket
+sees on the loopback, are not counted.
+
+Only peers in state `up` are pinged: a packet to an idle peer makes WireGuard
+start a handshake, which would turn every reachable `idle` peer into `up` and
+make the monitor change what it measures. `loss` is only reported for a peer
+that has answered before, since many peers never answer ping at all.
+
+`doctor` is `check_conf()` plus what can be seen of the running tunnel, with
+the checks ordered so that the first failure is the explanation and the rest
+is not printed. Its `ping()` is a `Prober` used synchronously.
+
 ## The display
 
 - Each screen is built as plain text rows by functions that know nothing of
@@ -182,6 +202,9 @@ which `take()` empties, for whoever passes them on.
   accident of its key.
 - Frame titles sit one cell in from the corner: a screen search for a box
   title is `─ Title ─`, not `┌ Title`.
+- The live display tests ping real addresses: the test tunnel's network is
+  inside 127.0.0.0/8, so the echoes never leave the machine (and are
+  answered, which a made-up 10.x network would not be).
 - Python on Windows has no curses: there the display tests are skipped and
   only the text builders run. Run the suite on Linux before a release.
 - A command's output can be one string of many lines (a configuration):

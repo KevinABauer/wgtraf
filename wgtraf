@@ -23,6 +23,8 @@ Commands (wgtraf COMMAND --help for each):
   watch                        no display: events to stdout, syslog or a command
   status, top                  the same figures as text or JSON
   list, check                  tunnels configured here; problems in them
+  doctor                       why a tunnel or a peer is not working
+  apply                        bring a running tunnel in line with its file
   add, remove, set, import     a tunnel
   up, down, restart            a tunnel now
   enable, disable              a tunnel at boot
@@ -53,6 +55,8 @@ import re
 import shlex
 import shutil
 import signal
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -64,7 +68,7 @@ try:
 except ImportError:          # not a Unix: no locking, and no tunnels to manage either
     fcntl = None
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 RELEASED = "2026-12-16"
 
 DEFAULT_DIR = "/etc/wireguard"
@@ -91,11 +95,12 @@ F2_SEQUENCES = ("OQ", "[12~", "[[B", "[2Q")
 STATE_TAG = {"up": "ok", "down": "err", "idle": "body", "never": "body", "susp": "warn", "off": "resp"}
 EVENT_TAG = {"up": "ok", "tun-up": "ok", "resume": "ok", "down": "err", "tun-dn": "err",
              "removed": "warn", "susp": "warn", "roam": "resp", "rekey": "body", "idle": "body",
-             "added": "resp", "rate": "err", "rate-ok": "ok"}
+             "added": "resp", "rate": "err", "rate-ok": "ok", "loss": "err", "reply": "ok"}
 EVENT_KINDS = ("tun-up", "tun-dn", "up", "down", "idle", "rekey", "roam", "added", "removed", "susp",
-               "resume", "rate", "rate-ok")
+               "resume", "rate", "rate-ok", "loss", "reply")
 NOTIFY_DEFAULT = tuple(k for k in EVENT_KINDS if k not in ("rekey", "idle"))    # those two are routine
-URGENT = ("tun-dn", "down", "rate")
+URGENT = ("tun-dn", "down", "rate", "loss")
+SO_TIMESTAMP = getattr(socket, "SO_TIMESTAMP", 29)      # Linux: the kernel's receive time with each packet
 
 DRY = False
 
@@ -148,6 +153,12 @@ def fmt_age(sec):
     if sec < 86400:
         return "%dh %02dm" % (sec // 3600, sec % 3600 // 60)
     return "%dd %02dh" % (sec // 86400, sec % 86400 // 3600)
+
+
+def fmt_ms(sec):
+    if sec < 0.001:
+        return "%.1fms" % (sec * 1000)
+    return "%dms" % round(sec * 1000) if sec < 0.9995 else "%.1fs" % sec
 
 
 def fmt_dur(sec):
@@ -1269,6 +1280,178 @@ class ConfCache:
 
 # ------------------------------------------------------------------- monitor
 
+def icmp_checksum(data):
+    if len(data) % 2:
+        data += b"\0"
+    total = sum(struct.unpack("!%dH" % (len(data) // 2), data))
+    total = (total >> 16) + (total & 0xFFFF)
+    total += total >> 16
+    return ~total & 0xFFFF
+
+
+class Health:
+    """How one peer has been answering ping."""
+
+    def __init__(self):
+        self.results = collections.deque(maxlen=20)     # round-trip times, None for no answer
+        self.rtt = self.avg = None
+        self.misses = 0
+        self.ever = self.lost = False
+
+    def hit(self, rtt):
+        self.results.append(rtt)
+        self.rtt = rtt
+        self.avg = rtt if self.avg is None else 0.8 * self.avg + 0.2 * rtt
+        self.misses, self.ever = 0, True
+
+    def miss(self):
+        self.results.append(None)
+        self.rtt = None
+        self.misses += 1
+
+    @property
+    def loss(self):
+        return 100 * sum(1 for r in self.results if r is None) // len(self.results) if self.results else None
+
+
+class Prober:
+    """Pings addresses inside the tunnels, one echo each per round, without waiting for the answers:
+    they are collected at the next round, timed by the kernel's own receive time."""
+    TIMEOUT, LOST_AFTER = 2.0, 5
+
+    def __init__(self, opener=None, clock=time.time):
+        self.token = os.urandom(8)          # in every echo, so that only our own answers count
+        self.ident = os.getpid() & 0xFFFF
+        self.seq = 0
+        self.opener, self.clock = opener or self.open, clock
+        self.socks, self.sent, self.stats = {}, {}, {}
+        self.error = None
+
+    @staticmethod
+    def open(version):
+        """A non-blocking ICMP socket: (socket, whether it is a raw one). Raw needs root."""
+        family, proto = ((socket.AF_INET, socket.IPPROTO_ICMP) if version == 4
+                         else (socket.AF_INET6, socket.IPPROTO_ICMPV6))
+        error = None
+        for kind in (socket.SOCK_RAW, socket.SOCK_DGRAM):
+            try:
+                s = socket.socket(family, kind, proto)
+            except OSError as e:
+                error = e
+                continue
+            s.setblocking(False)
+            try:
+                s.setsockopt(socket.SOL_SOCKET, SO_TIMESTAMP, 1)
+            except OSError:
+                pass
+            return s, kind == socket.SOCK_RAW
+        raise error
+
+    def sock(self, version):
+        if version not in self.socks:
+            try:
+                self.socks[version] = self.opener(version)
+            except OSError as e:
+                self.socks[version] = None
+                self.error = "ping: %s" % (e.strerror or e)
+        return self.socks[version]
+
+    def send(self, key, addr):
+        ip = ipaddress.ip_address(addr)
+        got = self.sock(ip.version)
+        if got is None:
+            return
+        self.seq = (self.seq + 1) & 0xFFFFFFFF
+        packet = struct.pack("!BBHHH", 8 if ip.version == 4 else 128, 0, 0, self.ident, self.seq & 0xFFFF)
+        packet += self.token + struct.pack("!I", self.seq)
+        if ip.version == 4:                 # for IPv6 the kernel fills the checksum in
+            packet = packet[:2] + struct.pack("!H", icmp_checksum(packet)) + packet[4:]
+        try:
+            got[0].sendto(packet, (str(ip), 0))
+        except OSError:
+            self.stats.setdefault(key, Health()).miss()
+            return
+        self.sent[self.seq] = (key, self.clock())
+
+    def read(self, now):
+        """Take the answers that have come in; returns whose they were."""
+        out = []
+        for version, got in self.socks.items():
+            while got is not None:
+                try:
+                    data, anc, _, _ = got[0].recvmsg(2048, 128)
+                except OSError:             # nothing more to read
+                    break
+                when = now
+                for level, kind, cdata in anc:
+                    if level == socket.SOL_SOCKET and kind == SO_TIMESTAMP and len(cdata) >= struct.calcsize("ll"):
+                        sec, usec = struct.unpack("ll", cdata[:struct.calcsize("ll")])
+                        when = sec + usec / 1e6
+                if version == 4 and got[1] and data and data[0] >> 4 == 4:
+                    data = data[(data[0] & 15) * 4:]        # a raw IPv4 socket hands over the IP header too
+                if len(data) < 20 or data[0] not in (0, 129) or data[8:16] != self.token:
+                    continue
+                hit = self.sent.pop(struct.unpack("!I", data[16:20])[0], None)
+                if hit:
+                    self.stats.setdefault(hit[0], Health()).hit(max(when - hit[1], 0.0))
+                    out.append(hit[0])
+        return out
+
+    def tick(self, targets):
+        """One round. targets: {key: address}. Returns [(key, 'loss' or 'reply')]: a peer that had been
+        answering and has now missed several in a row, and one that answers again."""
+        now, changes = self.clock(), []
+        for key in self.read(now):
+            if self.stats[key].lost:
+                self.stats[key].lost = False
+                changes.append((key, "reply"))
+        for seq, (key, since) in list(self.sent.items()):
+            if now - since >= self.TIMEOUT:
+                del self.sent[seq]
+                h = self.stats.setdefault(key, Health())
+                h.miss()
+                if h.ever and not h.lost and h.misses >= self.LOST_AFTER:
+                    h.lost = True
+                    changes.append((key, "loss"))
+        for key in [k for k in self.stats if k not in targets]:
+            del self.stats[key]
+        for key, addr in targets.items():
+            self.send(key, addr)
+        return changes
+
+    def close(self):
+        for got in self.socks.values():
+            if got is not None:
+                got[0].close()
+        self.socks = {}
+
+
+def ping(addr, count=3, spread=1.0):
+    """Ping an address a few times and wait for the answers: their round-trip times, in seconds.
+    None when this process may not ping at all."""
+    p = Prober()
+    try:
+        for _ in range(count):
+            p.tick({"it": addr})
+            time.sleep(spread / count)
+        time.sleep(0.3)
+        p.read(time.time())
+        if p.error:
+            return None
+        h = p.stats.get("it")
+        return [r for r in h.results if r is not None] if h else []
+    finally:
+        p.close()
+
+
+def fmt_ping(h):
+    if h is None:
+        return "-"
+    if h.rtt is not None:
+        return fmt_ms(h.rtt)
+    return "lost" if h.misses else "..."
+
+
 class PeerStat:
     def __init__(self, iface, key):
         self.iface, self.key, self.name = iface, key, None
@@ -1282,6 +1465,7 @@ class PeerStat:
         self.alert = False
         self.expires = None                 # from the file: when it is to be suspended
         self.why = ""                       # and, suspended, why
+        self.health = None                  # how it answers ping, while the peers are being pinged
         self.quota = None                   # (bytes, period, text)
         self.limit = ""                     # '20M/5M'
         self.used = None                    # bytes this period, where usage is being counted
@@ -1290,6 +1474,17 @@ class PeerStat:
     @property
     def label(self):
         return self.name or self.key[:10]
+
+    @property
+    def host(self):
+        """Its own address inside the tunnel: the first single address among its AllowedIPs."""
+        for a in split_list(self.allowed):
+            try:
+                if is_host(a):
+                    return a.split("/")[0]
+            except ValueError:
+                pass
+        return None
 
 
 class TunnelStat:
@@ -1328,6 +1523,7 @@ class Monitor:
 
     def __init__(self, only=None):
         self.only = only
+        self.prober = None                  # a Prober while the peers that are up are being pinged
         self.limit = None                   # (bytes a second, seconds): the alert rate
         self.tunnels = {}
         self.events = collections.deque(maxlen=2000)
@@ -1500,6 +1696,33 @@ class Monitor:
             self.hist.append((self.rx_rate, self.tx_rate))
             self.peak_rx, self.peak_tx = max(self.peak_rx, self.rx_rate), max(self.peak_tx, self.tx_rate)
         self.last = now
+        self.probe(now)
+
+    def probe(self, now):
+        """Ping the peers that are up (only those: a ping would wake an idle tunnel), and note the
+        ones that stop answering although their handshake is recent."""
+        peers = {}
+        for t in self.tunnels.values():
+            for p in t.peers.values():
+                p.health = None
+                if self.prober is not None and p.live and p.state == "up" and p.host:
+                    peers[(t.name, p.key)] = p
+        if self.prober is None:
+            return
+        for key, what in self.prober.tick({k: p.host for k, p in peers.items()}):
+            if key in peers:
+                self.event(now, key[0], peers[key], what,
+                           "no answer to %d pings although the handshake is recent" % Prober.LOST_AFTER
+                           if what == "loss" else "answers ping again")
+        for key, p in peers.items():
+            p.health = self.prober.stats.get(key)
+
+    def set_probe(self, on):
+        if on and self.prober is None:
+            self.prober = Prober()
+        elif not on and self.prober is not None:
+            self.prober.close()
+            self.prober = None
 
     def tunnel_list(self):
         return [self.tunnels[n] for n in sorted(self.tunnels)]
@@ -1527,7 +1750,9 @@ class Monitor:
                     "name": p.name, "public_key": p.key, "state": p.state, "endpoint": p.endpoint,
                     "allowed_ips": p.allowed, "latest_handshake": p.handshake, "keepalive": p.keepalive,
                     "preshared_key": p.psk, "rx": p.rx, "tx": p.tx, "rx_rate": p.rx_rate,
-                    "tx_rate": p.tx_rate} for p in sorted(t.peers.values(), key=lambda p: p.label.lower())],
+                    "tx_rate": p.tx_rate, "ping": p.health.rtt if p.health else None,
+                    "ping_loss": p.health.loss if p.health else None}
+                    for p in sorted(t.peers.values(), key=lambda p: p.label.lower())],
             } for t in self.tunnel_list()]}
 
 
@@ -1541,6 +1766,8 @@ PEER_COLS = [("Tunnel", 7, 12, False, 0), ("Peer", 13, 24, False, 0), ("Endpoint
              ("Handshk", 8, 8, True, 0), ("Rx b/s", 7, 8, True, 0), ("Tx b/s", 7, 8, True, 0),
              ("State", 5, 5, False, 0), ("Allowed IPs", 18, 40, False, 1),
              ("Rx total", 9, 10, True, 2), ("Tx total", 9, 10, True, 2)]
+PEER_COLS_PING = [("Tunnel", 6, 12, False, 0), ("Peer", 12, 24, False, 0)] + PEER_COLS[2:7] + [
+    ("Ping", 6, 6, True, 0), ("Loss", 4, 4, True, 1)] + [(t, a, b, r, p + 1) for t, a, b, r, p in PEER_COLS[7:]]
 USER_COLS = [("#", 3, 3, True, 0), ("User", 14, 24, False, 0), ("Tunnel", 7, 12, False, 0),
              ("Rx b/s", 7, 8, True, 0), ("Tx b/s", 7, 8, True, 0), ("Session", 9, 10, True, 0),
              ("Share", 6, 6, True, 0), ("State", 5, 5, False, 0), ("Of all traffic", 14, 30, False, 1),
@@ -1570,8 +1797,8 @@ def tunnel_table(tunnels, width):
     return header(spec, width), rows
 
 
-def peer_table(peers, now, width):
-    spec = layout(PEER_COLS, width)
+def peer_table(peers, now, width, ping=False):
+    spec = layout(PEER_COLS_PING if ping else PEER_COLS, width)
     rows = []
     for p in peers:
         dash = None if p.live else "-"
@@ -1579,7 +1806,8 @@ def peer_table(peers, now, width):
             "Tunnel": p.iface, "Peer": p.label, "Endpoint": p.endpoint or "-",
             "Handshk": dash or (fmt_age(now - p.handshake) if p.handshake else "never"),
             "Rx b/s": dash or fmt_rate_short(p.rx_rate), "Tx b/s": dash or fmt_rate_short(p.tx_rate),
-            "State": p.state, "Allowed IPs": p.allowed or "-",
+            "State": p.state, "Allowed IPs": p.allowed or "-", "Ping": fmt_ping(p.health),
+            "Loss": "%d%%" % p.health.loss if p.health and p.health.loss is not None else "-",
             "Rx total": dash or fmt_bytes(p.rx), "Tx total": dash or fmt_bytes(p.tx)}, width),
             STATE_TAG.get(p.state, "body")))
     return header(spec, width), rows
@@ -1669,6 +1897,16 @@ def detail_lines(p, now, width, height):
            ("Endpoint", p.endpoint or "-"), ("Allowed IPs", p.allowed or "-"), ("Latest handshake", hs),
            ("Keepalive", "every %d s" % p.keepalive if p.keepalive else "off"),
            ("Preshared key", "yes" if p.psk else "no")]
+    if p.health is not None:
+        h = p.health
+        if h.rtt is not None:
+            said = "%s now, %s on average, %d%% of the last %d lost" % (fmt_ms(h.rtt), fmt_ms(h.avg), h.loss,
+                                                                       len(h.results))
+        elif h.ever:
+            said = "no answer to the last %d, though it answered before" % h.misses
+        else:
+            said = "no answer yet (it may simply not answer ping)" if h.misses else "waiting for the first answer"
+        top.append(("Ping", said))
     if p.expires:
         top.append(("Expires", "%s (%s)" % (local(p.expires), fmt_left(p.expires, now))))
     if p.suspended:
@@ -2040,7 +2278,8 @@ class Display:
                                     time.strftime("%H:%M:%S"))
         self.put(0, 0, (left + " " * w)[:w - len(right)] + right, self.a["bar"])
         over = sum(1 for t in self.mon.tunnels.values() for p in t.peers.values() if p.alert)
-        note = self.mon.error or ("PAUSED" if self.paused else "%d OVER THE ALERT RATE" % over if over else "")
+        note = (self.mon.error or (self.mon.prober.error if self.mon.prober else None)
+                or ("PAUSED" if self.paused else "%d OVER THE ALERT RATE" % over if over else ""))
         if note and len(left) + 6 < w - len(right):
             self.put(0, len(left) + 2, (" %s " % note)[:w - len(right) - len(left) - 3],
                      self.a["err"] | self.c.A_REVERSE)
@@ -2060,7 +2299,7 @@ class Display:
             ph = h - th - eh
         head, rows = tunnel_table(tunnels, w - 2)
         self.box(y, x, th, w, "Tunnels", head, rows, self.cur["tunnels"] if self.focus == "tunnels" else None)
-        head, rows = peer_table(peers, self.now(), w - 2)
+        head, rows = peer_table(peers, self.now(), w - 2, self.mon.prober is not None)
         title = "Peers by %s" % SORT_LABEL[self.sort_now()]
         if self.filter:
             title += ", matching '%s'" % self.filter
@@ -2421,6 +2660,14 @@ class Display:
             self.restart()
         elif ch in (ord("?"), ord("h")):
             self.show_help()
+        elif ch == ord("g"):
+            if self.readonly:
+                self.say("This is a replay: there is nobody to ping", True)
+            else:
+                self.mon.set_probe(self.mon.prober is None)
+                self.say("Pinging the peers that are up: see the Ping column, and d for one peer"
+                         if self.mon.prober else "No longer pinging")
+                self.want_poll = True
         elif ch in (c.KEY_F2, ord("w"), ord("W")):
             self.save()
         return None
@@ -2453,7 +2700,7 @@ class Display:
 
 KEY_HELP = {
     "monitor": ("q quit", "? keys", "t traffic", "Tab tunnels", "d detail", "x suspend", "a add", "e change",
-                "D remove", "u up/down", "s sort", "/ filter", "F2 save"),
+                "D remove", "u up/down", "g ping", "s sort", "/ filter", "F2 save"),
     "traffic": ("q quit", "? keys", "m monitor", "x suspend user", "X suspend tunnel", "e change", "s sort",
                 "/ filter", "d detail", "r reset", "F2 save"),
     "detail": ("q quit", "Esc back", "m monitor", "t traffic", "x suspend", "e change", "D remove", "F2 save"),
@@ -2476,6 +2723,9 @@ Moving
   /          show only what matches (tunnel, name, endpoint, address, state, key)
   p, space   pause
   r          clear the session counters, peaks and events
+  g          ping the peers that are up, or stop: a Ping column on the monitor
+             page, more in a peer's detail; a peer that stops answering although
+             its handshake is recent is an event
 
 Peers
   x          suspend or resume the selected peer (y, or h for an hour, d for a day)
@@ -2624,6 +2874,7 @@ def cmd_monitor(a):
         live_dump()         # fail here, in plain text, rather than behind the display
     mon, cache = Monitor(a.interface), ConfCache(a.dir)
     mon.limit = parse_rate(a.alert_rate) if a.alert_rate else None
+    mon.set_probe(a.ping and frames is None)
     notifier = make_notifier(a)
     if a.dump:
         try:
@@ -2655,6 +2906,7 @@ def cmd_watch(a):
 
 def sample(a):
     mon, cache = Monitor(a.interface), ConfCache(a.dir)
+    mon.set_probe(getattr(a, "ping", False))
     mon.update(parse_dump(live_dump()), cache.load(), time.time(), cache.usage())
     if a.seconds > 0:
         time.sleep(a.seconds)
@@ -2678,7 +2930,7 @@ def cmd_status(a):
     head, rows = tunnel_table(mon.tunnel_list(), width)
     for line in [head] + [r for r, _ in rows]:
         emit(line.rstrip())
-    head, rows = peer_table(mon.peers(a.sort), mon.last, width)
+    head, rows = peer_table(mon.peers(a.sort), mon.last, width, a.ping)
     emit("")
     for line in [head] + [r for r, _ in rows]:
         emit(line.rstrip())
@@ -3155,6 +3407,164 @@ def cmd_peer_list(a):
     return 0
 
 
+def cmd_apply(a):
+    conf = load(a.dir, a.iface)
+    if not apply(a.dir, a.iface, conf):
+        emit("%s is down: there is nothing to bring in line" % a.iface)
+        return 0
+    emit("%s now runs what its file says" % a.iface)
+    return 0
+
+
+def doctor(d, iface, ident=None):
+    """Look for why a tunnel, or one peer of it, is not working: [(level, text)], level one of
+    'ok', 'note', 'warn', 'fail'. Lines that follow a finding and explain it have level ''."""
+    out = []
+
+    def say(level, text, *more):
+        out.append((level, text))
+        out.extend(("", m) for m in more)
+
+    conf = load(d, iface)
+    it = conf.interface
+    ports = {}
+    for name, other in load_all(d).items():
+        if other.interface is not None and other.interface.get("ListenPort"):
+            ports.setdefault(other.interface.get("ListenPort"), []).append(name)
+    found = check_conf(d, iface, conf, ports)
+    for severity, text in found:
+        say("fail" if severity == "error" else "warn", "file: " + text)
+    if not found:
+        say("ok", "the file %s is in order" % conf_path(d, iface))
+    if it.cget("Suspended"):
+        say("fail", "%s is suspended%s" % (iface, " " + held_why(it, time.time()) if it.cget("Resume") else ""),
+            "'wgtraf resume %s' brings it back" % iface)
+        return out
+    if iface not in up_ifaces():
+        say("fail", "%s is down" % iface, "'wgtraf up %s' brings it up" % iface)
+        return out
+    rc, text = run(["wg", "show", "all", "dump"], check=False)
+    live = parse_dump(text).get(iface) if rc == 0 else None
+    if live is None:
+        say("fail", "wg does not show %s although it is up" % iface)
+        return out
+    port = it.get("ListenPort")
+    if port and str(live["port"]) != port:
+        say("warn", "%s listens on UDP port %s but its file says %s" % (iface, live["port"], port),
+            "'wgtraf apply %s' brings it in line" % iface)
+    else:
+        say("ok", "%s is up%s" % (iface, ", listening on UDP port %s" % live["port"] if live["port"] else ""))
+    if live["port"]:
+        say("note", "UDP port %s must be open in this host's firewall, and forwarded to it if it is behind "
+                    "NAT (not something wgtraf can see)" % live["port"])
+    rc, text = run(["timedatectl", "show", "-p", "NTPSynchronized", "--value"], check=False)
+    if rc == 0 and text.strip() == "no":
+        say("warn", "this host's clock is not synchronised",
+            "if it ever jumps backwards, peers refuse this side's handshakes until it has caught up")
+    running = {r["key"]: r for r in live["peers"]}
+    now = time.time()
+    if ident is None:
+        counts = collections.Counter()
+        for p in conf.peers:
+            row = running.get(p.get("PublicKey"))
+            if p.suspended:
+                counts["suspended"] += 1
+            elif row is None:
+                counts["not in the running tunnel"] += 1
+                say("warn", "%s is in the file but not in the running tunnel" % (p.name or p.get("PublicKey")),
+                    "'wgtraf apply %s' brings it in line" % iface)
+            elif not row["handshake"]:
+                counts["never connected"] += 1
+            elif now - row["handshake"] <= ALIVE:
+                counts["up"] += 1
+            else:
+                counts["quiet"] += 1
+        for key in running:
+            if not any(p.get("PublicKey") == key for p in conf.peers):
+                say("warn", "a peer in the running tunnel is not in the file: %s" % key,
+                    "it was added with wg itself and goes at the next restart; 'wgtraf apply %s' removes it now" % iface)
+        say("note", "peers: " + (", ".join("%d %s" % (n, what) for what, n in sorted(counts.items())) or "none"),
+            "'wgtraf doctor %s PEER' looks into one of them" % iface)
+        return out
+    p = conf.find_peer(ident)
+    who = p.name or (p.get("PublicKey") or "")[:10]
+    if p.suspended:
+        say("fail", "%s is suspended%s" % (who, ": " + held_why(p, now) if held_why(p, now) else ""),
+            "'wgtraf resume %s %s' brings it back" % (iface, who))
+        return out
+    row = running.get(p.get("PublicKey"))
+    if row is None:
+        say("fail", "%s is in the file but not in the running tunnel" % who,
+            "'wgtraf apply %s' brings the tunnel in line with its file" % iface)
+        return out
+    nets = p.values("AllowedIPs")
+    if sorted(split_list(row["allowed"])) != sorted(str(ipaddress.ip_network(n, strict=False)) for n in nets):
+        say("warn", "the running tunnel routes %s to %s, the file says %s" % (row["allowed"] or "nothing", who,
+                                                                            ", ".join(nets) or "nothing"),
+            "'wgtraf apply %s' brings it in line" % iface)
+    own = public_of(it.get("PrivateKey") or "")
+    reach = it.cget("Endpoint")
+    reach = with_port(reach, live["port"]) if reach and live["port"] else reach
+    hints = ["on the peer's side: Endpoint must be %s" % (reach or "this host's public address and port %s" % live["port"]),
+             "on the peer's side: PublicKey (of this side) must be %s" % own,
+             "PresharedKey must be the same on both sides: this side has %s" % ("one" if row["psk"] else "none"),
+             "UDP port %s must reach this host from where the peer is" % live["port"]]
+    hs, age = row["handshake"], now - row["handshake"]
+    if not hs:
+        say("fail", "%s has never completed a handshake" % who, *hints)
+        if row["tx"] and not row["rx"]:
+            say("note", "this side has sent %s to it and heard nothing back" % fmt_bytes(row["tx"]))
+        return out
+    if age <= ALIVE:
+        say("ok", "%s: handshake %s ago%s" % (who, fmt_age(age), " from " + row["endpoint"] if row["endpoint"] else ""))
+    elif row["keepalive"]:
+        say("fail", "%s: last handshake %s ago, although this side sends it a keepalive every %d seconds"
+            % (who, fmt_age(age), row["keepalive"]), "it was reachable at %s and no longer answers" % (row["endpoint"] or "?"),
+            *hints[3:])
+        return out
+    else:
+        say("note", "%s: last handshake %s ago" % (who, fmt_age(age)),
+            "that is normal for a peer with nothing to send: WireGuard is silent when idle",
+            "if this side must be able to reach it at any time, it needs PersistentKeepalive = 25 on its side")
+    host = next((n.split("/")[0] for n in nets if is_host(n)), None)
+    if host:
+        rc, text = run(["ip", "-o", "route", "get", host], check=False)
+        via = re.search(r"\bdev (\S+)", text)
+        if rc == 0 and via and via.group(1) != iface:
+            say("fail", "packets for %s leave by %s, not %s" % (host, via.group(1), iface),
+                "another route covers that address, or this tunnel has Table = off")
+        elif rc == 0 and via:
+            say("ok", "packets for %s are routed into %s" % (host, iface))
+        if age <= ALIVE:
+            times = ping(host)
+            if times is None:
+                say("note", "could not ping %s: this needs root" % host)
+            elif times:
+                say("ok", "%s answers ping in %s" % (host, fmt_ms(min(times))))
+            else:
+                say("warn", "%s does not answer ping, although the handshake is recent" % host,
+                    "either nothing passes inside the tunnel: check that the peer's own AllowedIPs include this "
+                    "side's address, and its firewall",
+                    "or it simply does not answer ping, as Windows does not by default")
+    if p.cget("Limit"):
+        say("note", "%s is held to %s (down/up, bits a second)" % (who, p.cget("Limit")))
+    quota = quota_of(p)
+    if quota:
+        used = load_usage(d).get("%s/%s" % (iface, p.get("PublicKey")), {}).get("used", 0)
+        say("note", "%s has used %s of its %s %s" % (who, fmt_bytes(used), fmt_bytes(quota[0]), PERIODS[quota[1]]))
+    return out
+
+
+def cmd_doctor(a):
+    found = doctor(a.dir, a.iface, a.peer)
+    for level, text in found:
+        emit("%-5s %s" % ({"fail": "FAIL", "warn": "WARN"}.get(level, level), text))
+    bad = sum(1 for level, _ in found if level == "fail")
+    emit("%s" % ("%d thing%s to fix" % (bad, "" if bad == 1 else "s") if bad else
+                 "nothing found that would stop it working"))
+    return 1 if bad else 0
+
+
 def check_conf(d, name, conf, ports):
     """Problems in one tunnel's file, as (severity, text). ports: who listens on each port."""
     out = []
@@ -3285,6 +3695,9 @@ def build_parser():
         sp.add_argument("--notify", metavar="EVENTS",
                         help="which events go to --on-event and --syslog: a comma list, or 'all' "
                              "(default: all but rekey and idle)")
+        sp.add_argument("--ping", action="store_true",
+                        help="ping the peers that are up, and add 'loss' and 'reply' events for one that "
+                             "stops answering although its handshake is recent, and answers again")
         sp.add_argument("--alert-rate", metavar="RATE[:SECONDS]",
                         help="add a 'rate' event when a peer stays at or above RATE (bits a second: "
                              "500k, 50M, 1G) for SECONDS (default 10), and 'rate-ok' when it ends")
@@ -3322,6 +3735,7 @@ def build_parser():
 
     sp = cmd(sub, "status", cmd_status, "tunnels and peers with their state and throughput, as text", lock=False)
     sampling(sp, 1.0)
+    sp.add_argument("--ping", action="store_true", help="also ping the peers that are up (needs --seconds)")
     sp.add_argument("--sort", choices=SORTS, default="name", help="order of the peers (default name)")
 
     sp = cmd(sub, "top", cmd_top, "the top users by traffic, as text", lock=False)
@@ -3333,6 +3747,14 @@ def build_parser():
 
     sp = cmd(sub, "check", cmd_check, "look for problems in the tunnel files", lock=False)
     sp.add_argument("iface", nargs="?", metavar="TUNNEL")
+
+    sp = cmd(sub, "doctor", cmd_doctor, "look for why a tunnel, or one peer of it, is not working", lock=False)
+    sp.add_argument("iface", metavar="TUNNEL")
+    sp.add_argument("peer", nargs="?", metavar="PEER", help="a peer's name or public key")
+
+    sp = cmd(sub, "apply", cmd_apply, "bring a running tunnel in line with its file, without a restart "
+                                      "(after editing the file by hand)")
+    sp.add_argument("iface", metavar="TUNNEL")
 
     sp = cmd(sub, "add", cmd_add, "make a new tunnel with a new key")
     sp.add_argument("iface", metavar="TUNNEL", help="its name, e.g. wg0")

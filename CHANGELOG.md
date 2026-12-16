@@ -6,6 +6,19 @@ All notable changes to wgtraf. The format follows
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-16
+
+### Added
+- **`wgtraf doctor TUNNEL [PEER]`** looks for why a tunnel or a peer is not
+  working, in the order things usually go wrong, and says what to change.
+- **Ping:** `g` in the display, and `--ping` for `monitor`, `watch` and
+  `status`, ping the peers that are up through the tunnel: a Ping column
+  (and Loss where there is room), more on the detail page, and `loss` and
+  `reply` events for a peer that stops answering although its handshake is
+  recent. No external `ping` is used.
+- **`wgtraf apply TUNNEL`** brings a running tunnel in line with a file that
+  was edited by hand.
+
 ## [0.5.0] - 2026-12-16
 
 ### Added

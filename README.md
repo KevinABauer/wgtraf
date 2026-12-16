@@ -13,7 +13,7 @@ Python 3 standard library only.
   tunnel.
 
 ```
- wgtraf 0.5.0  WireGuard tunnels                                                   replay  10:14:50
+ wgtraf 0.6.0  WireGuard tunnels                                                   replay  10:14:50
 ┌─ Overall flow ───────────────────────────────────────────────────────────────────────────────────┐
 │Rx now               31.9 Mb/s   Rx history, full scale 44.2 Mb/s                                 │
 │Tx now               14.0 Mb/s      ## ###   ##       #     # #   #  #  #     ####      #    #  # │
@@ -91,6 +91,8 @@ when the peer is removed or suspended, as wg-quick would do at start.
 | `wgtraf top` | The top users, as text; `--sort rate\|session\|total\|handshake`, `--json`. |
 | `wgtraf list` | The tunnels configured here: state, boot, port, address, peers. |
 | `wgtraf check [TUNNEL]` | Problems in the files: shared ports and addresses, bad keys, loose permissions. |
+| `wgtraf doctor TUNNEL [PEER]` | Why a tunnel, or one peer, is not working. |
+| `wgtraf apply TUNNEL` | Bring a running tunnel in line with its file, without a restart. |
 | `wgtraf add TUNNEL --address A/P` | A new tunnel with a new key. `--port`, `--client`, `--endpoint`, `--dns`, `--mtu`, `--up`, `--boot`. |
 | `wgtraf import TUNNEL FILE` | Install a configuration you were given as a tunnel. |
 | `wgtraf set TUNNEL ...` | Change address, port, MTU, DNS. `none` clears a setting. |
@@ -126,6 +128,7 @@ A peer is named by its name, its public key, or the start of its public key.
 | `D` | Remove the selected peer |
 | `u` | Take the selected tunnel down, or bring it up |
 | `R` | Restart the selected tunnel |
+| `g` | Ping the peers that are up, or stop |
 | `s` | Change the order: name, current rate, traffic this session, total traffic, latest handshake |
 | `/` | Filter by tunnel, name, endpoint, address, state or key; Esc clears |
 | `p` or space | Pause |
@@ -154,7 +157,39 @@ suspended. `off`: in the file but not in a running tunnel.
 
 **Events.** `up`, `rekey` (the two-minute handshake of a busy peer), `idle`,
 `down`, `roam` (the endpoint changed), `added`, `removed`, `susp`, `resume`,
-`tun-up`, `tun-dn`, and with `--alert-rate`, `rate` and `rate-ok`.
+`tun-up`, `tun-dn`; with `--alert-rate`, `rate` and `rate-ok`; with ping on,
+`loss` and `reply`.
+
+## When something does not work
+
+```sh
+wgtraf doctor wg0                  # the tunnel: file, state, port, clock, a count of its peers
+wgtraf doctor wg0 alice-laptop     # one peer
+```
+
+For a peer, `doctor` goes through the usual causes in order and stops at the
+first that explains it: suspended or expired, in the file but not in the
+running tunnel, never connected (with exactly what its side must have:
+this side's endpoint, public key, whether there is a preshared key), an old
+handshake (normal for a quiet peer; not for one this side sends keepalives
+to), a route that takes its packets somewhere else, and finally a ping
+through the tunnel. It exits 1 when it found something to fix.
+
+**Ping.** `g` in the display, or `--ping` with `monitor`, `watch` and
+`status`, pings each peer's own tunnel address once a second and shows the
+round trip and the share lost. That catches the case a handshake does not:
+keys agree, but nothing passes. Three things to know:
+
+- Only peers that are `up` are pinged. A ping to a quiet peer would wake its
+  tunnel, and a phone's radio with it.
+- No answer is not proof of trouble: a peer may simply not answer ping
+  (Windows does not by default). `doctor` says so.
+- A peer that had been answering and then misses five in a row is a `loss`
+  event, and `reply` when it answers again, so `watch --ping --on-event ...`
+  can tell you.
+
+After editing a tunnel's file by hand, `wgtraf apply TUNNEL` makes the running
+tunnel match it: peers, keys, addresses routed, routes and rate limits.
 
 ## Alerts, and running as a service
 

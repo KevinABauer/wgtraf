@@ -19,6 +19,8 @@ import os
 import re
 import shlex
 import shutil
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -51,6 +53,8 @@ class System:
     def __init__(self):
         self.calls, self.up, self.enabled, self.active, self.synced = [], set(), set(), set(), {}
         self.dump = ""          # what 'wg show all dump' says
+        self.route_dev = "wg0"  # where 'ip route get' says packets go
+        self.clock = "yes"      # what timedatectl says of the clock being synchronised
 
     def __call__(self, argv, mutate=False, check=True, stdin=None):
         if mutate and wt.DRY:
@@ -61,6 +65,10 @@ class System:
             return 0, " ".join(sorted(self.up)) + "\n"
         if argv[:4] == ["wg", "show", "all", "dump"]:
             return 0, self.dump
+        if argv[0] == "timedatectl":
+            return 0, self.clock + "\n"
+        if argv[:4] == ["ip", "-o", "route", "get"]:
+            return 0, "%s dev %s src 10.0.0.1 uid 0 \\    cache\n" % (argv[4], self.route_dev)
         if argv[:2] == ["wg", "syncconf"]:
             with open(argv[3]) as f:
                 self.synced[argv[2]] = f.read()
@@ -85,7 +93,8 @@ class System:
 
     def take(self):
         calls, self.calls = self.calls, []
-        return [" ".join(c) for c in calls if c[:2] != ["wg", "show"]
+        return [" ".join(c) for c in calls if c[:2] != ["wg", "show"] and c[0] != "timedatectl"
+                and c[:3] != ["ip", "-o", "route"]
                 and c[:2] not in (["systemctl", "is-enabled"], ["systemctl", "is-active"])]
 
 
@@ -609,13 +618,15 @@ check("quota: the period a moment is in", ["2027-01-31", "2027-W04", "2027-01", 
       [wt.period_key(x, late) for x in ("day", "week", "month", "total")])
 
 
-def running(**counters):
-    """Say what 'wg show all dump' shows for wg0: alice=(rx, tx), ..."""
+def running(_hs=None, _ka="off", **counters):
+    """Say what 'wg show all dump' shows for wg0: alice=(rx, tx), ... _hs: their latest handshake."""
     c = wt.Conf.parse(read(path))
     lines = ["\t".join(["wg0", "(hidden)", SERVER_PUB, "51900", "off"])]
     for who, (rx, tx) in counters.items():
-        lines.append("\t".join(["wg0", c.find_peer(who).get("PublicKey"), "(none)", "198.51.100.7:40000",
-                                "10.0.0.2/32", str(int(time.time())), str(rx), str(tx), "off"]))
+        p = c.find_peer(who)
+        hs = int(time.time()) if _hs is None else _hs
+        lines.append("\t".join(["wg0", p.get("PublicKey"), "(none)", "198.51.100.7:40000" if hs else "(none)",
+                                ",".join(p.values("AllowedIPs")), str(hs), str(rx), str(tx), _ka]))
     sysm.dump = "\n".join(lines) + "\n"
 
 
@@ -716,6 +727,147 @@ check("peer add: a quota, a limit and an expiry in one go", (0, "10G/day", "2M/2
       (rc, capped.cget("Quota"), capped.cget("Limit"), bool(capped.cget("Expires")), "limits %i" in read(path)))
 rc, out, err = wg("peer", "remove", "wg0", "capped")
 check("peer remove: the last limited peer takes the PostUp line with it", (0, False), (rc, "PostUp" in read(path)))
+sysm.take()
+
+# ---------------------------------------------------------- ping, doctor
+
+check("format: milliseconds", ["0.4ms", "12ms", "250ms", "1.5s"], [wt.fmt_ms(x) for x in (0.0004, 0.012, 0.25, 1.5)])
+
+
+class Sock:
+    """An ICMP socket that goes nowhere: what was sent, and answers to hand back."""
+
+    def __init__(self):
+        self.out, self.inbox = [], []
+
+    def sendto(self, packet, addr):
+        self.out.append((packet, addr))
+
+    def recvmsg(self, size, ancsize):
+        if not self.inbox:
+            raise BlockingIOError()
+        return self.inbox.pop(0)
+
+    def close(self):
+        pass
+
+    def answer(self, packet, at, raw=True):
+        """The echo reply to PACKET, received at AT by the kernel's clock."""
+        stamp = struct.pack("ll", int(at), int(round((at % 1) * 1e6)))
+        reply = bytes([0 if packet[0] == 8 else 129]) + packet[1:]
+        self.inbox.append(((b"\x45" + b"\0" * 19 if raw and packet[0] == 8 else b"") + reply,
+                           [(socket.SOL_SOCKET, wt.SO_TIMESTAMP, stamp)], 0, ("10.0.0.2", 0)))
+
+
+tick = [1000.0]
+s4, s6 = Sock(), Sock()
+pr = wt.Prober(opener=lambda v: (s4 if v == 4 else s6, True), clock=lambda: tick[0])
+WHO = {"a": "10.0.0.2", "b": "10.0.0.3", "c": "fd00::4"}
+pr.tick(WHO)
+check("ping: one echo request to each address, with a good checksum, IPv6 on its own socket",
+      ([("10.0.0.2", 0), ("10.0.0.3", 0)], [8, 8], [0, 0], [("fd00::4", 0)], 128),
+      ([a for _, a in s4.out], [p[0] for p, _ in s4.out], [wt.icmp_checksum(p) for p, _ in s4.out],
+       [a for _, a in s6.out], s6.out[0][0][0]))
+s4.answer(s4.out[0][0], 1000.012)
+s6.answer(s6.out[0][0], 1000.0305)
+s4.inbox.append((b"\x45" + b"\0" * 19 + b"\0" * 8 + b"somebody else's echo", [], 0, ("10.0.0.9", 0)))
+tick[0] = 1001.0
+pr.tick(WHO)
+check("ping: the round trip is timed by the kernel's receive time, not by when the answer is read",
+      (12, 30, None, 0), (round(pr.stats["a"].rtt * 1000), round(pr.stats["c"].rtt * 1000),
+                          pr.stats.get("b") and pr.stats["b"].rtt, pr.stats["a"].loss))
+check("ping: how it is shown", ["12ms", "-", "..."], [wt.fmt_ping(pr.stats["a"]), wt.fmt_ping(None),
+                                                        wt.fmt_ping(wt.Health())])
+changes = []
+for i in range(2, 9):
+    tick[0] = 1000.0 + i
+    changes += pr.tick(WHO)
+check("ping: a peer that had answered and then misses five in a row is reported once; one that never "
+      "answered is not", ([("a", "loss"), ("c", "loss")], "lost", True, False),
+      (sorted(changes), wt.fmt_ping(pr.stats["b"]), pr.stats["a"].lost, pr.stats["b"].lost))
+s4.answer([p for p, a in s4.out if a[0] == "10.0.0.2"][-1], tick[0] + 0.02)
+tick[0] += 1
+check("ping: and when it answers again", [("a", "reply")], pr.tick(WHO))
+check("ping: the share lost of the last twenty", True, 60 <= pr.stats["a"].loss <= 80)
+
+
+def refuse(version):
+    raise PermissionError(1, "Operation not permitted")
+
+
+pr = wt.Prober(opener=refuse)
+check("ping: not allowed to ping is said once, not fatal", ([], "ping: Operation not permitted"),
+      (pr.tick(WHO), pr.error))
+if os.name == "posix" and os.geteuid() == 0:
+    times = wt.ping("127.0.0.1", 2, 0.2)
+    check("ping: this host answers on its own loopback, for real", (2, True),
+          (len(times), all(0 <= t < 0.5 for t in times)))
+else:
+    print("skip  a real ping: needs root on a Unix")
+
+REAL_PING = wt.ping
+answers = [[0.012, 0.015]]
+wt.ping = lambda *a, **k: answers[0]
+rc, out, err = wg("doctor", "nosuch")
+check("doctor: an unknown tunnel", (1, True), (rc, "no tunnel nosuch" in err))
+sysm.up.discard("wg0")
+rc, out, err = wg("doctor", "wg0")
+check("doctor: a tunnel that is down", (1, True, True), (rc, "FAIL  wg0 is down" in out, "1 thing to fix" in out))
+sysm.up.add("wg0")
+running(alice=(1000, 2000), bob=(10, 20))
+rc, out, err = wg("doctor", "wg0", "alice")
+check("doctor: a peer that works", (0, [True] * 5),
+      (rc, [x in out for x in ("ok    wg0 is up, listening on UDP port 51900", "ok    alice: handshake 0s ago from",
+                               "ok    packets for 10.0.0.2 are routed into wg0", "ok    10.0.0.2 answers ping in 12ms",
+                               "nothing found that would stop it working")]))
+answers[0] = []
+rc, out, err = wg("doctor", "wg0", "alice")
+check("doctor: a recent handshake but no answer to ping is a warning, with both explanations",
+      (0, True, True), (rc, "WARN  10.0.0.2 does not answer ping" in out, "as Windows does not by default" in out))
+sysm.route_dev = "eth0"
+rc, out, err = wg("doctor", "wg0", "alice")
+check("doctor: a route that takes the peer's packets elsewhere", (1, True),
+      (rc, "FAIL  packets for 10.0.0.2 leave by eth0, not wg0" in out))
+sysm.route_dev = "wg0"
+running(_hs=0, alice=(0, 148))
+rc, out, err = wg("doctor", "wg0", "alice")
+check("doctor: a peer that never connected, and what to check on its side", (1, [True] * 5),
+      (rc, [x in out for x in ("FAIL  alice has never completed a handshake",
+                               "Endpoint must be vpn.example.com:51900", "must be " + SERVER_PUB,
+                               "this side has none", "has sent 148 B to it and heard nothing back")]))
+running(_hs=int(time.time()) - 4000, alice=(1000, 2000))
+rc, out, err = wg("doctor", "wg0", "alice")
+check("doctor: an old handshake is normal for a quiet peer", (0, True, True),
+      (rc, "note  alice: last handshake 1h 06m ago" in out, "PersistentKeepalive = 25 on its side" in out))
+running(_hs=int(time.time()) - 4000, _ka="25", alice=(1000, 2000))
+rc, out, err = wg("doctor", "wg0", "alice")
+check("doctor: but not for one this side sends keepalives to", (1, True),
+      (rc, "although this side sends it a keepalive every 25 seconds" in out))
+running(bob=(10, 20))
+rc, out, err = wg("doctor", "wg0", "alice")
+check("doctor: a peer in the file that the running tunnel does not have", (1, True, True),
+      (rc, "FAIL  alice is in the file but not in the running tunnel" in out, "'wgtraf apply wg0'" in out))
+rc, out, err = wg("doctor", "wg0")
+check("doctor: the tunnel as a whole", (0, True, True),
+      (rc, "peers: 2 not in the running tunnel, 1 up" in out, "WARN  alice is in the file" in out))
+sysm.take()
+rc, out, err = wg("apply", "wg0")
+check("apply: the running tunnel is brought in line with the file", (0, "wg0 now runs what its file says", True),
+      (rc, out, sysm.take()[0].startswith("wg syncconf wg0 ")))
+wg("suspend", "wg0", "alice", "--for", "2h")
+rc, out, err = wg("doctor", "wg0", "alice")
+check("doctor: a suspended peer", (1, True), (rc, "FAIL  alice is suspended: until " in out))
+wg("resume", "wg0", "alice")
+sysm.clock = "no"
+rc, out, err = wg("doctor", "wg0")
+check("doctor: a clock that is not synchronised", True, "WARN  this host's clock is not synchronised" in out)
+sysm.clock = "yes"
+wg("suspend", "wg0")
+rc, out, err = wg("doctor", "wg0", "alice")
+check("doctor: a suspended tunnel", (1, True), (rc, "FAIL  wg0 is suspended" in out))
+wg("resume", "wg0")
+wt.ping = REAL_PING
+running()
 sysm.take()
 
 # ------------------------------------------------------------------ monitor
@@ -879,6 +1031,26 @@ check("screens: a wide traffic page has columns for them",
       (True, ["256", "MiB", "25%", "20M/5M"]), (all(x in head for x in ("Used", "Quota", "Limit")),
                                                 [r for r, _ in rows if " alice " in r][0].split()[-4:]))
 mon.update(wt.parse_dump(reset), confs, T0 + 210)
+tick[0] = float(T0 + 211)
+s4 = Sock()
+mon.prober = wt.Prober(opener=lambda v: (s4, True), clock=lambda: tick[0])
+awake = frame(iface(), peer(PA, "198.51.100.99:41000", "10.8.0.2/32", T0 + 200, 10, 20),
+              peer(PB, "203.0.113.9:51820", "10.8.0.3/32", T0 + 2, 1500, 500, "25"))
+mon.update(wt.parse_dump(awake), confs, T0 + 211)
+s4.answer(s4.out[0][0], T0 + 211.012)
+tick[0] += 1
+mon.update(wt.parse_dump(awake), confs, T0 + 212)
+check("monitor: only the peers that are up are pinged (a ping would wake a quiet tunnel)",
+      ([("10.8.0.2", 0)], "12ms", None), (sorted(set(a for _, a in s4.out)), wt.fmt_ping(al.health), bo.health))
+head, rows = wt.peer_table(mon.peers(), T0 + 212, 78, True)
+check("screens: with ping on, the peer table has a Ping column, still within 80 columns",
+      (True, {78}, "12ms"), ("Ping" in head.split(), {len(head)} | {len(r) for r, _ in rows},
+                             [r for r, _ in rows if " alice " in r][0].split()[-1]))
+check("monitor: the detail says how a peer answers ping", True,
+      "Ping              12ms now, 12ms on average, 0% of the last 1 lost" in "".join(wt.detail_lines(al, T0 + 212, 78, 22)))
+mon.set_probe(False)
+mon.update(wt.parse_dump(reset), confs, T0 + 213)
+check("monitor: and with ping off, nothing is kept", (None, None), (mon.prober, al.health))
 only = wt.Monitor("wg1")
 only.update(wt.parse_dump(F[0]), cache.load(), T0)
 check("monitor -i: only the tunnel asked for", ["wg1"], sorted(only.tunnels))
@@ -1202,7 +1374,7 @@ if have_screen:
         os.chmod(os.path.join(BIN, name), 0o755)
     LCONF = os.path.join(LIVE, "wgt9.conf")
     sysm.up.add("wgt9")
-    wg("--dir", LIVE, "add", "wgt9", "--address", "10.5.0.1/24", "--endpoint", "vpn.example.com")
+    wg("--dir", LIVE, "add", "wgt9", "--address", "127.9.0.1/24", "--endpoint", "vpn.example.com")
     for who in ("alice", "bob"):
         wg("--dir", LIVE, "peer", "add", "wgt9", who)
 
@@ -1231,6 +1403,13 @@ if have_screen:
     s = screen([], live=True)
     check("display, live: reads the running tunnel through wg", [True] * 3,
           [x in s for x in ("│wgt9 ", " alice ", "198.51.100.8:4000")])
+    s = screen(["--keys", "g"])
+    check("display: g in a replay has nobody to ping", " This is a replay: there is nobody to ping",
+          s.rstrip("\n").split("\n")[-1])
+    s = screen(["--keys", "g", "--snapshot-after", "2.6"], live=True)
+    row = [x for x in s.split("\n") if x.startswith("│wgt9") and " alice " in x]
+    check("display, live: g pings the peers that are up (here on the loopback) and shows how long they take",
+          (True, True), ("Ping" in s, bool(row) and (row[0].rstrip("│ ").endswith("ms") or "ping:" in s.split("\n")[0])))
     s = screen(["--keys", "xy"], live=True)
     check("display, live: x then y suspends the peer: in the file, and out of the running tunnel",
           (True, True, True, False),
@@ -1254,9 +1433,9 @@ if have_screen:
     s = screen(["--keys", "acarol\n"], 100, 30, live=True)
     carol = lconf().find_peer("carol")
     check("display, live: a adds a peer and shows its configuration once",
-          (["10.5.0.4/32"], [True] * 5),
+          (["127.9.0.4/32"], [True] * 5),
           (carol.values("AllowedIPs"),
-           [x in s for x in ("─ New peer carol ─", "carol added to wgt9: 10.5.0.4/32", "│[Interface]",
+           [x in s for x in ("─ New peer carol ─", "carol added to wgt9: 127.9.0.4/32", "│[Interface]",
                              "│Endpoint = vpn.example.com:51820", "w save to a file")]))
     shown = [x for x in s.split("\n") if x.startswith("│PrivateKey = ")][0].split()[2].rstrip("│")
     check("display, live: the key on the screen is the new peer's own", carol.get("PublicKey"), wt.public_of(shown))
