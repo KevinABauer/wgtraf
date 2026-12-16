@@ -13,7 +13,7 @@ Python 3 standard library only.
   tunnel.
 
 ```
- wgtraf 0.3.0  WireGuard tunnels                                                   replay  10:14:50
+ wgtraf 0.4.0  WireGuard tunnels                                                   replay  10:14:50
 ┌─ Overall flow ───────────────────────────────────────────────────────────────────────────────────┐
 │Rx now               31.9 Mb/s   Rx history, full scale 44.2 Mb/s                                 │
 │Tx now               14.0 Mb/s      ## ###   ##       #     # #   #  #  #     ####      #    #  # │
@@ -99,7 +99,9 @@ when the peer is removed or suspended, as wg-quick would do at start.
 | `wgtraf enable\|disable TUNNEL` | At boot (systemd's `wg-quick@`). |
 | `wgtraf suspend TUNNEL [PEER]` | Suspend a tunnel, or one peer of it. `--for 2h` brings it back by itself. |
 | `wgtraf resume TUNNEL [PEER]` | Bring it back. |
-| `wgtraf due` | Suspend peers whose expiry date has passed, end timed suspensions. `--list` shows the schedule. |
+| `wgtraf due` | Suspend peers whose expiry date has passed, end timed suspensions, count usage, enforce quotas. `--list` shows the schedule. |
+| `wgtraf usage [TUNNEL]` | What each peer has used this period, against its quota. `--reset PEER`, `--json`. |
+| `wgtraf limits TUNNEL` | Put the tunnel's rate limits in place again. `--show` prints the kernel's counters. |
 | `wgtraf peer add\|remove\|set\|list TUNNEL ...` | The peers of a tunnel. |
 
 Every command takes `--dir DIR` (default `/etc/wireguard`, or `$WGTRAF_DIR`)
@@ -206,6 +208,41 @@ refuses it until it has a new date (`peer set --expires 30d`, or `none`).
 wgtraf takes a lock (`.wgtraf.lock` in the directory) while it changes a file,
 so the timer, the display and a command can not write over each other.
 
+## Quotas and rate limits
+
+```sh
+wgtraf peer set wg0 alice-laptop --quota 50G           # per month; also 2G/day, 20G/week, 1T/total
+wgtraf peer set wg0 alice-laptop --limit 20M/5M        # 20 Mb/s down, 5 Mb/s up, as the peer sees it
+wgtraf peer add wg0 guest --quota 5G/day --limit 10M --expires 7d
+wgtraf usage                                           # who has used what
+wgtraf peer set wg0 alice-laptop --quota none --limit none
+```
+
+**Quotas** count both directions together. `wgtraf due` (the timer, `watch`,
+or the open display: the same three as for expiry) adds up what each peer has
+passed since it last looked, and suspends a peer that has reached its quota.
+The peer comes back by itself when a new period starts, when the quota is
+raised above what it has used, or after `wgtraf usage TUNNEL --reset PEER`;
+`resume` alone refuses while it is still over. Usage is counted for every
+peer, quota or not, and kept in `.wgtraf-usage.json` in the directory, so
+`wgtraf usage` and the traffic page can show it. Counting starts when wgtraf
+first looks: what a peer used before that is not known. With a look once a
+minute, a peer can overshoot by a minute's traffic, and up to a minute's
+traffic is missed if the tunnel restarts in between.
+
+**Rate limits** are done by the kernel, not by wgtraf: one policer per peer
+and direction on the tunnel's `clsact` hook (`tc`), covering all of the peer's
+addresses and networks together. wgtraf only sets them up, so they cost it no
+CPU and keep working when it is not running. Packets over the rate are
+dropped, which TCP reads as "slow down". A tunnel with limits gets a line
+`PostUp = wgtraf limits %i || true`, so they are in place however it comes
+up, at boot included. wgtraf owns the `clsact` hook of such a tunnel: if you
+attach your own `tc` filters there, they will be replaced.
+
+`-n` shows the exact `tc` commands without running them. They have been
+checked against the documentation but not yet run on a real tunnel: try one
+peer and look at `wgtraf limits TUNNEL --show` before relying on it.
+
 ## The files
 
 wgtraf keeps no state of its own. Everything is in the wg-quick file, in
@@ -221,6 +258,9 @@ ListenPort = 51820
 
 [Peer]
 # Name = alice-laptop
+# Expires = 2027-01-31T09:00:00Z    suspend it then
+# Quota = 50G/month                 suspend it when it has used this much
+# Limit = 20M/5M                    hold it to this rate (down/up, its view)
 PublicKey = ...
 AllowedIPs = 10.8.0.2/32
 

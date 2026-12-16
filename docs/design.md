@@ -64,6 +64,47 @@ and how the screens know why it is suspended, with no second mark to keep in
 step. `peer set --expires` does not resume it by itself, since the file does
 not say whether expiry was the only reason it was suspended.
 
+## Quotas
+
+`account()` is called from `due()`. It reads `wg show all dump`, adds the
+difference from the counters it saw last time to each peer's count for the
+current period, and writes `.wgtraf-usage.json` if anything changed. A
+counter lower than last time means the tunnel restarted and counts whole; a
+peer seen for the first time only sets the baseline. A peer over its quota is
+suspended with `# Held = quota`, which is what lets it be released
+automatically later (a peer suspended by hand is never released by a new
+month). This is the one piece of state outside the tunnel files, because
+usage has to outlive the kernel's counters; losing it loses the counts and
+nothing else.
+
+Counting is by polling, once a minute from the timer or every 30 seconds
+under `watch` or the display, so wgtraf spends next to nothing on it; the
+price is the overshoot and restart gap described in the README.
+
+## Rate limits
+
+Policing, not shaping: `tc qdisc add dev IF clsact`, then per peer address a
+`flower` filter on `egress` (dst_ip, what the peer downloads) and on `ingress`
+(src_ip, what it uploads), each with `action police`. No class tree, no IFB
+device, nothing to tear down but the one qdisc, and all the work is in the
+kernel. Details that matter:
+
+- A peer's filters share one policer per direction through `index`, so its
+  IPv4 and IPv6 addresses and any networks behind it draw on one allowance.
+  The index is a CRC of tunnel, key and direction: police indexes are global
+  to the network namespace, not per device.
+- `mtu 65535`: the tunnel hands `tc` packets already merged by GRO and GSO.
+  With the policer's default (about 2 kB) everything larger counts as over
+  the rate and is dropped, which strangles a fast connection.
+- `burst` is a quarter of a second at the rate, at least 64 kB, so that TCP
+  can ramp up without the policer cutting every window.
+- The whole set is rebuilt (qdisc deleted and made again) on every change. It
+  takes milliseconds and means there is never a stale filter to find.
+- `wgtraf limits` takes no lock: it is called from `PostUp` while
+  `wgtraf up` holds it.
+- The `PostUp` line ends in `|| true`, because wg-quick tears the tunnel down
+  again if a `PostUp` fails.
+
 ## Keys
 
 Private keys are 32 random bytes from the kernel, clamped; public keys are

@@ -26,7 +26,9 @@ Commands (wgtraf COMMAND --help for each):
   up, down, restart            a tunnel now
   enable, disable              a tunnel at boot
   suspend, resume              a tunnel, or one peer of it (suspend --for 2h)
-  due                          suspend peers that have expired, end timed suspensions
+  due                          suspend peers that have expired, end timed suspensions,
+                               count usage and hold peers that are over their quota
+  usage, limits                what each peer has used; (re)apply the rate limits
   peer add|remove|set|list     the peers of a tunnel
 
 Needs root, and wg and wg-quick (wireguard-tools) on Linux. Python standard
@@ -40,6 +42,7 @@ import base64
 import calendar
 import collections
 import contextlib
+import datetime
 import difflib
 import ipaddress
 import json
@@ -52,13 +55,14 @@ import subprocess
 import sys
 import tempfile
 import time
+import zlib
 
 try:
     import fcntl
 except ImportError:          # not a Unix: no locking, and no tunnels to manage either
     fcntl = None
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 RELEASED = "2026-12-16"
 
 DEFAULT_DIR = "/etc/wireguard"
@@ -191,6 +195,51 @@ def parse_when(text, what, now=None):
     if ts <= now:
         raise Fail("%s: %s is not in the future" % (what, text))
     return ts
+
+
+SIZES = {"": 1, "k": 2 ** 10, "m": 2 ** 20, "g": 2 ** 30, "t": 2 ** 40}
+RATES = {"": 1, "k": 10 ** 3, "m": 10 ** 6, "g": 10 ** 9}
+PERIODS = {"day": "today", "week": "this week", "month": "this month", "total": "in total"}
+
+
+def parse_quota(text, what="--quota"):
+    """'50G', '500M/day', '2T/total' as (bytes, period, the tidy text). Per month unless it says."""
+    m = re.match(r"^(\d+(?:\.\d+)?)\s*([kmgt]?)(?:i?b)?(?:/(day|week|month|total))?$", (text or "").strip(), re.I)
+    if not m or not float(m.group(1)):
+        raise Fail("%s: %r is not a quota like 50G, 500M/day or 2T/total (K, M, G or T bytes, per day, "
+                   "week or month, or in total; per month if it does not say)" % (what, text))
+    period = (m.group(3) or "month").lower()
+    return (int(float(m.group(1)) * SIZES[m.group(2).lower()]), period,
+            "%s%s/%s" % (m.group(1), m.group(2).upper(), period))
+
+
+def parse_limit(text, what="--limit"):
+    """'10M' or '20M/5M' as (bits a second to the peer, from the peer, the tidy text)."""
+    parts = [x.strip() for x in (text or "").split("/")]
+    out = []
+    for part in parts if len(parts) in (1, 2) else []:
+        m = re.match(r"^(\d+(?:\.\d+)?)([kmg]?)(?:bit|b)?(?:/s)?$", part, re.I)
+        if not m or float(m.group(1)) * RATES[m.group(2).lower()] < 8000:
+            out = []
+            break
+        out.append((int(float(m.group(1)) * RATES[m.group(2).lower()]),
+                    m.group(1) + ("k" if m.group(2).lower() == "k" else m.group(2).upper())))
+    if not out:
+        raise Fail("%s: %r is not a rate like 10M, or 20M/5M for what the peer downloads/uploads "
+                   "(bits a second: k, M or G; at least 8k)" % (what, text))
+    out = out * 2 if len(out) == 1 else out
+    return out[0][0], out[1][0], "%s/%s" % (out[0][1], out[1][1])
+
+
+def period_key(period, now):
+    """The name of the period NOW is in, in local time: a new name means the count starts again."""
+    t = time.localtime(now)
+    if period == "day":
+        return time.strftime("%Y-%m-%d", t)
+    if period == "week":
+        year, week, _ = datetime.date(t.tm_year, t.tm_mon, t.tm_mday).isocalendar()
+        return "%d-W%02d" % (year, week)
+    return time.strftime("%Y-%m", t) if period == "month" else "all"
 
 
 def cell(text, width, right=False):
@@ -721,6 +770,8 @@ def held_why(s, now):
     gone, back = from_iso(s.cget("Expires")), from_iso(s.cget("Resume"))
     if gone and gone <= now:
         return "expired %s" % local(gone)
+    if s.cget("Held") == "quota":
+        return "over quota"
     return "until %s" % local(back) if back else ""
 
 
@@ -805,6 +856,75 @@ def has_default(conf):
     return any(a.endswith("/0") for p in conf.peers if not p.suspended for a in p.values("AllowedIPs"))
 
 
+def limits(conf, held=False):
+    """The peers with a rate limit: (section, bits a second to it, from it). held: suspended ones too."""
+    out = []
+    for p in (conf.peers if conf else []):
+        if p.cget("Limit") and (held or not p.suspended):
+            try:
+                down, up, _ = parse_limit(p.cget("Limit"))
+            except Fail:
+                continue
+            out.append((p, down, up))
+    return out
+
+
+def shape_cmds(iface, conf):
+    """The tc commands that put the tunnel's rate limits in place, from nothing.
+
+    The kernel does the limiting (a policer per peer and direction on the tunnel's clsact hook);
+    wgtraf only sets it up. A peer's addresses and networks share its two policers, by index.
+    mtu 65535: the tunnel hands tc packets already merged by GRO/GSO, far larger than one packet.
+    """
+    cmds = [["tc", "qdisc", "del", "dev", iface, "clsact"]]
+    todo = limits(conf)
+    if not todo:
+        return cmds
+    cmds.append(["tc", "qdisc", "add", "dev", iface, "clsact"])
+    pref = 0
+    for p, down, up in todo:
+        for a in p.values("AllowedIPs"):
+            try:
+                net = ipaddress.ip_network(a, strict=False)
+            except ValueError:
+                continue
+            pref += 1
+            for hook, match, rate, tag in (("egress", "dst_ip", down, "d"), ("ingress", "src_ip", up, "u")):
+                index = (zlib.crc32(("%s/%s/%s" % (iface, p.get("PublicKey"), tag)).encode()) & 0x7fffffff) or 1
+                cmds.append(["tc", "filter", "add", "dev", iface, hook, "pref", str(pref), "protocol",
+                             "ip" if net.version == 4 else "ipv6", "flower", match, str(net), "action", "police",
+                             "index", str(index), "rate", "%dbit" % rate, "burst", str(max(65536, rate // 32)),
+                             "mtu", "65535", "conform-exceed", "drop"])
+    return cmds
+
+
+def shape(iface, conf, old=None, force=False):
+    """Set the rate limits of a running tunnel up again, if it has or had any. Returns how many peers."""
+    if not (force or limits(conf) or limits(old)):
+        return 0
+    cmds = shape_cmds(iface, conf)
+    run(cmds[0], mutate=True, check=False)
+    for argv in cmds[1:]:
+        run(argv, mutate=True)
+    return len(limits(conf))
+
+
+def self_path():
+    return shutil.which("wgtraf") or os.path.abspath(sys.argv[0])
+
+
+def tidy_hook(conf):
+    """Keep one 'PostUp = wgtraf limits %i' line in a tunnel that has rate limits, so that they are
+    put in place whenever it comes up, by wg-quick or at boot; and none in one that has not."""
+    it = conf.interface
+    mine = [i for i, k, v in it._keys() if k == "postup" and " limits %i" in v]
+    if limits(conf, held=True) and not mine:
+        it.lines.insert(it._end(), "PostUp = %s limits %%i || true" % self_path())
+    elif not limits(conf, held=True):
+        for i in reversed(mine):
+            del it.lines[i]
+
+
 def apply(d, iface, conf, old=None):
     """Bring a running tunnel in line with its file without restarting it. False when it is down."""
     if iface not in up_ifaces():
@@ -826,6 +946,7 @@ def apply(d, iface, conf, old=None):
         run(["ip", "-%d" % n.version, "route", "del", str(n), "dev", iface], mutate=True, check=False)
     if old is not None and has_default(conf) != has_default(old):
         emit("note: a default route (/0) changed; 'wgtraf restart %s' applies it" % iface)
+    shape(iface, conf, old)
     return True
 
 
@@ -868,7 +989,7 @@ def tunnel_boot(d, iface, on):
     emit("%s %s at boot" % (iface, "starts" if on else "no longer starts"))
 
 
-def suspend(d, iface, ident=None, until=None, why=None):
+def suspend(d, iface, ident=None, until=None, why=None, held=None):
     """Suspend a whole tunnel (down, and not started at boot), or one peer of it (out of the
     running tunnel, kept in the file). until: when 'wgtraf due' is to bring it back."""
     conf = load(d, iface)
@@ -899,6 +1020,7 @@ def suspend(d, iface, ident=None, until=None, why=None):
     old = conf.copy()
     s.suspended = True
     s.cset("Resume", stamp)
+    s.cset("Held", held)
     save(d, iface, conf)
     apply(d, iface, conf, old)
     emit("%s %s: out of the running tunnel, kept in the file%s" % (who, why or "suspended", ends))
@@ -928,12 +1050,100 @@ def resume(d, iface, ident=None):
     if gone and gone <= time.time():
         raise Fail("%s on %s expired %s: give it a new date first with 'wgtraf peer set %s %s --expires WHEN' "
                    "(or 'none')" % (who, iface, local(gone), iface, p.name or p.get("PublicKey")))
+    if p.cget("Held") == "quota":
+        quota = quota_of(p)
+        used = load_usage(d).get("%s/%s" % (iface, p.get("PublicKey")), {}).get("used", 0)
+        if quota and used >= quota[0]:
+            raise Fail("%s on %s is over its quota (%s of %s %s): raise it with 'wgtraf peer set %s %s --quota "
+                       "SIZE', or start the count again with 'wgtraf usage %s --reset %s'"
+                       % (who, iface, fmt_bytes(used), fmt_bytes(quota[0]), PERIODS[quota[1]], iface, who,
+                          iface, who))
     old = conf.copy()
     p.suspended = False
     p.cset("Resume", None)
+    p.cset("Held", None)
     save(d, iface, conf)
     live = apply(d, iface, conf, old)
     emit("%s on %s resumed%s" % (who, iface, "" if live else " (the tunnel itself is down)"))
+
+
+def quota_of(section):
+    try:
+        return parse_quota(section.cget("Quota")) if section.cget("Quota") else None
+    except Fail:
+        return None
+
+
+def usage_path(d):
+    return os.path.join(d, ".wgtraf-usage.json")
+
+
+def load_usage(d):
+    """What each peer has used: {'TUNNEL/KEY': {used, all, period, rx, tx}}."""
+    try:
+        with open(usage_path(d), encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def account(d, now=None):
+    """Add what has passed since the last look to each peer's count, start the counts of a new period
+    again, hold the peers that are over their quota and let go the ones that no longer are.
+    Returns how many peers were held or let go."""
+    if DRY:
+        return 0
+    now = time.time() if now is None else now
+    confs = load_all(d)
+    rc, out = run(["wg", "show", "all", "dump"], check=False)
+    dump = parse_dump(out) if rc == 0 else {}
+    data = load_usage(d)
+    before = json.dumps(data, sort_keys=True)
+    todo, known = [], set()
+    for name, conf in sorted(confs.items()):
+        running = {r["key"]: r for r in dump.get(name, {}).get("peers", [])}
+        for p in conf.peers:
+            key = p.get("PublicKey")
+            if not key:
+                continue
+            known.add("%s/%s" % (name, key))
+            rec = data.setdefault("%s/%s" % (name, key), {"used": 0, "all": 0})
+            quota = quota_of(p)
+            period = period_key(quota[1] if quota else "month", now)
+            if rec.get("period") != period:
+                rec["period"], rec["used"] = period, 0
+            row = running.get(key)
+            if row is None:
+                rec.pop("rx", None)         # out of the tunnel: its counters start from nothing next time
+                rec.pop("tx", None)
+            else:
+                for c in ("rx", "tx"):
+                    if c in rec:            # a counter below the last one seen means the tunnel restarted
+                        more = row[c] - rec[c] if row[c] >= rec[c] else row[c]
+                        rec["used"] += more
+                        rec["all"] += more
+                    rec[c] = row[c]
+            if quota and not p.suspended and rec["used"] >= quota[0]:
+                todo.append((True, name, key))
+            elif p.suspended and p.cget("Held") == "quota" and not (quota and rec["used"] >= quota[0]):
+                todo.append((False, name, key))
+    for k in [k for k in data if k not in known]:
+        del data[k]
+    if json.dumps(data, sort_keys=True) != before:
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        write_private(usage_path(d), json.dumps(data, indent=1, sort_keys=True) + "\n")
+    done = 0
+    for hold, name, key in todo:
+        try:
+            if hold:
+                suspend(d, name, key, why="is over its quota, so suspended", held="quota")
+            else:
+                resume(d, name, key)
+            done += 1
+        except Fail as e:
+            emit("%s: %s" % (name, e))
+    return done
 
 
 def schedule(d, now=None):
@@ -975,7 +1185,7 @@ def due(d, now=None):
             done += 1
         except Fail as e:
             emit("%s: %s" % (name, e))
-    return done
+    return done + account(d, now)
 
 
 def live_dump():
@@ -1029,7 +1239,16 @@ class ConfCache:
     """The tunnel files of a directory, read again only when they change."""
 
     def __init__(self, d):
-        self.d, self.seen = d, {}
+        self.d, self.seen, self.used = d, {}, (None, {})
+
+    def usage(self):
+        try:
+            st = os.stat(usage_path(self.d))
+        except OSError:
+            return {}
+        if self.used[0] != (st.st_mtime_ns, st.st_size):
+            self.used = ((st.st_mtime_ns, st.st_size), load_usage(self.d))
+        return self.used[1]
 
     def load(self):
         out = {}
@@ -1061,6 +1280,9 @@ class PeerStat:
         self.alert = False
         self.expires = None                 # from the file: when it is to be suspended
         self.why = ""                       # and, suspended, why
+        self.quota = None                   # (bytes, period, text)
+        self.limit = ""                     # '20M/5M'
+        self.used = None                    # bytes this period, where usage is being counted
         self.hist = collections.deque(maxlen=HIST)
 
     @property
@@ -1155,8 +1377,9 @@ class Monitor:
                 self.event(now, name, p, "rate-ok", "back under %s" % fmt_rate(rate))
             p.over, p.alert = None, False
 
-    def update(self, dump, confs, now):
+    def update(self, dump, confs, now, usage=None):
         first = self.last is None
+        usage = usage or {}
         dt = 0.0 if first else now - self.last
         if first:
             self.started = now
@@ -1207,6 +1430,9 @@ class Monitor:
                 t_tx += dtx
                 p.name = known[key].name if key in known else None
                 p.expires = from_iso(known[key].cget("Expires")) if key in known else None
+                p.quota = quota_of(known[key]) if key in known else None
+                p.limit = (known[key].cget("Limit") or "") if key in known else ""
+                p.used = usage.get("%s/%s" % (name, key), {}).get("used")
                 p.endpoint, p.allowed, p.handshake = row["endpoint"], row["allowed"], row["handshake"]
                 p.keepalive, p.psk = row["keepalive"], row["psk"]
                 p.live, p.suspended = True, False
@@ -1244,6 +1470,8 @@ class Monitor:
                 p.name = s.name
                 p.expires = from_iso(s.cget("Expires"))
                 p.why = held_why(s, now) if s.suspended else ""
+                p.quota, p.limit = quota_of(s), s.cget("Limit") or ""
+                p.used = usage.get("%s/%s" % (name, key), {}).get("used")
                 if p.live and t.up and not first:
                     self.event(now, name, p, "susp" if s.suspended else "removed",
                                ("suspended" + (": " + p.why if p.why else "")) if s.suspended
@@ -1314,7 +1542,8 @@ PEER_COLS = [("Tunnel", 7, 12, False, 0), ("Peer", 13, 24, False, 0), ("Endpoint
 USER_COLS = [("#", 3, 3, True, 0), ("User", 14, 24, False, 0), ("Tunnel", 7, 12, False, 0),
              ("Rx b/s", 7, 8, True, 0), ("Tx b/s", 7, 8, True, 0), ("Session", 9, 10, True, 0),
              ("Share", 6, 6, True, 0), ("State", 5, 5, False, 0), ("Of all traffic", 14, 30, False, 1),
-             ("Total", 9, 10, True, 2)]
+             ("Total", 9, 10, True, 2), ("Used", 9, 10, True, 3), ("Quota", 5, 5, True, 4),
+             ("Limit", 9, 11, False, 5)]
 FLOW_COLS = [("Tunnel", 10, 15, False, 0), ("State", 9, 9, False, 0), ("Users", 7, 7, True, 0),
              ("Rx b/s", 7, 8, True, 0), ("Tx b/s", 7, 8, True, 0), ("Session", 9, 10, True, 0),
              ("Share", 6, 6, True, 0), ("Of all traffic", 14, 30, False, 1)]
@@ -1369,7 +1598,10 @@ def user_table(peers, width, sort="session"):
             "Rx b/s": fmt_rate_short(p.rx_rate) if p.live else "-",
             "Tx b/s": fmt_rate_short(p.tx_rate) if p.live else "-",
             "Session": fmt_bytes(p.srx + p.stx), "Share": "%.0f%%" % (share * 100), "State": p.state,
-            "Of all traffic": bar(share, barw), "Total": fmt_bytes(p.rx + p.tx) if p.live else "-"}, width),
+            "Of all traffic": bar(share, barw), "Total": fmt_bytes(p.rx + p.tx) if p.live else "-",
+            "Used": fmt_bytes(p.used) if p.used is not None else "-",
+            "Quota": "%d%%" % (100 * (p.used or 0) // p.quota[0]) if p.quota else "-",
+            "Limit": p.limit or "-"}, width),
             STATE_TAG.get(p.state, "body")))
     return header(spec, width), rows
 
@@ -1439,6 +1671,14 @@ def detail_lines(p, now, width, height):
         top.append(("Expires", "%s (%s)" % (local(p.expires), fmt_left(p.expires, now))))
     if p.suspended:
         top.append(("Suspended", p.why or "until resumed"))
+    if p.quota:
+        top.append(("Quota", "%s of %s used %s (%d%%)" % (fmt_bytes(p.used or 0), fmt_bytes(p.quota[0]),
+                                                          PERIODS[p.quota[1]], 100 * (p.used or 0) // p.quota[0])))
+    elif p.used is not None:
+        top.append(("Used", "%s %s" % (fmt_bytes(p.used), PERIODS["month"])))
+    if p.limit:
+        down, up = p.limit.split("/")
+        top.append(("Rate limit", "%sbit/s to it, %sbit/s from it" % (down, up)))
     out = [("%-17s %s" % (k, v)).ljust(width)[:width] for k, v in top] + [" " * width]
     pairs = [("Rx now", fmt_rate(p.rx_rate)), ("Tx now", fmt_rate(p.tx_rate)),
              ("Rx session", fmt_bytes(p.srx)), ("Tx session", fmt_bytes(p.stx)),
@@ -2026,7 +2266,7 @@ def run_ui(scr, args, mon, cache, frames, notifier=None):
     if frames is not None:
         confs = cache.load()
         for ts, text in frames:
-            mon.update(parse_dump(text), confs, ts)
+            mon.update(parse_dump(text), confs, ts, cache.usage())
         if notifier:
             notifier.handle(mon.take())
     scr.timeout(100)
@@ -2036,7 +2276,7 @@ def run_ui(scr, args, mon, cache, frames, notifier=None):
         now = time.time()
         if frames is None and (disp.want_poll or (now >= next_poll and not disp.paused)):
             try:
-                mon.update(parse_dump(live_dump()), cache.load(), now)
+                mon.update(parse_dump(live_dump()), cache.load(), now, cache.usage())
                 mon.error = None
             except Fail as e:
                 mon.error = str(e)
@@ -2105,7 +2345,7 @@ def run_dump(args, mon, cache, frames, notifier=None, quiet=False):
                 if not quiet:
                     for line in said:
                         print("%s %s" % (time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)), line), flush=True)
-            mon.update(parse_dump(live_dump()), cache.load(), now)
+            mon.update(parse_dump(live_dump()), cache.load(), now, cache.usage())
             flush()
             time.sleep(args.interval)
     except Stop:
@@ -2155,10 +2395,10 @@ def cmd_watch(a):
 
 def sample(a):
     mon, cache = Monitor(a.interface), ConfCache(a.dir)
-    mon.update(parse_dump(live_dump()), cache.load(), time.time())
+    mon.update(parse_dump(live_dump()), cache.load(), time.time(), cache.usage())
     if a.seconds > 0:
         time.sleep(a.seconds)
-        mon.update(parse_dump(live_dump()), cache.load(), time.time())
+        mon.update(parse_dump(live_dump()), cache.load(), time.time(), cache.usage())
     return mon
 
 
@@ -2390,6 +2630,58 @@ def cmd_suspend(a):
     return 0
 
 
+def cmd_usage(a):
+    if a.reset:
+        if not a.iface:
+            raise Fail("--reset: say which tunnel the peer is in: wgtraf usage TUNNEL --reset PEER")
+        p = load(a.dir, a.iface).find_peer(a.reset)
+        data = load_usage(a.dir)
+        data.setdefault("%s/%s" % (a.iface, p.get("PublicKey")), {"all": 0})["used"] = 0
+        if not DRY:
+            write_private(usage_path(a.dir), json.dumps(data, indent=1, sort_keys=True) + "\n")
+        emit("%s on %s: the count starts again from nothing" % (p.name or a.reset, a.iface))
+    account(a.dir)
+    data, rows = load_usage(a.dir), []
+    for name, conf in sorted(load_all(a.dir).items()):
+        if a.iface and name != a.iface:
+            continue
+        for p in conf.peers:
+            rec, quota = data.get("%s/%s" % (name, p.get("PublicKey")), {}), quota_of(p)
+            rows.append({"tunnel": name, "peer": p.name or (p.get("PublicKey") or "")[:10],
+                         "period": quota[1] if quota else "month", "used": rec.get("used", 0),
+                         "quota": quota[0] if quota else None, "all_time": rec.get("all", 0),
+                         "limit": p.cget("Limit"), "state": ("suspended " + held_why(p, time.time())).strip()
+                         if p.suspended else "active"})
+    if a.iface:
+        load(a.dir, a.iface)
+    if a.json:
+        emit(json.dumps(rows, indent=2))
+    elif not rows:
+        emit("No peers.")
+    else:
+        for line in text_table(["Tunnel", "Peer", "Used", "Period", "Quota", "", "All time", "Limit", "State"], [
+                [r["tunnel"], r["peer"], fmt_bytes(r["used"]), r["period"],
+                 fmt_bytes(r["quota"]) if r["quota"] else "-",
+                 "%d%%" % (100 * r["used"] // r["quota"]) if r["quota"] else "", fmt_bytes(r["all_time"]),
+                 r["limit"] or "-", r["state"]] for r in rows]):
+            emit(line)
+    return 0
+
+
+def cmd_limits(a):
+    conf = load(a.dir, a.iface)
+    if a.show:
+        for hook in ("egress", "ingress"):
+            emit(run(["tc", "-s", "filter", "show", "dev", a.iface, hook])[1].rstrip("\n"))
+        return 0
+    if a.iface not in up_ifaces():
+        emit("%s is down: its limits are put in place when it comes up" % a.iface)
+        return 0
+    n = shape(a.iface, conf, force=True)
+    emit("%s: rate limits in place for %d peer%s" % (a.iface, n, "" if n == 1 else "s"))
+    return 0
+
+
 def cmd_due(a):
     now = time.time()
     if not a.list:
@@ -2476,9 +2768,15 @@ def cmd_peer_add(a):
         if a.server_endpoint:
             it.cset("Endpoint", server)
     expires = parse_when(a.expires, "--expires") if a.expires else None
+    quota = parse_quota(a.quota)[2] if a.quota else None
+    limit = parse_limit(a.limit)[2] if a.limit else None
     old = conf.copy()
     psk = gen_psk() if a.psk else None
-    conf.add_peer(name, public, allowed, endpoint, keepalive, psk).cset("Expires", iso(expires) if expires else None)
+    s = conf.add_peer(name, public, allowed, endpoint, keepalive, psk)
+    s.cset("Expires", iso(expires) if expires else None)
+    s.cset("Quota", quota)
+    s.cset("Limit", limit)
+    tidy_hook(conf)
     save(a.dir, a.iface, conf)
     live = apply(a.dir, a.iface, conf, old)
     emit("%s added to %s: %s%s" % (name, a.iface, ", ".join(allowed),
@@ -2521,6 +2819,7 @@ def cmd_peer_remove(a):
     p = conf.find_peer(a.peer)
     who = p.name or (p.get("PublicKey") or "")[:10]
     conf.remove_peer(p)
+    tidy_hook(conf)
     save(a.dir, a.iface, conf)
     apply(a.dir, a.iface, conf, old)
     emit("%s removed from %s" % (who, a.iface))
@@ -2555,6 +2854,11 @@ def cmd_peer_set(a):
         p.set("PresharedKey", None)
     if a.expires is not None:
         p.cset("Expires", None if cleared(a.expires) else iso(parse_when(a.expires, "--expires")))
+    if a.quota is not None:
+        p.cset("Quota", None if cleared(a.quota) else parse_quota(a.quota)[2])
+    if a.limit is not None:
+        p.cset("Limit", None if cleared(a.limit) else parse_limit(a.limit)[2])
+        tidy_hook(conf)
     if not save(a.dir, a.iface, conf):
         emit("%s: nothing to change" % a.peer)
         return 0
@@ -2563,6 +2867,8 @@ def cmd_peer_set(a):
     emit("%s on %s updated" % (p.name or a.peer, a.iface))
     if a.expires is not None and p.suspended:
         emit("it is still suspended: 'wgtraf resume %s %s' brings it back" % (a.iface, p.name or a.peer))
+    if a.quota is not None and p.cget("Held") == "quota":
+        emit("it is held for its quota: 'wgtraf due' lets it go once it is under")
     if psk and not DRY:
         emit("new preshared key, for the other side: %s" % psk)
     return 0
@@ -2573,11 +2879,12 @@ def cmd_peer_list(a):
     now = time.time()
     rows = [[p.name or "-", p.get("PublicKey") or "-", ", ".join(p.values("AllowedIPs")) or "-",
              p.get("Endpoint") or "-", p.get("PersistentKeepalive") or "off",
-             "yes" if p.get("PresharedKey") else "no",
+             "yes" if p.get("PresharedKey") else "no", p.cget("Quota") or "-", p.cget("Limit") or "-",
              local(from_iso(p.cget("Expires"))) if from_iso(p.cget("Expires")) else "-",
              ("suspended " + held_why(p, now)).strip() if p.suspended else "active"]
             for p in conf.peers]
-    head = ["Name", "Public key", "Allowed IPs", "Endpoint", "Keepalive", "PSK", "Expires", "State"]
+    head = ["Name", "Public key", "Allowed IPs", "Endpoint", "Keepalive", "PSK", "Quota", "Limit", "Expires",
+            "State"]
     if a.json:
         emit(json.dumps([dict(zip([h.lower().replace(" ", "_") for h in head], r)) for r in rows], indent=2))
     elif not rows:
@@ -2824,6 +3131,16 @@ def build_parser():
     sp.add_argument("-l", "--list", action="store_true", help="show what is scheduled, and do nothing")
     sp.add_argument("-q", "--quiet", action="store_true", help="say nothing when nothing is due")
 
+    sp = cmd(sub, "usage", cmd_usage, "what each peer has used this period, against its quota")
+    sp.add_argument("iface", nargs="?", metavar="TUNNEL")
+    sp.add_argument("--reset", metavar="PEER", help="start this peer's count again from nothing")
+    sp.add_argument("--json", action="store_true", help="print JSON")
+
+    sp = cmd(sub, "limits", cmd_limits, "put a running tunnel's rate limits in place again (wgtraf does "
+                                        "this itself; the tunnel's PostUp line calls it)", lock=False)
+    sp.add_argument("iface", metavar="TUNNEL")
+    sp.add_argument("--show", action="store_true", help="show the kernel's filters and their counters instead")
+
     peer = sub.add_parser("peer", help="add, remove, change or list the peers of a tunnel",
                           description="The peers of a tunnel.")
     psub = peer.add_subparsers(dest="peer_cmd", metavar="ACTION")
@@ -2843,6 +3160,10 @@ def build_parser():
     sp.add_argument("--psk", action="store_true", help="add a preshared key")
     sp.add_argument("--expires", metavar="WHEN", help="suspend it by itself after 90m, 12h, 30d or 4w, or at "
                     "a date (2027-01-31, '2027-01-31 18:00'); 'wgtraf due' does it")
+    sp.add_argument("--quota", metavar="SIZE[/PERIOD]", help="suspend it when it has used this much, both ways "
+                    "together: 50G, 500M/day, 2T/total (per month if not said); 'wgtraf due' does it")
+    sp.add_argument("--limit", metavar="RATE[/RATE]", help="hold it to this rate: 10M, or 20M/5M for what "
+                    "the peer downloads/uploads (bits a second)")
     sp.add_argument("--server-endpoint", metavar="HOST[:PORT]",
                     help="the public name or address of this side, for the peer's configuration (remembered)")
     sp.add_argument("--client-allowed-ips", action="append", metavar="NET",
@@ -2868,6 +3189,9 @@ def build_parser():
     sp.add_argument("--new-psk", action="store_true", help="give it a new preshared key and print it")
     sp.add_argument("--no-psk", action="store_true", help="drop its preshared key")
     sp.add_argument("--expires", metavar="WHEN", help="a new expiry: 30d, a date, or 'none'")
+    sp.add_argument("--quota", metavar="SIZE[/PERIOD]", help="50G, 500M/day, 2T/total, or 'none'")
+    sp.add_argument("--limit", metavar="RATE[/RATE]", help="10M, 20M/5M (download/upload, as the peer "
+                    "sees it), or 'none'")
 
     sp = cmd(psub, "list", cmd_peer_list, "the peers in a tunnel's file")
     sp.add_argument("iface", metavar="TUNNEL")

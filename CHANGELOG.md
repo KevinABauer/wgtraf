@@ -6,6 +6,24 @@ All notable changes to wgtraf. The format follows
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-16
+
+### Added
+- **Quotas:** `peer add|set --quota SIZE[/PERIOD]` (per day, week or month,
+  or in total). `wgtraf due` counts what each peer has used and suspends one
+  that has reached its quota; it comes back when the period turns, the quota
+  is raised, or its count is reset.
+- **`wgtraf usage`:** what every peer has used this period, quota or not;
+  `--reset PEER`, `--json`. The traffic page gains Used, Quota and Limit
+  columns where there is room, and the detail page shows them.
+- **Rate limits:** `peer add|set --limit RATE[/RATE]`, enforced by the
+  kernel (policers on the tunnel's `clsact` hook), set up by wgtraf and by a
+  `PostUp` line it keeps in the tunnel's file. `wgtraf limits TUNNEL` puts
+  them in place again; `--show` prints the kernel's counters.
+
+### Not yet verified
+- The `tc` commands for rate limits have not been run on a real tunnel.
+
 ## [0.3.0] - 2026-12-16
 
 ### Added

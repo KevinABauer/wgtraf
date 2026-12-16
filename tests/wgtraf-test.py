@@ -16,6 +16,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -49,6 +50,7 @@ class System:
 
     def __init__(self):
         self.calls, self.up, self.enabled, self.active, self.synced = [], set(), set(), set(), {}
+        self.dump = ""          # what 'wg show all dump' says
 
     def __call__(self, argv, mutate=False, check=True, stdin=None):
         if mutate and wt.DRY:
@@ -57,6 +59,8 @@ class System:
         self.calls.append(list(argv))
         if argv[:3] == ["wg", "show", "interfaces"]:
             return 0, " ".join(sorted(self.up)) + "\n"
+        if argv[:4] == ["wg", "show", "all", "dump"]:
+            return 0, self.dump
         if argv[:2] == ["wg", "syncconf"]:
             with open(argv[3]) as f:
                 self.synced[argv[2]] = f.read()
@@ -81,7 +85,7 @@ class System:
 
     def take(self):
         calls, self.calls = self.calls, []
-        return [" ".join(c) for c in calls if c[:3] != ["wg", "show", "interfaces"]
+        return [" ".join(c) for c in calls if c[:2] != ["wg", "show"]
                 and c[:2] not in (["systemctl", "is-enabled"], ["systemctl", "is-active"])]
 
 
@@ -584,6 +588,136 @@ if os.name == "posix":
     check("lock: it is a file in the directory", True, os.path.exists(os.path.join(D, ".wgtraf.lock")))
 wg("peer", "remove", "wg0", "guest")
 
+# ------------------------------------------------------ quotas, rate limits
+
+G, MB = 2 ** 30, 2 ** 20
+check("quota: a size, per day, week or month or in total; per month unless it says",
+      [(50 * G, "month", "50G/month"), (500 * MB, "day", "500M/day"), (int(1.5 * 2 ** 40), "total", "1.5T/total")],
+      [wt.parse_quota(x) for x in ("50G", "500mb/day", "1.5T/total")])
+check("limit: one rate for both ways, or download/upload as the peer sees them",
+      [(10000000, 10000000, "10M/10M"), (20000000, 5000000, "20M/5M"), (512000, 64000, "512k/64k")],
+      [wt.parse_limit(x) for x in ("10M", "20m/5mbit", "512k/64K")])
+for fn, bad in ((wt.parse_quota, "lots"), (wt.parse_quota, "0G"), (wt.parse_quota, "5G/year"),
+                (wt.parse_limit, "fast"), (wt.parse_limit, "1M/2M/3M"), (wt.parse_limit, "100")):
+    try:
+        got = fn(bad)
+    except wt.Fail:
+        got = "refused"
+    check("%s: %r is refused" % (fn.__name__[6:], bad), "refused", got)
+late = time.mktime((2027, 1, 31, 23, 0, 0, 0, 0, -1))
+check("quota: the period a moment is in", ["2027-01-31", "2027-W04", "2027-01", "all"],
+      [wt.period_key(x, late) for x in ("day", "week", "month", "total")])
+
+
+def running(**counters):
+    """Say what 'wg show all dump' shows for wg0: alice=(rx, tx), ..."""
+    c = wt.Conf.parse(read(path))
+    lines = ["\t".join(["wg0", "(hidden)", SERVER_PUB, "51900", "off"])]
+    for who, (rx, tx) in counters.items():
+        lines.append("\t".join(["wg0", c.find_peer(who).get("PublicKey"), "(none)", "198.51.100.7:40000",
+                                "10.0.0.2/32", str(int(time.time())), str(rx), str(tx), "off"]))
+    sysm.dump = "\n".join(lines) + "\n"
+
+
+def used(who="alice"):
+    c = wt.Conf.parse(read(path))
+    return wt.load_usage(D).get("wg0/" + c.find_peer(who).get("PublicKey"), {}).get("used")
+
+
+rc, out, err = wg("peer", "set", "wg0", "alice", "--quota", "1G")
+check("peer set --quota: kept in the file", (0, "1G/month"),
+      (rc, wt.Conf.parse(read(path)).find_peer("alice").cget("Quota")))
+running(alice=(100 * MB, 0))
+wg("due")
+check("usage: what a peer had used before the count began is not counted", 0, used())
+running(alice=(700 * MB, 300 * MB))
+wg("due")
+check("usage: both directions count", 900 * MB, used())
+running(alice=(10 * MB, 5 * MB))
+wg("due")
+check("usage: counters that started again (the tunnel restarted) are added, not subtracted", 915 * MB, used())
+rc, out, err = wg("usage", "wg0", "--json")
+row = [r for r in json.loads(out) if r["peer"] == "alice"][0]
+check("usage --json", (0, 915 * MB, G, "month", "active"),
+      (rc, row["used"], row["quota"], row["period"], row["state"]))
+running(alice=(210 * MB, 5 * MB))
+rc, out, err = wg("due")
+alice = wt.Conf.parse(read(path)).find_peer("alice")
+check("quota: a peer that has used it up is suspended",
+      (0, True, "quota", True, True), (rc, alice.suspended, alice.cget("Held"),
+                                       "alice on wg0 is over its quota, so suspended" in out,
+                                       alice.get("PublicKey") not in sysm.synced["wg0"]))
+rc, out, err = wg("resume", "wg0", "alice")
+check("quota: it cannot simply be resumed", (1, True), (rc, "is over its quota (1.09 GiB of 1.00 GiB this month)" in err))
+rc, out, err = wg("usage", "wg0")
+check("usage: the table shows the share used and why the peer is suspended", True,
+      any(x.split()[:2] == ["wg0", "alice"] and "108%" in x and x.endswith("suspended over quota")
+          for x in out.splitlines()))
+rc, out, err = wg("peer", "set", "wg0", "alice", "--quota", "2G")
+rc2, out2, err2 = wg("due")
+alice = wt.Conf.parse(read(path)).find_peer("alice")
+check("quota: raised, the peer is let go at the next look", (True, True, False, None),
+      ("held for its quota" in out, "alice on wg0 resumed" in out2, alice.suspended, alice.cget("Held")))
+wt.account(D, time.time() + 40 * 86400)
+check("quota: a new month starts the count again", 0, used())
+wt.account(D)
+running(alice=(710 * MB, 5 * MB))
+wg("due")
+rc, out, err = wg("usage", "wg0", "--reset", "alice")
+check("usage --reset: the count starts again from nothing", (0, 0, True), (rc, used(), "starts again" in out))
+rc, out, err = wg("peer", "set", "wg0", "alice", "--quota", "none")
+check("peer set --quota none", None, wt.Conf.parse(read(path)).find_peer("alice").cget("Quota"))
+running()
+
+sysm.take()
+rc, out, err = wg("peer", "set", "wg0", "alice", "--limit", "20M/5M")
+text = read(path)
+calls = sysm.take()
+check("peer set --limit: kept in the file, with a PostUp line so wg-quick puts the limits in place too",
+      (0, True, 1), (rc, "# Limit = 20M/5M" in text, text.count("PostUp = /usr/bin/wgtraf limits %i || true")))
+check("limit: the tunnel's limits are set up from nothing: the hook, then two policers a peer",
+      ["wg syncconf wg0", "tc qdisc del dev wg0 clsact", "tc qdisc add dev wg0 clsact"] + ["tc filter add dev wg0"] * 4,
+      [c if c.startswith("tc qdisc") else " ".join(c.split()[:5 if c.startswith("tc") else 3]) for c in calls])
+flt = [re.sub(r"index \d+", "index N", c) for c in calls if c.startswith("tc filter")]
+check("limit: what the peer downloads is policed on the way out, to each of its addresses",
+      ["tc filter add dev wg0 egress pref 1 protocol ip flower dst_ip 10.0.0.2/32 action police index N "
+       "rate 20000000bit burst 625000 mtu 65535 conform-exceed drop",
+       "tc filter add dev wg0 egress pref 2 protocol ipv6 flower dst_ip fd00::2/128 action police index N "
+       "rate 20000000bit burst 625000 mtu 65535 conform-exceed drop"], [f for f in flt if " egress " in f])
+check("limit: and what it uploads on the way in",
+      "tc filter add dev wg0 ingress pref 1 protocol ip flower src_ip 10.0.0.2/32 action police index N "
+      "rate 5000000bit burst 156250 mtu 65535 conform-exceed drop", [f for f in flt if " ingress " in f][0])
+idx = [re.search(r"index (\d+)", c).group(1) for c in calls if c.startswith("tc filter")]
+check("limit: a peer's addresses share one policer each way, and the two ways differ", (True, True, True),
+      (idx[0] == idx[2], idx[1] == idx[3], idx[0] != idx[1]))
+rc, out, err = wg("limits", "wg0")
+check("limits: puts them in place again", (0, "wg0: rate limits in place for 1 peer", 6), (rc, out, len(sysm.take())))
+rc, out, err = wg("suspend", "wg0", "alice")
+calls = sysm.take()
+check("limit: a suspended peer's policers go, its PostUp line stays", (["tc qdisc del dev wg0 clsact"], True),
+      ([c for c in calls if c.startswith("tc")], "limits %i" in read(path)))
+rc, out, err = wg("resume", "wg0", "alice")
+check("limit: and come back with it", 4, len([c for c in sysm.take() if c.startswith("tc filter add")]))
+rc, out, err = wg("peer", "set", "wg0", "alice", "--limit", "1M", "--dry-run")
+check("limit --dry-run: shows the tc commands and the change, does nothing",
+      (0, True, True, True, []), (rc, "+ tc filter add dev wg0 egress pref 1" in out, "+# Limit = 1M/1M" in out,
+                                  "# Limit = 20M/5M" in read(path), sysm.take()))
+rc, out, err = wg("peer", "list", "wg0")
+check("peer list: shows the limit", True, any(x.startswith("alice") and " 20M/5M " in x for x in out.splitlines()))
+rc, out, err = wg("peer", "set", "wg0", "alice", "--limit", "none")
+calls = sysm.take()
+check("peer set --limit none: the policers and the PostUp line go",
+      (0, False, False, ["tc qdisc del dev wg0 clsact"]),
+      (rc, "Limit" in read(path), "PostUp" in read(path), [c for c in calls if c.startswith("tc")]))
+rc, out, err = wg("peer", "add", "wg0", "capped", "--public-key", wt.public_of(wt.gen_private()), "--limit", "2M",
+                  "--quota", "10G/day", "--expires", "7d")
+capped = wt.Conf.parse(read(path)).find_peer("capped")
+check("peer add: a quota, a limit and an expiry in one go", (0, "10G/day", "2M/2M", True, True),
+      (rc, capped.cget("Quota"), capped.cget("Limit"), bool(capped.cget("Expires")), "limits %i" in read(path)))
+rc, out, err = wg("peer", "remove", "wg0", "capped")
+check("peer remove: the last limited peer takes the PostUp line with it", (0, False), (rc, "PostUp" in read(path)))
+sysm.take()
+
 # ------------------------------------------------------------------ monitor
 
 M = os.path.join(TMP, "mon")
@@ -732,6 +866,19 @@ check("monitor: a peer suspended because it expired says so",
       (True, True), (mon.events[-1][4].startswith("suspended: expired "),
                      "Suspended         expired " in "".join(wt.detail_lines(al, T0 + 207, 78, 20))))
 mon.update(wt.parse_dump(reset), confs, T0 + 208)
+paid = confs["wg0"].copy()
+paid.find_peer("alice").cset("Quota", "1G/month")
+paid.find_peer("alice").cset("Limit", "20M/5M")
+mon.update(wt.parse_dump(reset), dict(confs, wg0=paid), T0 + 209, {"wg0/" + PA: {"used": 256 * 2 ** 20}})
+shown = "".join(wt.detail_lines(al, T0 + 209, 78, 22))
+check("monitor: a peer's quota, what it has used of it, and its rate limit are in its detail",
+      (True, True), ("Quota             256 MiB of 1.00 GiB used this month (25%)" in shown,
+                     "Rate limit        20Mbit/s to it, 5Mbit/s from it" in shown))
+head, rows = wt.user_table(mon.peers("session"), 158)
+check("screens: a wide traffic page has columns for them",
+      (True, ["256", "MiB", "25%", "20M/5M"]), (all(x in head for x in ("Used", "Quota", "Limit")),
+                                                [r for r, _ in rows if " alice " in r][0].split()[-4:]))
+mon.update(wt.parse_dump(reset), confs, T0 + 210)
 only = wt.Monitor("wg1")
 only.update(wt.parse_dump(F[0]), cache.load(), T0)
 check("monitor -i: only the tunnel asked for", ["wg1"], sorted(only.tunnels))
