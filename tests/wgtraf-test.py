@@ -1235,7 +1235,21 @@ snap = wt.feed_sample(json.dumps({
 check("feed: a sample from another host is taken with nothing on trust",
       (None, ["wg0"], "al[5mice", {"wg0/K": {"used": 5}}),
       (snap["time"], sorted(snap["confs"]), wt.Conf.parse(snap["confs"]["wg0"]).peers[0].name, snap["usage"]))
-for bad in ("[]", "{}", '{"dump": 5}', "not json"):
+odd = wt.feed_sample('{"dump": "x", "time": 1e999, "usage": {"a": {"used": 1e999}, "b": {"used": -5}, '
+                     '"c": {"used": %d}, "d": {"used": 7.5}}}' % 10 ** 400)
+check("feed: numbers that are not finite, negative or absurd are not taken", (None, {"d": {"used": 7.5}}),
+      (odd["time"], odd["usage"]))
+huge = wt.parse_dump(frame(iface(port="9" * 400), peer(PA, "(none)", "10.8.0.2/32", "-5", "9" * 400, "1e9")))
+check("dump: a counter that is not a whole number of sane size counts as nothing", (0, 0, 0, 0),
+      (huge["wg0"]["port"], huge["wg0"]["peers"][0]["handshake"], huge["wg0"]["peers"][0]["rx"],
+       huge["wg0"]["peers"][0]["tx"]))
+mon9 = wt.Monitor()
+for i, rx in enumerate((0, 2 ** 63, 5)):
+    mon9.update(wt.parse_dump(frame(iface(), peer(PA, "(none)", "10.8.0.2/32", T0, rx, 0))), {}, T0 + i,
+                None, {"wg0": float(T0 + i)})
+    lines = wt.flow_lines(mon9, 78, 6) + [r for r, _ in wt.user_table(mon9.peers("session"), 78)[1]]
+check("hosts: the largest counter a host can send is still drawn", {78}, {len(x) for x in lines})
+for bad in ("[]", "{}", '{"dump": 5}', "not json", '{"dump": "x", "time": NaN}', '{"dump": "x", "time": Infinity}'):
     try:
         got = wt.feed_sample(bad)
     except ValueError:

@@ -177,7 +177,10 @@ every host, which also keeps the two ends agreeing about the format.
   characters from every string that came from elsewhere, including a host's
   stderr and the output of a command run there, so that a compromised or
   merely odd host cannot write escape sequences to an administrator's
-  terminal. `HostFeed.MAX` bounds what is read and held per host.
+  terminal. `HostFeed.MAX` bounds what is read and held per host. Numbers
+  are bounded as well (`sane()`, `_int()`): JSON allows `NaN`, `Infinity` and
+  integers of any length, and any of them reaching a rate or a `%d` would
+  raise in the middle of drawing.
 - `due()` is only run for the local machine: each host does its own timed
   work from its own timer or `watch`.
 

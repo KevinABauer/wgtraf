@@ -50,6 +50,7 @@ import difflib
 import io
 import ipaddress
 import json
+import math
 import os
 import re
 import shlex
@@ -68,7 +69,7 @@ try:
 except ImportError:          # not a Unix: no locking, and no tunnels to manage either
     fcntl = None
 
-VERSION = "0.7.1"
+VERSION = "0.7.2"
 RELEASED = "2026-12-17"
 
 DEFAULT_DIR = "/etc/wireguard"
@@ -1220,10 +1221,21 @@ def live_dump():
 
 
 def _int(text):
-    try:
-        return int(text)
-    except ValueError:
+    """A counter or a time from wg's dump: a whole number from 0 to 2^63, and 0 for anything else.
+    The dump may have come from another host, so nothing about it is taken on trust."""
+    if not text.isdigit() or len(text) > 19:
         return 0
+    return min(int(text), 2 ** 63)
+
+
+def sane(value, most=2.0 ** 63):
+    """A number another host sent, if it is one we can work with: finite, not negative, not absurd."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        return value if math.isfinite(value) and 0 <= value <= most else None
+    except OverflowError:
+        return None
 
 
 def parse_dump(text):
@@ -1305,19 +1317,22 @@ def hide_dump(text):
 def feed_sample(line):
     """One line of another host's feed as a sample, with nothing in it taken on trust: the right
     shapes, tunnel names that are tunnel names, and no control characters. ValueError otherwise."""
-    snap = json.loads(line.decode("utf-8", "replace") if isinstance(line, bytes) else line)
+    def no_constants(name):
+        raise ValueError("%s is not a number wgtraf sends" % name)
+
+    snap = json.loads(line.decode("utf-8", "replace") if isinstance(line, bytes) else line,
+                      parse_constant=no_constants)
     if not isinstance(snap, dict) or not isinstance(snap.get("dump"), str):
         raise ValueError("no dump")
     confs, usage = snap.get("confs"), snap.get("usage")
-    when = snap.get("time")
+    when = sane(snap.get("time"), 1e11)
     return {
-        "time": float(when) if isinstance(when, (int, float)) and not isinstance(when, bool) else None,
+        "time": float(when) if when else None,
         "dump": snap["dump"],
         "confs": {k: "\n".join(clean(x) for x in v.split("\n")) for k, v in (confs if isinstance(confs, dict) else {}).items()
                   if isinstance(k, str) and IFACE_RE.match(k) and isinstance(v, str)},
         "usage": {clean(k): {"used": v["used"]} for k, v in (usage if isinstance(usage, dict) else {}).items()
-                  if isinstance(k, str) and isinstance(v, dict) and isinstance(v.get("used"), (int, float))
-                  and not isinstance(v.get("used"), bool)}}
+                  if isinstance(k, str) and isinstance(v, dict) and sane(v.get("used")) is not None}}
 
 
 class HostFeed:
@@ -1375,7 +1390,7 @@ class HostFeed:
         for line in reversed(lines):
             try:
                 snap = feed_sample(line)
-            except (ValueError, TypeError, AttributeError):
+            except (ValueError, TypeError, AttributeError, OverflowError, RecursionError):
                 self.error = "not wgtraf's feed: %s" % clean(line[:50].decode("utf-8", "replace"))
                 continue
             if snap["time"] is None:

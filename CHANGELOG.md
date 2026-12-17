@@ -6,6 +6,14 @@ All notable changes to wgtraf. The format follows
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-12-17
+
+### Security
+- Numbers from a `--host` machine are checked too: `NaN`, `Infinity`,
+  negative values and numbers too large to work with are refused in a
+  sample, and a counter in a dump that is not a whole number of sane size
+  counts as nothing. Before, such a value could stop the display.
+
 ## [0.7.1] - 2026-12-17
 
 ### Security
