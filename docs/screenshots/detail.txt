@@ -1,4 +1,4 @@
- wgtraf 0.6.0  WireGuard tunnels                                                   replay  10:14:50
+ wgtraf 0.7.0  WireGuard tunnels                                                   replay  10:14:50
 ┌─ Peer toronto on wg1 ────────────────────────────────────────────────────────────────────────────┐
 │Peer              toronto                                                                         │
 │Tunnel            wg1                                                                             │
@@ -27,4 +27,4 @@
 │                                 # ############################################# #################│
 │                                 #################################################################│
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘
- q quit  Esc back  m monitor  t traffic  x suspend  X suspend tunnel  F2 save
+ q quit  Esc back  m monitor  t traffic  x suspend  e change  D remove  F2 save

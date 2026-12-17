@@ -1,0 +1,30 @@
+ wgtraf 0.7.0  WireGuard tunnels                                                   replay  10:14:50
+┌─ Keys ───────────────────────────────────────────────────────────────────────────────────────────┐
+│Pages                                                                                             │
+│  m          the monitor page: tunnels, peers, events                                             │
+│  t          the traffic page: overall flow, flow by tunnel, top users                            │
+│  d, Enter   detail of the selected peer (Esc goes back)                                          │
+│  ?, h       this page                                                                            │
+│                                                                                                  │
+│Moving                                                                                            │
+│  Tab        on the monitor page: between the tunnels and the peers                               │
+│  arrows (or k and j), PgUp, PgDn, Home, End                                                      │
+│             move the cursor; on the first row it follows whoever is first                        │
+│  s          change the order: name, current rate, traffic this session,                          │
+│             total traffic, latest handshake                                                      │
+│  /          show only what matches (tunnel, name, endpoint, address, state, key)                 │
+│  p, space   pause                                                                                │
+│  r          clear the session counters, peaks and events                                         │
+│  g          ping the peers that are up, or stop: a Ping column on the monitor                    │
+│             page, more in a peer's detail; a peer that stops answering although                  │
+│             its handshake is recent is an event                                                  │
+│                                                                                                  │
+│Peers                                                                                             │
+│  x          suspend or resume the selected peer (y, or h for an hour, d for a day)               │
+│  a          add a peer to the selected tunnel: asks its name, then shows its                     │
+│             configuration once (w saves it to a file, c shows a QR code)                         │
+│  e          change the selected peer: n name, l rate limit, q quota, e expiry                    │
+│  D          remove the selected peer for good                                                    │
+│                                                                                                  │
+└───────────────────────────────────────────────────────────────────────────────────── 1-26 of 37 ─┘
+ Esc back  arrows scroll  q quit

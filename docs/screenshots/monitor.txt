@@ -1,4 +1,4 @@
- wgtraf 0.6.0  WireGuard tunnels                                                   replay  10:14:50
+ wgtraf 0.7.0  WireGuard tunnels                                                   replay  10:14:50
 ┌─ Tunnels ────────────────────────────────────────────────────────────────────────────────────────┐
 │Tunnel       State      Port   Peers   Rx b/s   Tx b/s   Rx total   Tx total Rx session Tx session│
 │wg0          up        51820     4/7     3.0M     8.9M   1.63 GiB   2.61 GiB   60.6 MiB    209 MiB│
@@ -27,4 +27,4 @@
 │10:14:45  wg1      toronto        rekey   new handshake                                           │
 │10:14:48  wg0      bob-phone      rekey   new handshake                                           │
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘
- q quit  t traffic  Tab tunnels  d detail  x suspend  s sort  / filter  F2 save  p pause  r reset
+ q quit  ? keys  t traffic  Tab tunnels  d detail  x suspend  a add  e change  D remove  u up/down

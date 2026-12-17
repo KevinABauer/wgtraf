@@ -13,7 +13,7 @@ Python 3 standard library only.
   tunnel.
 
 ```
- wgtraf 0.6.0  WireGuard tunnels                                                   replay  10:14:50
+ wgtraf 0.7.0  WireGuard tunnels                                                   replay  10:14:50
 ┌─ Overall flow ───────────────────────────────────────────────────────────────────────────────────┐
 │Rx now               31.9 Mb/s   Rx history, full scale 44.2 Mb/s                                 │
 │Tx now               14.0 Mb/s      ## ###   ##       #     # #   #  #  #     ####      #    #  # │
@@ -29,20 +29,25 @@ Python 3 standard library only.
 │wg2             suspended     0/1        -        -        0 B     0%                             │
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘
 ┌─ Top users by traffic this session ──────────────────────────────────────────────────────────────┐
-│  # User             Tunnel     Rx b/s   Tx b/s    Session  Share State Of all traffic       Total│
-│  1 toronto          wg1         28.9M     5.1M    301 MiB    53% up    ########           436 MiB│
-│  2 alice-laptop     wg0        781.2k     5.4M    198 MiB    35% up    #####             1.34 GiB│
-│  3 osaka-office     wg0          2.1M     2.6M   65.7 MiB    12% up    ##                 568 MiB│
-│  4 bob-phone        wg0         68.1k   742.9k   5.61 MiB     1% up                       711 MiB│
-│  5 frank-phone      wg0         22.1k    54.5k    333 KiB     0% up                       648 MiB│
-│  6 erin-laptop      wg0             0        0        0 B     0% idle                    1.02 GiB│
-│  7 carol-tablet     wg0             -        -        0 B     0% susp                           -│
+│  # User            Tunnel    Rx b/s  Tx b/s   Session  Share State Of all traffic     Total Quota│
+│  1 toronto         wg1        28.9M    5.1M   301 MiB    53% up    #######          436 MiB     -│
+│  2 alice-laptop    wg0       781.2k    5.4M   198 MiB    35% up    #####           1.34 GiB     -│
+│  3 osaka-office    wg0         2.1M    2.6M  65.7 MiB    12% up    ##               568 MiB     -│
+│  4 bob-phone       wg0        68.1k  742.9k  5.61 MiB     1% up                     711 MiB     -│
+│  5 frank-phone     wg0        22.1k   54.5k   333 KiB     0% up                     648 MiB     -│
+│  6 erin-laptop     wg0            0       0       0 B     0% idle                  1.02 GiB     -│
+│  7 carol-tablet    wg0            -       -       0 B     0% susp                         -     -│
+│  8 dave-desktop    wg0            0       0       0 B     0% never                      0 B     -│
+│  9 backup-site     wg2            -       -       0 B     0% off                          -     -│
+│                                                                                                  │
+│                                                                                                  │
 └──────────────────────────────────────────────────────────────────────────────────────────────────┘
- q quit  m monitor  x suspend user  X suspend tunnel  s sort  / filter  r reset  d detail  F2 save
+ q quit  ? keys  m monitor  x suspend user  X suspend tunnel  e change  s sort  / filter  d detail
 ```
 
 More screens: [monitor](docs/screenshots/monitor.txt),
-[traffic](docs/screenshots/traffic.txt), [peer detail](docs/screenshots/detail.txt).
+[traffic](docs/screenshots/traffic.txt), [peer detail](docs/screenshots/detail.txt),
+[the keys](docs/screenshots/keys.txt).
 
 ## Requirements
 
@@ -85,7 +90,7 @@ when the peer is removed or suspended, as wg-quick would do at start.
 
 | Command | What it does |
 | --- | --- |
-| `wgtraf` or `wgtraf monitor` | The display. `--page traffic` starts on the traffic page. |
+| `wgtraf` or `wgtraf monitor` | The display. `--page traffic` starts on the traffic page; `--host a,b` shows several servers. |
 | `wgtraf watch` | No display: one line per event, and events to syslog or a command. |
 | `wgtraf status` | Tunnels and peers with state and throughput, as text; `--json`. |
 | `wgtraf top` | The top users, as text; `--sort rate\|session\|total\|handshake`, `--json`. |
@@ -159,6 +164,41 @@ suspended. `off`: in the file but not in a running tunnel.
 `down`, `roam` (the endpoint changed), `added`, `removed`, `susp`, `resume`,
 `tun-up`, `tun-dn`; with `--alert-rate`, `rate` and `rate-ok`; with ping on,
 `loss` and `reply`.
+
+## Several servers in one screen
+
+```sh
+wgtraf --host osaka,toronto                 # the display, for both
+wgtraf --host local,toronto --page traffic  # this machine and another
+wgtraf status --host osaka,toronto
+wgtraf top --host osaka,toronto --sort session
+wgtraf watch --host osaka,toronto --syslog
+```
+
+Each host is reached over SSH (as `ssh HOST`, so your `~/.ssh/config`
+decides the user, key and port) and needs wgtraf installed and the right to
+run it as root. `local` in the list is the machine you are on. Every tunnel
+is then named `HOST:TUNNEL`, and the flow, the top users and the events cover
+all of them together.
+
+- What crosses the wire is what `wgtraf feed` prints on each host: a sample a
+  second with the private and preshared keys taken out. No key leaves a
+  server.
+- Changes made in the display (`x`, `a`, `e`, `D`, `u`, `R`) are run on the
+  host the tunnel is on, as the wgtraf command of that name. A new peer's
+  configuration is shown on your screen and kept on neither machine.
+- A host that cannot be reached is named in the title bar and tried again
+  (after 5 seconds, then less often, up to a minute); the others carry on.
+- Rates and handshake ages are worked out against each host's own clock, so
+  hosts whose clocks disagree are still shown correctly.
+- `--ssh CMD` replaces the SSH command (default `ssh -o BatchMode=yes -o
+  ConnectTimeout=10`), and `--remote-wgtraf CMD` says how wgtraf is run there
+  (default `wgtraf`; for example `sudo wgtraf`).
+
+Each host keeps doing its own timed work (`wgtraf due` from its timer or its
+own `watch`): expiry, quotas and timed suspensions are not driven from the
+screen you happen to have open. `--ping` and `g` work on this machine's own
+tunnels only.
 
 ## When something does not work
 

@@ -1169,6 +1169,71 @@ check("watch --notify: needs somewhere to send them", (1, True), (rc, "needs --o
 rc, out, err = wg("watch", "--replay", REPLAY, "--dir", M, "--alert-rate", "quick")
 check("watch --alert-rate: a bad rate is refused", (1, True), (rc, "is not a rate" in err))
 
+# ------------------------------------------------------------ several hosts
+
+secret = frame(iface(), peer(PA, "198.51.100.7:40000", "10.8.0.2/32", T0 - 10, 1000, 2000, "off", "c2VjcmV0"))
+hidden = wt.hide_dump(secret)
+check("feed: the dump is sent without the private key and the preshared keys, and reads the same",
+      (False, False, wt.parse_dump(secret)), (SRV in hidden, "c2VjcmV0" in hidden, wt.parse_dump(hidden)))
+sysm.dump = secret
+rc, out, err = wg("feed", "--count", "1", "--dir", M)
+sent = json.loads(out)
+check("feed: one line of JSON a sample: the dump, the files without their keys, the usage",
+      (0, True, False, True, True),
+      (rc, sent["v"] == 1 and abs(sent["time"] - time.time()) < 5, SRV in out,
+       "# Name = alice" in sent["confs"]["wg0"] and "PrivateKey = (hidden)" in sent["confs"]["wg0"],
+       sorted(sent["confs"]) == ["wg0", "wg1"]))
+sysm.dump = ""
+
+
+def far(host, rx, hs):
+    """A sample from another host: its dump and files under its name."""
+    d = wt.parse_dump(frame(iface(), peer(PA, "198.51.100.7:40000", "10.8.0.2/32", hs, rx, 0)))
+    return {host + ":wg0": d["wg0"]}, {host + ":wg0": cache.load()["wg0"]}
+
+
+mon = wt.Monitor()
+osaka, toronto = (5000.0, 9000.0)                 # their clocks, nothing like ours
+for ours, o, t in ((1000, (osaka, 0), (toronto, 0)), (1001, (osaka + 2, 250000), (toronto, 0)),
+                   (1002, (osaka + 2, 250000), (toronto + 1, 125000))):
+    od, oc = far("osaka", o[1], int(osaka) - 10)
+    td, tc = far("toronto", t[1], int(toronto) - 500)
+    mon.update(dict(od, **td), dict(oc, **tc), ours, None, {"osaka:wg0": o[0], "toronto:wg0": t[0]})
+    if ours == 1001:
+        mid = (mon.tunnels["osaka:wg0"].rx_rate, mon.tunnels["toronto:wg0"].rx_rate)
+op, tp = mon.tunnels["osaka:wg0"].peers[PA], mon.tunnels["toronto:wg0"].peers[PA]
+check("hosts: each host's rates are over the time between its own samples",
+      ((125000.0, 0.0), 125000.0, 125000.0, 250000.0),
+      (mid, mon.tunnels["osaka:wg0"].rx_rate, mon.tunnels["toronto:wg0"].rx_rate, mon.rx_rate))
+check("hosts: a sample we already had is not counted twice", (250000, 125000), (op.srx, tp.srx))
+check("hosts: a handshake's age is by the clock of the host it happened on", ("up", "idle", "12s", "8m 21s"),
+      (op.state, tp.state, wt.peer_table([op], 1002, 78, False, mon.namew)[1][0][0].split()[3],
+       " ".join(wt.peer_table([tp], 1002, 78, False, mon.namew)[1][0][0].split()[3:5])))
+lines = []
+for head, rows in (wt.tunnel_table(mon.tunnel_list(), 78, mon.namew),
+                   wt.peer_table(mon.peers(), 1002, 78, False, mon.namew),
+                   wt.user_table(mon.peers("session"), 78, "session", mon.namew),
+                   wt.flow_table(mon.tunnel_list(), 78, mon.namew)):
+    lines += [head] + [r for r, _ in rows]
+check("hosts: HOST:TUNNEL names get their room and the tables still fit 80 columns",
+      (11, {78}, True, True), (mon.namew, {len(x) for x in lines}, any(x.startswith("toronto:wg0 ") for x in lines),
+                               all(x.rstrip().endswith(("up", "idle", "off", "susp", "State"))
+                                   for x in [wt.peer_table(mon.peers(), 1002, 78, False, mon.namew)[0]]
+                                   + [r for r, _ in wt.peer_table(mon.peers(), 1002, 78, False, mon.namew)[1]])))
+
+
+class Args:
+    dir, host, ssh, remote_wgtraf, interval = M, ["-oProxyCommand=evil"], None, None, 1.0
+
+
+try:
+    wt.Sources(Args, cache)
+    got = "accepted"
+except wt.Fail as e:
+    got = str(e)
+check("hosts: something that is not a host name is refused before ssh sees it",
+      "--host: '-oProxyCommand=evil' is not a host name", got)
+
 # ---------------------------------------------------------- screens, as text
 
 mon = wt.Monitor()
@@ -1244,7 +1309,7 @@ if have_screen:
         env = {k: v for k, v in os.environ.items() if k not in ("LINES", "COLUMNS")}
         env.update(TERM="xterm-256color", WGTRAF_DIR=M, TZ="UTC")
         if live:
-            env.update(WGTRAF_DIR=LIVE, WG_FAKE=FAKE, PATH=BIN + os.pathsep + env.get("PATH", ""))
+            env.update(WGTRAF_DIR=LIVE, WG_FAKE=FAKE, HOSTS=HOSTS, PATH=BIN + os.pathsep + env.get("PATH", ""))
         p = subprocess.Popen([sys.executable, TOOL, "monitor", "--snapshot", shot, "--save-dir", TMP]
                              + ([] if live else ["--replay", REPLAY]) + extra,
                              stdin=slave, stdout=slave, stderr=slave, env=env)
@@ -1360,8 +1425,8 @@ if have_screen:
 
     # The display for real: no replay, but wg, wg-quick, tc, ip, systemctl and qrencode are stand-ins that
     # answer from files and write down what they were asked. The tunnel is not called wg0 on purpose.
-    BIN, FAKE, LIVE = (os.path.join(TMP, x) for x in ("bin", "fake", "live"))
-    for x in (BIN, FAKE):
+    BIN, FAKE, LIVE, HOSTS = (os.path.join(TMP, x) for x in ("bin", "fake", "live", "hosts"))
+    for x in (BIN, FAKE, HOSTS):
         os.mkdir(x)
     for name, body in (
             ("wg", 'case "$1 $2" in "show all") if [ -s "$WG_FAKE/up" ]; then cat "$WG_FAKE/dump"; fi;; '
@@ -1489,9 +1554,79 @@ if have_screen:
           (lconf().interface.cget("Suspended"), "wgt9 suspended" in s))
     s = screen(["--keys", "\txy"], live=True)
     check("display, live: and resumes it", (None, True), (lconf().interface.cget("Suspended"), "wgt9 is up" in s))
+    # Other hosts: a stand-in ssh that runs the command here, as if on a host that has its own files and
+    # its own tunnel, for the hosts that have a directory; any other host cannot be reached.
+    write(os.path.join(BIN, "ssh"), """#!/bin/sh
+while [ "${1#-}" != "$1" ]; do shift; [ "$1" = BatchMode=yes ] || [ "${1#ConnectTimeout}" != "$1" ] && shift; done
+host=$1; shift
+[ -d "$HOSTS/$host" ] || { echo "ssh: connect to host $host port 22: No route to host" >&2; exit 255; }
+WG_FAKE="$HOSTS/$host" WGTRAF_DIR="$HOSTS/$host/wireguard" exec sh -c "$*"
+""")
+    os.chmod(os.path.join(BIN, "ssh"), 0o755)
+    REMOTE = "%s %s" % (shlex.quote(sys.executable), shlex.quote(TOOL))
+    for n, (host, people) in enumerate((("osaka", ("alice", "bob")), ("toronto", ("carol",)))):
+        d = os.path.join(HOSTS, host, "wireguard")
+        os.makedirs(d)
+        wg("--dir", d, "add", "wgt9", "--address", "127.9.%d.1/24" % (n + 1), "--endpoint", host + ".example.com")
+        rows = ["\t".join(["wgt9", "(hidden)", "PUB", "51820", "off"])]
+        for i, who in enumerate(people):
+            wg("--dir", d, "peer", "add", "wgt9", who)
+            key = wt.Conf.parse(read(os.path.join(d, "wgt9.conf"))).find_peer(who).get("PublicKey")
+            rows.append("\t".join(["wgt9", key, "(none)", "198.51.100.%d:4000" % (i + 20), "127.9.%d.%d/32" % (n + 1, i + 2),
+                                    str(int(time.time()) - 5), "1000", "2000", "off"]))
+        write(os.path.join(HOSTS, host, "dump"), "\n".join(rows) + "\n")
+        write(os.path.join(HOSTS, host, "up"), "wgt9\n")
+    far_env = dict(os.environ, WGTRAF_DIR=LIVE, WG_FAKE=FAKE, HOSTS=HOSTS, TZ="UTC",
+                   PATH=BIN + os.pathsep + os.environ.get("PATH", ""))
+
+    def far_run(*argv):
+        p = subprocess.run([sys.executable, TOOL] + list(argv) + ["--remote-wgtraf", REMOTE], env=far_env,
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
+        return p.returncode, p.stdout, p.stderr
+
+    def osaka_conf():
+        return wt.Conf.parse(read(os.path.join(HOSTS, "osaka", "wireguard", "wgt9.conf")))
+
+    rc, out, err = far_run("status", "--host", "osaka,toronto", "--json", "--seconds", "1")
+    seen = json.loads(out)["tunnels"] if rc == 0 else []
+    check("hosts: status over ssh shows every host's tunnels, each under its host's name",
+          (0, ["osaka:wgt9", "toronto:wgt9"], [["alice", "bob"], ["carol"]], ["up", "up"]),
+          (rc, [t["name"] for t in seen], [[p["name"] for p in t["peers"]] for t in seen], [t["state"] for t in seen]))
+    rc, out, err = far_run("status", "--host", "osaka,nowhere", "--seconds", "0")
+    check("hosts: one that cannot be reached is said so, and the others are still shown",
+          (0, True, True), (rc, "nowhere: ssh: connect to host nowhere" in err, "osaka:wgt9" in out))
+    rc, out, err = far_run("top", "--host", "local,toronto", "--seconds", "0.5", "--sort", "total")
+    check("hosts: 'local' in the list is this machine", (0, True, True),
+          (rc, "local:wgt9" in out, "toronto:wgt9" in out))
+    HOSTED = ["--host", "osaka,toronto", "--remote-wgtraf", REMOTE]
+    s = screen(HOSTED + ["--snapshot-after", "2"], live=True)
+    check("display, hosts: one screen for all of them", [True] * 5,
+          [x in s for x in ("WireGuard tunnels on 2 hosts", "│osaka:wgt9 ", "│toronto:wgt9 ", " carol ", "198.51.100.21:4000")])
+    check("display, hosts: at 80 columns no row runs off the edge", True,
+          all(len(x) <= 80 for x in s.split("\n")) and any(x.rstrip("│ ").endswith(" up") for x in s.split("\n")))
+    s = screen(HOSTED + ["--keys", "xy", "--keys-after", "2"], live=True)
+    check("display, hosts: x then y suspends a peer on the host it is on, and on no other",
+          (True, True, False), ("alice on wgt9 suspended" in s, osaka_conf().find_peer("alice").suspended,
+                                "#suspended#" in read(os.path.join(HOSTS, "toronto", "wireguard", "wgt9.conf"))))
+    whole = read(os.path.join(HOSTS, "osaka", "dump"))       # the stand-in tunnel does not drop the peer itself
+    write(os.path.join(HOSTS, "osaka", "dump"),
+          "".join(x + "\n" for x in whole.splitlines() if osaka_conf().find_peer("alice").get("PublicKey") not in x))
+    s = screen(HOSTED + ["--keys", "xy", "--keys-after", "2"], live=True)
+    write(os.path.join(HOSTS, "osaka", "dump"), whole)
+    check("display, hosts: and resumes it there", (True, False),
+          ("alice on wgt9 resumed" in s, osaka_conf().find_peer("alice").suspended))
+    s = screen(HOSTED + ["--keys", "jjadan\n", "--keys-after", "2"], 100, 30, live=True)
+    toronto_conf = wt.Conf.parse(read(os.path.join(HOSTS, "toronto", "wireguard", "wgt9.conf")))
+    check("display, hosts: a adds a peer on the selected peer's host and shows its configuration here",
+          (True, [True] * 3), (any(p.name == "dan" for p in toronto_conf.peers),
+                               [x in s for x in ("─ New peer dan ─", "│Endpoint = toronto.example.com:51820",
+                                                 "│PrivateKey = ")]))
+    s = screen(["--host", "osaka,nowhere", "--remote-wgtraf", REMOTE, "--snapshot-after", "2"], 120, 30, live=True)
+    check("display, hosts: a host that cannot be reached is named in the title bar, the rest carries on",
+          (True, True), ("nowhere: ssh: connect to host nowhere" in s.split("\n")[0], "│osaka:wgt9 " in s))
     check("display, live: nothing but the stand-ins was ever run", [],
           [x for x in read(os.path.join(FAKE, "calls")).splitlines()
-           if x.split()[0] not in ("wg", "wg-quick", "tc", "ip", "systemctl", "qrencode")])
+           if x.split()[0] not in ("wg", "wg-quick", "tc", "ip", "systemctl", "qrencode", "ssh")])
     p = subprocess.run([sys.executable, TOOL, "monitor", "--replay", REPLAY, "--dump", "--dir", M],
                        stdout=subprocess.PIPE, universal_newlines=True, env=dict(os.environ, TZ="UTC"))
     check("monitor --dump: one line per event",

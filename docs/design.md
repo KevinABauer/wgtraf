@@ -143,6 +143,37 @@ a bounded queue and a timeout, so a hook that hangs cannot stall the monitor.
 The monitor keeps two lists of events: `events` for the screen, and `fresh`,
 which `take()` empties, for whoever passes them on.
 
+## Several hosts
+
+`--host` does not read other machines' files or run `wg` on them: it runs
+`wgtraf feed` there, once, over one long-lived `ssh` per host, and reads a
+line of JSON a sample. The feed is the dump with the keys hidden
+(`hide_dump`) and the files with theirs redacted, so the receiving side can
+build the same `Conf` objects and feed the same `Monitor` as for local
+tunnels, and no key is ever sent. It does mean wgtraf must be installed on
+every host, which also keeps the two ends agreeing about the format.
+
+- `HostFeed` never blocks: the pipes are non-blocking and `poll()` takes
+  whatever whole lines have arrived, keeping the newest. A feed that ends is
+  restarted with a growing delay; its last sample stays on the screen and its
+  last line of stderr goes in the title bar.
+- Samples from different hosts arrive at different moments and carry their
+  host's clock. `Monitor.update()` therefore takes a `times` map and works out
+  each tunnel's rates against the time of its own previous sample; a sample
+  it has already seen is skipped, or the same bytes would count twice and
+  every other rate would read zero. Handshake ages use the host's clock too.
+- Tunnel names become `HOST:TUNNEL`. `named()` gives the Tunnel column the
+  room, taken from Peer and Endpoint, so that the tables still fit 80
+  columns.
+- A change made in the display is already a wgtraf command line
+  (`run_command`); for a tunnel on another host the same list is quoted and
+  run there over `ssh` (`Sources.run`). Nothing about a host's files is
+  decided on the machine with the screen.
+- Host names are checked against a strict pattern before they reach `ssh`,
+  so that a "host" beginning with a dash cannot become an ssh option.
+- `due()` is only run for the local machine: each host does its own timed
+  work from its own timer or `watch`.
+
 ## Ping
 
 `Prober` speaks ICMP itself (raw socket, falling back to the unprivileged
@@ -209,8 +240,12 @@ is not printed. Its `ping()` is a `Prober` used synchronously.
   only the text builders run. Run the suite on Linux before a release.
 - A command's output can be one string of many lines (a configuration):
   `run_command()` splits it, or the display cannot find `[Interface]` in it.
+- The stand-in tunnel of the live tests does not drop a peer when wgtraf
+  suspends it, as the kernel would: a test that then expects "resume" must
+  take the peer out of the stand-in's dump first, or the monitor sees it
+  running and offers "suspend" again.
 - The live display tests put stand-ins for `wg`, `wg-quick`, `tc`, `ip`,
-  `systemctl` and `qrencode` first on `PATH`. A stand-in that exits non-zero
+  `systemctl`, `qrencode` and `ssh` first on `PATH`. A stand-in that exits non-zero
   for "nothing to show" makes wgtraf refuse to start, as the real `wg` would.
   The test tunnel is not called `wg0`, so that a stand-in that failed to
   shadow the real command could not touch a real tunnel.

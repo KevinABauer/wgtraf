@@ -19,7 +19,7 @@ u tunnel up or down, R restart it, s sort, / filter, p or space pause, r reset
 the session counters, F2 (or w) save the screen to a text file.
 
 Commands (wgtraf COMMAND --help for each):
-  monitor                      the display (the default)
+  monitor                      the display (the default); --host a,b for several servers
   watch                        no display: events to stdout, syslog or a command
   status, top                  the same figures as text or JSON
   list, check                  tunnels configured here; problems in them
@@ -68,8 +68,8 @@ try:
 except ImportError:          # not a Unix: no locking, and no tunnels to manage either
     fcntl = None
 
-VERSION = "0.6.0"
-RELEASED = "2026-12-16"
+VERSION = "0.7.0"
+RELEASED = "2026-12-17"
 
 DEFAULT_DIR = "/etc/wireguard"
 ALIVE = 180               # seconds after a handshake during which a peer counts as up
@@ -79,6 +79,7 @@ SUSP = "#suspended#"      # prefix of every line of a suspended [Peer] block
 FIRST_PORT = 51820
 IFACE_RE = re.compile(r"^[A-Za-z0-9_=+.-]{1,15}$")
 NAME_RE = re.compile(r"^\w[\w ._@+-]{0,31}$")
+SSH_HOST_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.@:\[\]-]*$")
 HOST_RE = re.compile(r"^(?:\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9._-]+)(?::(\d{1,5}))?$")
 HEADER = re.compile(r"^\[(interface|peer)\]$", re.I)
 KV = re.compile(r"^([A-Za-z]+)\s*=\s*(.*?)\s*$")
@@ -1278,6 +1279,170 @@ class ConfCache:
         return out
 
 
+def hide_dump(text):
+    """'wg show all dump' with the private and preshared keys taken out, for sending elsewhere."""
+    out = []
+    for line in text.splitlines():
+        f = line.split("\t")
+        if len(f) == 5:
+            f[1] = "(hidden)"
+        elif len(f) == 9 and f[2] != "(none)":
+            f[2] = "(hidden)"
+        out.append("\t".join(f))
+    return "\n".join(out) + "\n"
+
+
+class HostFeed:
+    """Another host's tunnels: 'wgtraf feed' run there over SSH, sending a sample a line."""
+
+    def __init__(self, host, ssh, remote, interval):
+        self.host, self.interval = host, interval
+        self.argv = ssh + [host, "%s feed --interval %g" % (remote, interval)]
+        self.proc, self.buf, self.snap, self.confs = None, b"", None, {}
+        self.error, self.wait, self.retry, self.heard = "connecting", 5.0, 0.0, time.time()
+        self.start()
+
+    def start(self):
+        try:
+            self.proc = subprocess.Popen(self.argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                         stderr=subprocess.PIPE)
+            for pipe in (self.proc.stdout, self.proc.stderr):
+                os.set_blocking(pipe.fileno(), False)
+        except (OSError, AttributeError) as e:
+            self.proc, self.error = None, getattr(e, "strerror", None) or str(e)
+        self.buf, self.heard = b"", time.time()
+
+    @staticmethod
+    def drain(pipe):
+        out = b""
+        while True:
+            try:
+                more = os.read(pipe.fileno(), 65536)
+            except (BlockingIOError, InterruptedError):
+                break
+            except OSError:
+                break
+            if not more:
+                break
+            out += more
+        return out
+
+    def poll(self, now):
+        """Take in what has arrived. Returns the newest sample, or the last one there was."""
+        if self.proc is None:
+            if now >= self.retry:
+                self.start()
+            return self.snap
+        self.buf += self.drain(self.proc.stdout)
+        lines = self.buf.split(b"\n")
+        self.buf = lines.pop()
+        for line in reversed(lines):
+            try:
+                snap = json.loads(line.decode("utf-8", "replace"))
+                if not isinstance(snap, dict) or "dump" not in snap:
+                    raise ValueError
+            except ValueError:
+                self.error = "not wgtraf's feed: %s" % line[:50].decode("utf-8", "replace")
+                continue
+            self.snap, self.error, self.wait, self.heard = snap, None, 5.0, now
+            break
+        if self.proc.poll() is not None:
+            said = self.drain(self.proc.stderr).decode("utf-8", "replace").strip().splitlines()
+            self.error = (said[-1] if said else "the connection ended (exit status %d)" % self.proc.returncode)[:120]
+            self.proc, self.retry, self.wait = None, now + self.wait, min(self.wait * 2, 60.0)
+        elif not self.error and now - self.heard > max(10.0, 5 * self.interval):
+            self.error = "nothing heard for %s" % fmt_age(now - self.heard)
+        return self.snap
+
+    def conf(self, name, text):
+        if name not in self.confs or self.confs[name][0] != text:
+            self.confs[name] = (text, Conf.parse(text))
+        return self.confs[name][1]
+
+    def close(self):
+        if self.proc is not None:
+            self.proc.kill()
+            self.proc.wait()
+            self.proc = None
+
+
+class Sources:
+    """Where the samples come from: this machine, or with --host a list of machines reached over
+    SSH ('local' in the list is this one). With hosts, every tunnel is named HOST:TUNNEL."""
+
+    def __init__(self, a, cache):
+        self.cache, self.dir = cache, a.dir
+        hosts = split_list(getattr(a, "host", None))
+        self.multi = bool(hosts)
+        self.local = not hosts or "local" in hosts
+        self.ssh = shlex.split(getattr(a, "ssh", None) or "ssh -o BatchMode=yes -o ConnectTimeout=10")
+        self.remote_cmd = getattr(a, "remote_wgtraf", None) or "wgtraf"
+        for h in hosts:
+            if not SSH_HOST_RE.match(h):
+                raise Fail("--host: %r is not a host name" % h)
+        if hosts and not hasattr(os, "set_blocking"):
+            raise Fail("--host needs a Unix")
+        self.hosts = hosts or ["local"]
+        self.feeds = [HostFeed(h, self.ssh, self.remote_cmd, getattr(a, "interval", 1.0))
+                      for h in hosts if h != "local"]
+
+    def collect(self, now):
+        """One sample of everything: (dump, files, usage, sample times or None, errors)."""
+        dump, confs, usage, times, errors = {}, {}, {}, {}, []
+        if self.local:
+            pre = "local:" if self.multi else ""
+            for k, v in parse_dump(live_dump()).items():
+                dump[pre + k] = v
+            for k, v in self.cache.load().items():
+                confs[pre + k] = v
+            for k, v in self.cache.usage().items():
+                usage[pre + k] = v
+        for f in self.feeds:
+            snap = f.poll(now)
+            if f.error:
+                errors.append("%s: %s" % (f.host, f.error))
+            if not snap:
+                continue
+            pre = f.host + ":"
+            for k, v in parse_dump(snap.get("dump", "")).items():
+                dump[pre + k] = v
+            for k, v in snap.get("confs", {}).items():
+                confs[pre + k] = f.conf(k, v)
+            for k, v in snap.get("usage", {}).items():
+                usage[pre + k] = v
+            for k in set(dump) | set(confs):
+                if k.startswith(pre):
+                    times[k] = snap.get("time", now)
+        return dump, confs, usage, (times if self.multi else None), errors
+
+    def ready(self, wait=15.0):
+        """Wait for a first sample from every host, for a while."""
+        until = time.time() + wait
+        while time.time() < until and any(f.snap is None and f.proc is not None for f in self.feeds):
+            for f in self.feeds:
+                f.poll(time.time())
+            time.sleep(0.05)
+
+    def run(self, host, argv):
+        """Run a wgtraf command on the host a tunnel is on: (it worked, what it said)."""
+        if host in (None, "local"):
+            return run_command(self.dir, argv)
+        try:
+            p = subprocess.run(self.ssh + [host, "%s %s" % (self.remote_cmd, " ".join(shlex.quote(x) for x in argv))],
+                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               universal_newlines=True, timeout=60)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return False, ["%s: %s" % (host, getattr(e, "strerror", None) or "no answer in a minute")]
+        said = p.stdout.splitlines()
+        if p.returncode:
+            said += [x[8:] if x.startswith("wgtraf: ") else x for x in p.stderr.strip().splitlines()[-1:]]
+        return p.returncode == 0, said or ["%s: exit status %d" % (host, p.returncode)]
+
+    def close(self):
+        for f in self.feeds:
+            f.close()
+
+
 # ------------------------------------------------------------------- monitor
 
 def icmp_checksum(data):
@@ -1466,6 +1631,7 @@ class PeerStat:
         self.expires = None                 # from the file: when it is to be suspended
         self.why = ""                       # and, suspended, why
         self.health = None                  # how it answers ping, while the peers are being pinged
+        self.at = None                      # when it was last sampled, by the clock of the host it is on
         self.quota = None                   # (bytes, period, text)
         self.limit = ""                     # '20M/5M'
         self.used = None                    # bytes this period, where usage is being counted
@@ -1494,6 +1660,7 @@ class TunnelStat:
         self.port, self.pub = 0, ""
         self.rx_rate = self.tx_rate = 0.0
         self.srx = self.stx = 0
+        self.at = None                      # the time of the last sample taken in
 
     @property
     def state(self):
@@ -1524,6 +1691,8 @@ class Monitor:
     def __init__(self, only=None):
         self.only = only
         self.prober = None                  # a Prober while the peers that are up are being pinged
+        self.confs = {}                     # the files as of the last sample
+        self.namew = 7                      # room for the tunnel names: more when they carry a host
         self.limit = None                   # (bytes a second, seconds): the alert rate
         self.tunnels = {}
         self.events = collections.deque(maxlen=2000)
@@ -1575,10 +1744,12 @@ class Monitor:
                 self.event(now, name, p, "rate-ok", "back under %s" % fmt_rate(rate))
             p.over, p.alert = None, False
 
-    def update(self, dump, confs, now, usage=None):
+    def update(self, dump, confs, now, usage=None, times=None):
+        """Take in a sample. times: for tunnels on other hosts, when each was sampled by its own
+        host's clock; rates and handshake ages are worked out against that, not against NOW."""
         first = self.last is None
         usage = usage or {}
-        dt = 0.0 if first else now - self.last
+        self.confs = confs
         if first:
             self.started = now
         if self.only:
@@ -1594,6 +1765,11 @@ class Monitor:
                 continue
             if t is None:
                 t = self.tunnels[name] = TunnelStat(name)
+            at = times.get(name, now) if times else now
+            if times and t.at == at:
+                continue                    # the sample we already have: its host has sent nothing new
+            dt = 0.0 if t.at is None else at - t.at
+            t.at = at
             was_up = t.up
             t.up, t.configured = d is not None, conf is not None
             it = conf.interface if conf else None
@@ -1633,8 +1809,8 @@ class Monitor:
                 p.used = usage.get("%s/%s" % (name, key), {}).get("used")
                 p.endpoint, p.allowed, p.handshake = row["endpoint"], row["allowed"], row["handshake"]
                 p.keepalive, p.psk = row["keepalive"], row["psk"]
-                p.live, p.suspended = True, False
-                p.state = peer_state(p, now)
+                p.live, p.suspended, p.at = True, False, at
+                p.state = peer_state(p, at)
                 if first:
                     continue
                 p.hist.append((p.rx_rate, p.tx_rate))
@@ -1650,7 +1826,7 @@ class Monitor:
                     else:
                         self.event(now, name, p, "rekey", "new handshake")
                 elif prev_state == "up" and p.state != "up":
-                    self.event(now, name, p, p.state, "no handshake for " + fmt_age(now - p.handshake))
+                    self.event(now, name, p, p.state, "no handshake for " + fmt_age(at - p.handshake))
                 if prev_ep and p.endpoint and prev_ep != p.endpoint:
                     self.event(now, name, p, "roam", "%s -> %s" % (prev_ep, p.endpoint))
                 if self.limit:
@@ -1679,7 +1855,8 @@ class Monitor:
                 p.over, p.alert = None, False
                 p.allowed = ", ".join(s.values("AllowedIPs"))
                 p.endpoint = s.get("Endpoint") or ""
-                p.state = peer_state(p, now)
+                p.at = at
+                p.state = peer_state(p, at)
                 if not first:
                     p.hist.append((0.0, 0.0))
             t.rx_rate = t_rx / dt if dt > 0 else 0.0
@@ -1688,8 +1865,9 @@ class Monitor:
             t.stx += t_tx
             all_rx += t_rx
             all_tx += t_tx
-        self.rx_rate = all_rx / dt if dt > 0 else 0.0
-        self.tx_rate = all_tx / dt if dt > 0 else 0.0
+        self.rx_rate = sum(t.rx_rate for t in self.tunnels.values())
+        self.tx_rate = sum(t.tx_rate for t in self.tunnels.values())
+        self.namew = min(max([len(n) for n in self.tunnels] + [7]), 13) if times is not None else 7
         self.srx += all_rx
         self.stx += all_tx
         if not first:
@@ -1778,12 +1956,29 @@ FLOW_COLS = [("Tunnel", 10, 15, False, 0), ("State", 9, 9, False, 0), ("Users", 
              ("Share", 6, 6, True, 0), ("Of all traffic", 14, 30, False, 1)]
 
 
+def named(cols, namew):
+    """The columns of a table whose tunnel names carry a host ('osaka:wg0') and need more room,
+    taken from the neighbours so that it still fits 80 columns."""
+    if namew <= 7:
+        return cols
+    out = []
+    for title, least, most, right, prio in cols:
+        if title == "Tunnel":
+            least, most = max(least, namew), max(most, 20)
+        elif title in ("Peer", "User"):
+            least -= 2
+        elif title == "Endpoint":
+            least -= 1
+        out.append((title, least, most, right, prio))
+    return out
+
+
 def bar(share, width):
     return "#" * int(round(share * width))
 
 
-def tunnel_table(tunnels, width):
-    spec = layout(TUNNEL_COLS, width)
+def tunnel_table(tunnels, width, namew=7):
+    spec = layout(named(TUNNEL_COLS, namew), width)
     rows = []
     for t in tunnels:
         dash = "-" if not t.up else None
@@ -1797,14 +1992,14 @@ def tunnel_table(tunnels, width):
     return header(spec, width), rows
 
 
-def peer_table(peers, now, width, ping=False):
-    spec = layout(PEER_COLS_PING if ping else PEER_COLS, width)
+def peer_table(peers, now, width, ping=False, namew=7):
+    spec = layout(named(PEER_COLS_PING if ping else PEER_COLS, namew), width)
     rows = []
     for p in peers:
         dash = None if p.live else "-"
         rows.append((render(spec, {
             "Tunnel": p.iface, "Peer": p.label, "Endpoint": p.endpoint or "-",
-            "Handshk": dash or (fmt_age(now - p.handshake) if p.handshake else "never"),
+            "Handshk": dash or (fmt_age((p.at or now) - p.handshake) if p.handshake else "never"),
             "Rx b/s": dash or fmt_rate_short(p.rx_rate), "Tx b/s": dash or fmt_rate_short(p.tx_rate),
             "State": p.state, "Allowed IPs": p.allowed or "-", "Ping": fmt_ping(p.health),
             "Loss": "%d%%" % p.health.loss if p.health and p.health.loss is not None else "-",
@@ -1813,9 +2008,9 @@ def peer_table(peers, now, width, ping=False):
     return header(spec, width), rows
 
 
-def user_table(peers, width, sort="session"):
+def user_table(peers, width, sort="session", namew=7):
     """The top users. Share is of whatever the table is sorted by."""
-    spec = layout(USER_COLS, width)
+    spec = layout(named(USER_COLS, namew), width)
     what = {"rate": lambda p: p.rx_rate + p.tx_rate, "total": lambda p: p.rx + p.tx}.get(
         sort, lambda p: p.srx + p.stx)
     whole = sum(what(p) for p in peers)
@@ -1836,8 +2031,8 @@ def user_table(peers, width, sort="session"):
     return header(spec, width), rows
 
 
-def flow_table(tunnels, width):
-    spec = layout(FLOW_COLS, width)
+def flow_table(tunnels, width, namew=7):
+    spec = layout(named(FLOW_COLS, namew), width)
     whole = sum(t.srx + t.stx for t in tunnels)
     barw = dict((t, w) for t, w, _ in spec).get("Of all traffic", 0)
     rows = []
@@ -1891,7 +2086,7 @@ def flow_lines(mon, width, height):
 def detail_lines(p, now, width, height):
     hs = "never"
     if p.handshake:
-        hs = "%s ago (%s)" % (fmt_age(now - p.handshake),
+        hs = "%s ago (%s)" % (fmt_age((p.at or now) - p.handshake),
                               time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(p.handshake)))
     top = [("Peer", p.name or "(no name)"), ("Tunnel", p.iface), ("Public key", p.key), ("State", p.state),
            ("Endpoint", p.endpoint or "-"), ("Allowed IPs", p.allowed or "-"), ("Latest handshake", hs),
@@ -2112,9 +2307,10 @@ def save_text(directory, page, text, when=None):
 class Display:
     MIN_H, MIN_W = 20, 72
 
-    def __init__(self, scr, mon, args, readonly=False):
+    def __init__(self, scr, mon, args, readonly=False, sources=None):
         import curses
         self.c, self.scr, self.mon, self.args, self.readonly = curses, scr, mon, args, readonly
+        self.sources = sources
         self.page = args.page
         self.back = "monitor"
         self.focus = "peers"
@@ -2271,6 +2467,8 @@ class Display:
             scr.refresh()
             return
         left = " wgtraf %s  WireGuard tunnels" % VERSION
+        if self.sources and self.sources.multi:
+            left += " on %d hosts" % len(self.sources.hosts)
         if self.readonly:
             right = "replay  %s " % time.strftime("%H:%M:%S", time.localtime(self.now()))
         else:
@@ -2297,9 +2495,9 @@ class Display:
         if ph < 5:
             eh = max(3, eh - (5 - ph))
             ph = h - th - eh
-        head, rows = tunnel_table(tunnels, w - 2)
+        head, rows = tunnel_table(tunnels, w - 2, self.mon.namew)
         self.box(y, x, th, w, "Tunnels", head, rows, self.cur["tunnels"] if self.focus == "tunnels" else None)
-        head, rows = peer_table(peers, self.now(), w - 2, self.mon.prober is not None)
+        head, rows = peer_table(peers, self.now(), w - 2, self.mon.prober is not None, self.mon.namew)
         title = "Peers by %s" % SORT_LABEL[self.sort_now()]
         if self.filter:
             title += ", matching '%s'" % self.filter
@@ -2317,9 +2515,9 @@ class Display:
             uh = h - fh - th
         self.box(y, x, fh, w, "Overall flow", None,
                  [(line, "body") for line in flow_lines(self.mon, w - 2, fh - 2)])
-        head, rows = flow_table(tunnels, w - 2)
+        head, rows = flow_table(tunnels, w - 2, self.mon.namew)
         self.box(y + fh, x, th, w, "Flow by tunnel", head, rows)
-        head, rows = user_table(peers, w - 2, self.sort_now())
+        head, rows = user_table(peers, w - 2, self.sort_now(), self.mon.namew)
         title = "Top users by %s" % SORT_LABEL[self.sort_now()]
         if self.filter:
             title += ", matching '%s'" % self.filter
@@ -2375,7 +2573,12 @@ class Display:
         if self.readonly:
             self.say("This is a replay: nothing was changed", True)
             return
-        ok, lines = run_command(self.args.dir, argv)
+        host, argv = None, list(argv)
+        for i, word in enumerate(argv):         # a tunnel on another host is named HOST:TUNNEL
+            if ":" in word and word in self.mon.tunnels:
+                host, argv[i] = word.split(":", 1)
+                break
+        ok, lines = self.sources.run(host, argv) if self.sources else run_command(self.args.dir, argv)
         self.want_poll = True
         if ok and done:
             done(lines)
@@ -2436,10 +2639,8 @@ class Display:
                      lambda name: self.do(["peer", "add", t.name, name] + more,
                                           lambda lines: self.show_config(name, lines)))
 
-        try:
-            known = load(self.args.dir, t.name).interface.cget("Endpoint")
-        except (Fail, OSError):
-            known = None
+        conf = self.mon.confs.get(t.name)
+        known = conf.interface.cget("Endpoint") if conf is not None and conf.interface is not None else None
         if known:
             named(None)
         else:
@@ -2770,9 +2971,9 @@ def read_escape(scr):
     return "F2" if seq in F2_SEQUENCES else "esc" if not seq else None
 
 
-def run_ui(scr, args, mon, cache, frames, notifier=None):
+def run_ui(scr, args, mon, cache, frames, notifier=None, sources=None):
     import curses
-    disp = Display(scr, mon, args, readonly=frames is not None)
+    disp = Display(scr, mon, args, readonly=frames is not None, sources=sources)
     if frames is not None:
         confs = cache.load()
         for ts, text in frames:
@@ -2786,14 +2987,15 @@ def run_ui(scr, args, mon, cache, frames, notifier=None):
         now = time.time()
         if frames is None and (disp.want_poll or (now >= next_poll and not disp.paused)):
             try:
-                mon.update(parse_dump(live_dump()), cache.load(), now, cache.usage())
-                mon.error = None
+                dump, confs, usage, times, errors = sources.collect(now)
+                mon.update(dump, confs, now, usage, times)
+                mon.error = "; ".join(errors) or None
             except Fail as e:
                 mon.error = str(e)
             disp.want_poll, disp.dirty, next_poll = False, True, now + args.interval
             if notifier:
                 notifier.handle(mon.take())
-        if frames is None and now >= next_due:
+        if frames is None and sources.local and now >= next_due:
             next_due = now + DUE_EVERY
             with Lock(args.dir):
                 ok, said = capture(due, args.dir)
@@ -2805,11 +3007,11 @@ def run_ui(scr, args, mon, cache, frames, notifier=None):
         if disp.dirty or now >= next_draw:
             disp.draw()
             next_draw = now + 1.0
-        if typed:
+        if typed and now - started >= args.keys_after:
             if disp.key(ord(typed.pop(0))) == "quit":
                 return
             continue
-        if args.snapshot and now - started >= args.snapshot_after:
+        if args.snapshot and not typed and now - started >= args.snapshot_after:
             disp.snapshot(args.snapshot)
             return
         ch = scr.getch()
@@ -2824,7 +3026,7 @@ def run_ui(scr, args, mon, cache, frames, notifier=None):
             return
 
 
-def run_dump(args, mon, cache, frames, notifier=None, quiet=False):
+def run_dump(args, mon, cache, frames, notifier=None, quiet=False, sources=None):
     """No display: one line per event on stdout, and whatever the notifier does with them."""
     def flush():
         events = mon.take()
@@ -2844,18 +3046,23 @@ def run_dump(args, mon, cache, frames, notifier=None, quiet=False):
         signal.signal(signal.SIGTERM, _stop)
     except (ValueError, OSError):
         pass
-    next_due = 0.0
+    next_due, seen_errors = 0.0, []
     try:
         while True:
             now = time.time()
-            if now >= next_due:
+            if sources.local and now >= next_due:
                 next_due = now + DUE_EVERY
                 with Lock(args.dir):
                     said = capture(due, args.dir)[1]
                 if not quiet:
                     for line in said:
                         print("%s %s" % (time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)), line), flush=True)
-            mon.update(parse_dump(live_dump()), cache.load(), now, cache.usage())
+            dump, confs, usage, times, errors = sources.collect(now)
+            mon.update(dump, confs, now, usage, times)
+            if errors != seen_errors and not quiet:
+                for line in errors:
+                    print("wgtraf: %s" % line, file=sys.stderr, flush=True)
+            seen_errors = errors
             flush()
             time.sleep(args.interval)
     except Stop:
@@ -2867,21 +3074,27 @@ def run_dump(args, mon, cache, frames, notifier=None, quiet=False):
 def cmd_monitor(a):
     if not a.interval >= 0.2:
         raise Fail("--interval must be at least 0.2 seconds")
-    frames = None
+    frames, sources = None, None
+    mon, cache = Monitor(a.interface), ConfCache(a.dir)
     if a.replay:
         frames = parse_replay(read_text(a.replay))
     else:
-        live_dump()         # fail here, in plain text, rather than behind the display
-    mon, cache = Monitor(a.interface), ConfCache(a.dir)
+        sources = Sources(a, cache)
+        if sources.local:
+            live_dump()     # fail here, in plain text, rather than behind the display
+        if sources.multi and a.ping:
+            raise Fail("--ping works on this machine's own tunnels only, not with --host")
     mon.limit = parse_rate(a.alert_rate) if a.alert_rate else None
     mon.set_probe(a.ping and frames is None)
     notifier = make_notifier(a)
     if a.dump:
         try:
-            return run_dump(a, mon, cache, frames, notifier, getattr(a, "quiet", False))
+            return run_dump(a, mon, cache, frames, notifier, getattr(a, "quiet", False), sources)
         finally:
             if notifier:
                 notifier.close()
+            if sources:
+                sources.close()
     if not os.path.isdir(a.save_dir):
         raise Fail("--save-dir %s is not a directory" % a.save_dir)
     try:
@@ -2892,10 +3105,12 @@ def cmd_monitor(a):
                    "'wgtraf status' and 'wgtraf top' work without it")
     locale.setlocale(locale.LC_ALL, "")
     try:
-        curses.wrapper(run_ui, a, mon, cache, frames, notifier)
+        curses.wrapper(run_ui, a, mon, cache, frames, notifier, sources)
     finally:
         if notifier:
             notifier.close()
+        if sources:
+            sources.close()
     return 0
 
 
@@ -2906,11 +3121,22 @@ def cmd_watch(a):
 
 def sample(a):
     mon, cache = Monitor(a.interface), ConfCache(a.dir)
+    a.interval = max(a.seconds, 0.2) if a.seconds > 0 else 1.0
+    sources = Sources(a, cache)
+    if sources.multi and getattr(a, "ping", False):
+        raise Fail("--ping works on this machine's own tunnels only, not with --host")
     mon.set_probe(getattr(a, "ping", False))
-    mon.update(parse_dump(live_dump()), cache.load(), time.time(), cache.usage())
-    if a.seconds > 0:
-        time.sleep(a.seconds)
-        mon.update(parse_dump(live_dump()), cache.load(), time.time(), cache.usage())
+    try:
+        sources.ready()
+        for again in (False, True) if a.seconds > 0 else (False,):
+            if again:
+                time.sleep(a.seconds + (0.3 if sources.feeds else 0))
+            dump, confs, usage, times, errors = sources.collect(time.time())
+            mon.update(dump, confs, time.time(), usage, times)
+        for line in errors:
+            print("wgtraf: %s" % line, file=sys.stderr)
+    finally:
+        sources.close()
     return mon
 
 
@@ -2927,10 +3153,10 @@ def cmd_status(a):
         emit("No WireGuard tunnels: none running, none in %s." % a.dir)
         return 0
     width = term_width()
-    head, rows = tunnel_table(mon.tunnel_list(), width)
+    head, rows = tunnel_table(mon.tunnel_list(), width, mon.namew)
     for line in [head] + [r for r, _ in rows]:
         emit(line.rstrip())
-    head, rows = peer_table(mon.peers(a.sort), mon.last, width, a.ping)
+    head, rows = peer_table(mon.peers(a.sort), mon.last, width, a.ping, mon.namew)
     emit("")
     for line in [head] + [r for r, _ in rows]:
         emit(line.rstrip())
@@ -2947,7 +3173,7 @@ def cmd_top(a):
         return 0
     emit("Overall: rx %s, tx %s over %g s. Top users by %s:"
          % (fmt_rate(mon.rx_rate), fmt_rate(mon.tx_rate), a.seconds, SORT_LABEL[a.sort]))
-    head, rows = user_table(peers, term_width(), a.sort)
+    head, rows = user_table(peers, term_width(), a.sort, mon.namew)
     for line in [head] + [r for r, _ in rows]:
         emit(line.rstrip())
     return 0
@@ -3407,6 +3633,23 @@ def cmd_peer_list(a):
     return 0
 
 
+def cmd_feed(a):
+    """What 'wgtraf --host' runs on each host: a sample a line, as JSON, with no secret in it."""
+    cache, sent = ConfCache(a.dir), 0
+    try:
+        while True:
+            print(json.dumps({"v": 1, "time": time.time(), "dump": hide_dump(live_dump()),
+                              "confs": {name: redact(conf.text()) for name, conf in cache.load().items()},
+                              "usage": cache.usage()}), flush=True)
+            sent += 1
+            if a.count and sent >= a.count:
+                return 0
+            time.sleep(a.interval)
+    except BrokenPipeError:                 # the other end hung up
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        return 0
+
+
 def cmd_apply(a):
     conf = load(a.dir, a.iface)
     if not apply(a.dir, a.iface, conf):
@@ -3702,7 +3945,17 @@ def build_parser():
                         help="add a 'rate' event when a peer stays at or above RATE (bits a second: "
                              "500k, 50M, 1G) for SECONDS (default 10), and 'rate-ok' when it ends")
 
+    def hosting(sp):
+        sp.add_argument("--host", action="append", metavar="HOSTS",
+                        help="show the tunnels of these machines, reached over SSH, instead of this one's: "
+                             "a comma list; 'local' in it is this machine. Each needs wgtraf installed")
+        sp.add_argument("--ssh", metavar="CMD", help="the SSH command (default: ssh -o BatchMode=yes "
+                                                     "-o ConnectTimeout=10)")
+        sp.add_argument("--remote-wgtraf", metavar="CMD", help="how wgtraf is run on the other machines "
+                                                               "(default: wgtraf)")
+
     def sampling(sp, seconds):
+        hosting(sp)
         sp.add_argument("-i", "--interface", metavar="TUNNEL", help="only this tunnel")
         sp.add_argument("-s", "--seconds", type=float, default=seconds,
                         help="measure the rates over this long (default %g; 0 = no rates)" % seconds)
@@ -3723,7 +3976,9 @@ def build_parser():
     sp.add_argument("--snapshot", metavar="FILE", help=argparse.SUPPRESS)       # test aid: save the screen
     sp.add_argument("--snapshot-after", type=float, default=0.0, help=argparse.SUPPRESS)
     sp.add_argument("--keys", help=argparse.SUPPRESS)                           # test aid: type these first
+    sp.add_argument("--keys-after", type=float, default=0.0, help=argparse.SUPPRESS)
     alerting(sp)
+    hosting(sp)
 
     sp = cmd(sub, "watch", cmd_watch, "no display: print one line per event, and pass events to syslog "
                                       "or a command; made to run as a service", lock=False)
@@ -3732,6 +3987,12 @@ def build_parser():
     sp.add_argument("-q", "--quiet", action="store_true", help="print nothing: only notify")
     sp.add_argument("--replay", metavar="FILE", help="read a recording instead of the running tunnels")
     alerting(sp)
+    hosting(sp)
+
+    sp = cmd(sub, "feed", cmd_feed, "print a sample a line as JSON, without the keys: what --host runs on "
+                                    "each machine", lock=False)
+    sp.add_argument("--interval", type=float, default=1.0, help="seconds between samples (default 1)")
+    sp.add_argument("--count", type=int, default=0, help="stop after this many")
 
     sp = cmd(sub, "status", cmd_status, "tunnels and peers with their state and throughput, as text", lock=False)
     sampling(sp, 1.0)

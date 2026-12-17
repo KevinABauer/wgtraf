@@ -6,6 +6,23 @@ All notable changes to wgtraf. The format follows
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-17
+
+### Added
+- **Several servers in one screen:** `--host a,b` for `monitor`, `watch`,
+  `status` and `top` shows the tunnels of other machines, reached over SSH,
+  as `HOST:TUNNEL`, with the flow, top users and events of all of them
+  together. `local` in the list is this machine. Changes made in the display
+  run on the host the tunnel is on.
+- **`wgtraf feed`**, which `--host` runs on each machine: a sample a line as
+  JSON, with the private and preshared keys taken out.
+- `--ssh` and `--remote-wgtraf` to say how the other machines are reached and
+  how wgtraf is run there.
+
+### Changed
+- Rates are worked out per tunnel against the time of its own sample, which
+  is what lets hosts with different clocks share a screen.
+
 ## [0.6.0] - 2026-12-16
 
 ### Added
