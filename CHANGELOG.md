@@ -6,6 +6,21 @@ All notable changes to wgtraf. The format follows
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-17
+
+### Security
+- A host given with `--host` is no longer trusted with the terminal or with
+  memory. Control characters are taken out of everything another host sends
+  (its samples, its error messages, the output of commands run there) and
+  out of peer names read from files, so that nothing can send escape
+  sequences to the terminal. A sample is checked for shape and for tunnel
+  names that are tunnel names. A feed that sends more than 4 MiB without the
+  end of a sample is cut off and retried later, instead of being held in
+  memory.
+
+### Fixed
+- A test that failed when the clock's second ticked over during it.
+
 ## [0.7.0] - 2026-12-17
 
 ### Added

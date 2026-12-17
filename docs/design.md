@@ -171,6 +171,13 @@ every host, which also keeps the two ends agreeing about the format.
   decided on the machine with the screen.
 - Host names are checked against a strict pattern before they reach `ssh`,
   so that a "host" beginning with a dash cannot become an ssh option.
+- Another host is not trusted. `feed_sample()` takes a line apart and keeps
+  only what has the right shape; `parse_dump()` drops lines whose tunnel is
+  not a tunnel name or whose key is not key-like; `clean()` removes control
+  characters from every string that came from elsewhere, including a host's
+  stderr and the output of a command run there, so that a compromised or
+  merely odd host cannot write escape sequences to an administrator's
+  terminal. `HostFeed.MAX` bounds what is read and held per host.
 - `due()` is only run for the local machine: each host does its own timed
   work from its own timer or `watch`.
 
@@ -227,6 +234,10 @@ is not printed. Its `ping()` is a `Prober` used synchronously.
   the subcommands. `main()` moves them there when they are given before the
   command, since the top-level parser would otherwise take the bare word as
   the start of `monitor`'s arguments.
+- Do not compare against "0s ago" for a time taken from `time.time()` in the
+  test: the second can tick over between the test and the code.
+- Do not chain "run the tests" and "commit" with `;`: a failing run must
+  stop the commit (`&&`).
 - Do not test with random keys where the order of peers matters: an unnamed
   peer is shown by the start of its key, which sorts anywhere.
 - The filter also matches public keys, so a short filter can match a peer by

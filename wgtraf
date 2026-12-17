@@ -68,7 +68,7 @@ try:
 except ImportError:          # not a Unix: no locking, and no tunnels to manage either
     fcntl = None
 
-VERSION = "0.7.0"
+VERSION = "0.7.1"
 RELEASED = "2026-12-17"
 
 DEFAULT_DIR = "/etc/wireguard"
@@ -79,6 +79,8 @@ SUSP = "#suspended#"      # prefix of every line of a suspended [Peer] block
 FIRST_PORT = 51820
 IFACE_RE = re.compile(r"^[A-Za-z0-9_=+.-]{1,15}$")
 NAME_RE = re.compile(r"^\w[\w ._@+-]{0,31}$")
+KEYISH_RE = re.compile(r"^[A-Za-z0-9+/=]{1,88}$")
+CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 SSH_HOST_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.@:\[\]-]*$")
 HOST_RE = re.compile(r"^(?:\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9._-]+)(?::(\d{1,5}))?$")
 HEADER = re.compile(r"^\[(interface|peer)\]$", re.I)
@@ -254,6 +256,12 @@ def period_key(period, now):
         year, week, _ = datetime.date(t.tm_year, t.tm_mon, t.tm_mday).isocalendar()
         return "%d-W%02d" % (year, week)
     return time.strftime("%Y-%m", t) if period == "month" else "all"
+
+
+def clean(text):
+    """Text that came from somewhere else (another host, a file, a command) with the control
+    characters taken out, so that it cannot send escape sequences to the terminal."""
+    return CONTROL_RE.sub("", str(text))
 
 
 def cell(text, width, right=False):
@@ -447,11 +455,11 @@ class Section:
 
     @property
     def name(self):
-        n = self.cget("Name") or self.cget("friendly_name")
+        n = clean(self.cget("Name") or self.cget("friendly_name") or "").strip()
         if n:
             return n
         for line in reversed(self.lead):
-            t = line.strip().lstrip("#").strip()
+            t = clean(line).strip().lstrip("#").strip()
             if t and "=" not in t:
                 return t.split(":", 1)[1].strip() if ":" in t and t.split(":", 1)[1].strip() else t
         return None
@@ -1221,14 +1229,16 @@ def _int(text):
 def parse_dump(text):
     """'wg show all dump' as {tunnel: {pub, port, peers: [...]}}, without the secrets in it."""
     out = {}
-    for line in text.splitlines():
-        f = line.split("\t")
+    for line in text.split("\n"):
+        f = line.rstrip("\r").split("\t")
+        if not IFACE_RE.match(f[0]):
+            continue                    # not a line of wg's: it may have come from another host
         if len(f) == 5:
-            out[f[0]] = {"pub": f[2], "port": _int(f[3]), "peers": []}
-        elif len(f) == 9 and f[0] in out:
+            out[f[0]] = {"pub": clean(f[2]), "port": _int(f[3]), "peers": []}
+        elif len(f) == 9 and f[0] in out and KEYISH_RE.match(f[1]):
             out[f[0]]["peers"].append({
-                "key": f[1], "psk": f[2] != "(none)", "endpoint": "" if f[3] == "(none)" else f[3],
-                "allowed": "" if f[4] == "(none)" else f[4].replace(",", ", "), "handshake": _int(f[5]),
+                "key": f[1], "psk": f[2] != "(none)", "endpoint": "" if f[3] == "(none)" else clean(f[3]),
+                "allowed": "" if f[4] == "(none)" else clean(f[4]).replace(",", ", "), "handshake": _int(f[5]),
                 "rx": _int(f[6]), "tx": _int(f[7]), "keepalive": _int(f[8])})
     return out
 
@@ -1292,8 +1302,27 @@ def hide_dump(text):
     return "\n".join(out) + "\n"
 
 
+def feed_sample(line):
+    """One line of another host's feed as a sample, with nothing in it taken on trust: the right
+    shapes, tunnel names that are tunnel names, and no control characters. ValueError otherwise."""
+    snap = json.loads(line.decode("utf-8", "replace") if isinstance(line, bytes) else line)
+    if not isinstance(snap, dict) or not isinstance(snap.get("dump"), str):
+        raise ValueError("no dump")
+    confs, usage = snap.get("confs"), snap.get("usage")
+    when = snap.get("time")
+    return {
+        "time": float(when) if isinstance(when, (int, float)) and not isinstance(when, bool) else None,
+        "dump": snap["dump"],
+        "confs": {k: "\n".join(clean(x) for x in v.split("\n")) for k, v in (confs if isinstance(confs, dict) else {}).items()
+                  if isinstance(k, str) and IFACE_RE.match(k) and isinstance(v, str)},
+        "usage": {clean(k): {"used": v["used"]} for k, v in (usage if isinstance(usage, dict) else {}).items()
+                  if isinstance(k, str) and isinstance(v, dict) and isinstance(v.get("used"), (int, float))
+                  and not isinstance(v.get("used"), bool)}}
+
+
 class HostFeed:
     """Another host's tunnels: 'wgtraf feed' run there over SSH, sending a sample a line."""
+    MAX = 4 * 2 ** 20                  # the most one sample may be, and so the most that is ever held
 
     def __init__(self, host, ssh, remote, interval):
         self.host, self.interval = host, interval
@@ -1313,19 +1342,26 @@ class HostFeed:
         self.buf, self.heard = b"", time.time()
 
     @staticmethod
-    def drain(pipe):
+    def drain(pipe, limit):
+        """What has arrived on a pipe, up to LIMIT bytes; the rest waits for the next call."""
         out = b""
-        while True:
+        while len(out) < limit:
             try:
-                more = os.read(pipe.fileno(), 65536)
-            except (BlockingIOError, InterruptedError):
-                break
-            except OSError:
+                more = os.read(pipe.fileno(), min(65536, limit - len(out)))
+            except OSError:             # nothing there now
                 break
             if not more:
                 break
             out += more
         return out
+
+    def drop(self, now, why):
+        """End the connection and try again later, each time after a longer wait."""
+        if self.proc.poll() is None:
+            self.proc.kill()
+        self.proc.wait()
+        self.error, self.buf = clean(why)[:120], b""
+        self.proc, self.retry, self.wait = None, now + self.wait, min(self.wait * 2, 60.0)
 
     def poll(self, now):
         """Take in what has arrived. Returns the newest sample, or the last one there was."""
@@ -1333,23 +1369,24 @@ class HostFeed:
             if now >= self.retry:
                 self.start()
             return self.snap
-        self.buf += self.drain(self.proc.stdout)
+        self.buf += self.drain(self.proc.stdout, self.MAX + 1 - len(self.buf))
         lines = self.buf.split(b"\n")
         self.buf = lines.pop()
         for line in reversed(lines):
             try:
-                snap = json.loads(line.decode("utf-8", "replace"))
-                if not isinstance(snap, dict) or "dump" not in snap:
-                    raise ValueError
-            except ValueError:
-                self.error = "not wgtraf's feed: %s" % line[:50].decode("utf-8", "replace")
+                snap = feed_sample(line)
+            except (ValueError, TypeError, AttributeError):
+                self.error = "not wgtraf's feed: %s" % clean(line[:50].decode("utf-8", "replace"))
                 continue
+            if snap["time"] is None:
+                snap["time"] = now
             self.snap, self.error, self.wait, self.heard = snap, None, 5.0, now
             break
-        if self.proc.poll() is not None:
-            said = self.drain(self.proc.stderr).decode("utf-8", "replace").strip().splitlines()
-            self.error = (said[-1] if said else "the connection ended (exit status %d)" % self.proc.returncode)[:120]
-            self.proc, self.retry, self.wait = None, now + self.wait, min(self.wait * 2, 60.0)
+        if len(self.buf) > self.MAX:
+            self.drop(now, "sent over %d MiB without the end of a sample: not wgtraf's feed" % (self.MAX // 2 ** 20))
+        elif self.proc.poll() is not None:
+            said = self.drain(self.proc.stderr, 65536).decode("utf-8", "replace").strip().splitlines()
+            self.drop(now, said[-1] if said else "the connection ended (exit status %d)" % self.proc.returncode)
         elif not self.error and now - self.heard > max(10.0, 5 * self.interval):
             self.error = "nothing heard for %s" % fmt_age(now - self.heard)
         return self.snap
@@ -1433,9 +1470,11 @@ class Sources:
                                universal_newlines=True, timeout=60)
         except (OSError, subprocess.TimeoutExpired) as e:
             return False, ["%s: %s" % (host, getattr(e, "strerror", None) or "no answer in a minute")]
-        said = p.stdout.splitlines()
+        said = [clean(x) for x in p.stdout[:2 ** 20].split("\n")]
+        while said and not said[-1]:
+            said.pop()
         if p.returncode:
-            said += [x[8:] if x.startswith("wgtraf: ") else x for x in p.stderr.strip().splitlines()[-1:]]
+            said += [clean(x[8:] if x.startswith("wgtraf: ") else x) for x in p.stderr.strip().split("\n")[-1:]]
         return p.returncode == 0, said or ["%s: exit status %d" % (host, p.returncode)]
 
     def close(self):

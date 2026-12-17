@@ -817,9 +817,10 @@ sysm.up.add("wg0")
 running(alice=(1000, 2000), bob=(10, 20))
 rc, out, err = wg("doctor", "wg0", "alice")
 check("doctor: a peer that works", (0, [True] * 5),
-      (rc, [x in out for x in ("ok    wg0 is up, listening on UDP port 51900", "ok    alice: handshake 0s ago from",
-                               "ok    packets for 10.0.0.2 are routed into wg0", "ok    10.0.0.2 answers ping in 12ms",
-                               "nothing found that would stop it working")]))
+      (rc, [x in re.sub(r"handshake \ds ago", "handshake just now", out)
+            for x in ("ok    wg0 is up, listening on UDP port 51900", "ok    alice: handshake just now from",
+                      "ok    packets for 10.0.0.2 are routed into wg0", "ok    10.0.0.2 answers ping in 12ms",
+                      "nothing found that would stop it working")]))
 answers[0] = []
 rc, out, err = wg("doctor", "wg0", "alice")
 check("doctor: a recent handshake but no answer to ping is a warning, with both explanations",
@@ -1222,6 +1223,28 @@ check("hosts: HOST:TUNNEL names get their room and the tables still fit 80 colum
                                    + [r for r, _ in wt.peer_table(mon.peers(), 1002, 78, False, mon.namew)[1]])))
 
 
+dirty = frame(iface(), peer(PA, "198.51.100.7:40000\x1b[31m", "10.8.0.2/32", T0 - 10, 1, 2),
+              iface("wg\x1b[2J"), peer(PA, "(none)", "10.8.0.3/32", 0, 0, 0, name="wg\x1b[2J"),
+              peer("not\x1ba\x07key", "(none)", "10.8.0.4/32", 0, 0, 0))
+got = wt.parse_dump(dirty)
+check("dump: what is not a tunnel or a key is left out, and control characters never reach the screen",
+      (["wg0"], 1, "198.51.100.7:40000[31m"), (sorted(got), len(got["wg0"]["peers"]), got["wg0"]["peers"][0]["endpoint"]))
+snap = wt.feed_sample(json.dumps({
+    "v": 1, "time": "soon", "dump": "x", "confs": {"wg0": "[Peer]\n# Name = al\x1b[5mice\n", "bad name!": "x", "wg1": 7},
+    "usage": {"wg0/K": {"used": 5, "all": 9}, "wg0/L": {"used": "lots"}, "wg0/M": 3}}))
+check("feed: a sample from another host is taken with nothing on trust",
+      (None, ["wg0"], "al[5mice", {"wg0/K": {"used": 5}}),
+      (snap["time"], sorted(snap["confs"]), wt.Conf.parse(snap["confs"]["wg0"]).peers[0].name, snap["usage"]))
+for bad in ("[]", "{}", '{"dump": 5}', "not json"):
+    try:
+        got = wt.feed_sample(bad)
+    except ValueError:
+        got = "refused"
+    check("feed: %s is not a sample" % bad, "refused", got)
+check("names: control characters are taken out of a peer's name from a file", "evil",
+      wt.Conf.parse("[Interface]\n[Peer]\n# Name = e\x1bv\x07il\n").peers[0].name)
+
+
 class Args:
     dir, host, ssh, remote_wgtraf, interval = M, ["-oProxyCommand=evil"], None, None, 1.0
 
@@ -1559,6 +1582,8 @@ if have_screen:
     write(os.path.join(BIN, "ssh"), """#!/bin/sh
 while [ "${1#-}" != "$1" ]; do shift; [ "$1" = BatchMode=yes ] || [ "${1#ConnectTimeout}" != "$1" ] && shift; done
 host=$1; shift
+[ "$host" = flood ] && { head -c 5000000 /dev/zero | tr '\\0' x; sleep 20; exit 0; }
+[ "$host" = evil ] && { printf '\\033[2J\\033[31mowned\\007\\n' >&2; exit 1; }
 [ -d "$HOSTS/$host" ] || { echo "ssh: connect to host $host port 22: No route to host" >&2; exit 255; }
 WG_FAKE="$HOSTS/$host" WGTRAF_DIR="$HOSTS/$host/wireguard" exec sh -c "$*"
 """)
@@ -1595,6 +1620,14 @@ WG_FAKE="$HOSTS/$host" WGTRAF_DIR="$HOSTS/$host/wireguard" exec sh -c "$*"
     rc, out, err = far_run("status", "--host", "osaka,nowhere", "--seconds", "0")
     check("hosts: one that cannot be reached is said so, and the others are still shown",
           (0, True, True), (rc, "nowhere: ssh: connect to host nowhere" in err, "osaka:wgt9" in out))
+    began = time.time()
+    rc, out, err = far_run("status", "--host", "osaka,flood", "--seconds", "0")
+    check("hosts: one that sends megabytes with no end of line is cut off, not held in memory",
+          (0, True, True, True), (rc, "flood: sent over 4 MiB without the end of a sample" in err, "osaka:wgt9" in out,
+                                  time.time() - began < 15))
+    rc, out, err = far_run("status", "--host", "osaka,evil", "--seconds", "0")
+    check("hosts: escape sequences in what a host says do not reach the terminal",
+          (True, False, False), ("evil: [2J[31mowned" in err, "\x1b" in err + out, "\x07" in err + out))
     rc, out, err = far_run("top", "--host", "local,toronto", "--seconds", "0.5", "--sort", "total")
     check("hosts: 'local' in the list is this machine", (0, True, True),
           (rc, "local:wgt9" in out, "toronto:wgt9" in out))
