@@ -6,6 +6,26 @@ All notable changes to wgtraf. The format follows
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-12-18
+
+### Added
+- **Soft quotas.** A peer that reaches its quota is now held to a low rate
+  instead of being cut off: 1 Mb/s by default, `--over RATE` to choose
+  (`--over 2M/512k`), `--over suspend` for the old behaviour. Its own rate
+  limit still applies where it is lower.
+- **Warnings on the way:** at 80% and 95% of a quota `wgtraf due` says so
+  once, and `watch` and the display get a `quota` event (also at 100%).
+- `usage` and the display show the rate a peer is held to and why.
+
+### Changed
+- **A quota no longer suspends by default.** Existing `# Quota` notes now
+  hold the peer to 1 Mb/s when it is over; add `--over suspend` to a peer to
+  keep suspending it.
+
+### Verified on the real system
+- 20M quota with `--over 4M`: warned at 8x%, held at 100%, 3 to 4 Mb/s
+  measured while held, full speed again after the count was reset.
+
 ## [0.9.3] - 2026-12-18
 
 The first version run against a real kernel: Debian 13, Linux 6.12,

@@ -1,4 +1,4 @@
-.TH WGTRAF 1 "2026-12-18" "wgtraf 0.9.3" "User Commands"
+.TH WGTRAF 1 "2026-12-18" "wgtraf 0.10.0" "User Commands"
 .SH NAME
 wgtraf \- WireGuard tunnel manager and live monitor
 .SH SYNOPSIS
@@ -152,6 +152,8 @@ says otherwise.
 .BR \-\-psk ,
 .BI \-\-expires " when\fR,\fP"
 .BI \-\-quota " size\fR[\fP/period\fR],\fP"
+.BI \-\-over " rate\fR|\fPsuspend\fR\fP"
+(what is done over the quota: held to a rate, by default 1M, or suspended),
 .BI \-\-limit " rate\fR[\fP/rate\fR].\fP"
 .TP
 .BI "peer set" " tunnel peer"
@@ -164,6 +166,7 @@ Change a peer:
 .BR \-\-no\-psk ,
 .BR \-\-expires ,
 .BR \-\-quota ,
+.BR \-\-over ,
 .BR \-\-limit .
 .TP
 .BI "peer rekey" " tunnel peer"

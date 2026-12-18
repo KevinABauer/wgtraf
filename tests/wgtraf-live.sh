@@ -143,8 +143,21 @@ check "and the tunnel is fast again (it carried $OPEN)" test "$OPEN" -gt 100
 
 # ---------------------------------------------------------------- a quota
 "$W" due --quiet >/dev/null 2>&1
-check "peer set --quota 20M/day" "$W" peer set $T client1 --quota 20M/day
+check "peer set --quota 20M/day --over 4M" "$W" peer set $T client1 --quota 20M/day --over 4M
 "$W" due --quiet >/dev/null 2>&1
+inns iperf3 -c $NET.1 -p 5277 -n 16M >/dev/null 2>&1
+check "due warns once it has used 80% of its quota" sh -c "'$W' due | grep -q 'client1 on $T has used [89][0-9]% of its quota'"
+check "and says so only once" sh -c "! '$W' due | grep -q 'has used'"
+inns iperf3 -c $NET.1 -p 5277 -n 10M >/dev/null 2>&1
+check "due: over its quota it is held to the rate for that, not suspended" sh -c "'$W' due | grep -q 'client1 on $T is over its quota: held to 4M/4M'"
+check "the kernel still has it" sh -c "wg show $T peers | grep -qxF '$KEY1'"
+HELD=$(mbit down)
+check "and it is held near 4 Mb/s (measured $HELD)" between "$HELD" 2 5
+check "usage --reset lets it go, and says so" sh -c "'$W' usage $T --reset client1 | grep -q 'client1 on $T is within its quota again'"
+LOOSE=$(mbit down)
+check "and it is fast again (it carried $LOOSE)" test "$LOOSE" -gt 100
+check "peer set --over suspend: the other thing that can be done at 100%" "$W" peer set $T client1 --over suspend
+"$W" usage $T --reset client1 >/dev/null 2>&1
 inns iperf3 -c $NET.1 -p 5277 -n 30M >/dev/null 2>&1
 check "due: a peer that has used more than its quota is suspended" sh -c "'$W' due | grep -q 'client1 on $T is over its quota'"
 check "the kernel no longer has it" sh -c "! wg show $T peers | grep -qxF '$KEY1'"
@@ -153,7 +166,7 @@ check "usage shows what it used, over 100% of the quota" sh -c "'$W' usage $T | 
 check "usage --reset lets it go, and says so" sh -c "'$W' usage $T --reset client1 | grep -q 'client1 on $T resumed'"
 check "the kernel has it again" sh -c "wg show $T peers | grep -qxF '$KEY1'"
 check "and the client reaches the server again" reach_again $NET.1
-"$W" peer set $T client1 --quota none >/dev/null
+"$W" peer set $T client1 --quota none --over none >/dev/null
 
 # ---------------------------------------------------------------- a new key
 check "peer rekey: a new configuration is written" "$W" peer rekey $T client1 -o "$TMP/rekeyed.conf"

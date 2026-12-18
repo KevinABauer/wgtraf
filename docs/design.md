@@ -81,6 +81,21 @@ Counting is by polling, once a minute from the timer or every 30 seconds
 under `watch` or the display, so wgtraf spends next to nothing on it; the
 price is the overshoot and restart gap described in the README.
 
+## Over a quota
+
+Cutting a peer off is a blunt answer to "has used a lot", so the default is
+to hold it to a low rate (`# Over`, 1 Mb/s unless it says otherwise) and to
+have said so at 80% and 95%. Holding is the rate-limit machinery again:
+`# Held = throttle` on the peer, and `rate_of()` gives the lower of the
+peer's own limit and the over-quota rate each way, so everything that
+applies limits (the `tc` rebuild, the `PostUp` line, the screens) needs to
+know nothing more. `# Held = quota` remains for a peer that was suspended
+for it (`--over suspend`): the two marks are different so that a peer held
+to a rate and then suspended by hand is not resumed by a new month.
+
+The warnings are remembered in the usage file (`warned`), so that the timer
+says each once; the monitor keeps its own mark per peer for its events.
+
 ## Rate limits
 
 Policing, not shaping: `tc qdisc add dev IF clsact`, then per peer address a

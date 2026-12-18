@@ -13,7 +13,7 @@ Python 3 standard library only.
   tunnel.
 
 ```
- wgtraf 0.9.3  WireGuard tunnels                                                   replay  10:14:50
+ wgtraf 0.10.0  WireGuard tunnels                                                   replay  10:14:50
 ┌─ Overall flow ───────────────────────────────────────────────────────────────────────────────────┐
 │Rx now               31.9 Mb/s   Rx history, full scale 44.2 Mb/s                                 │
 │Tx now               14.0 Mb/s      ## ###   ##       #     # #   #  #  #     ####      #    #  # │
@@ -325,6 +325,7 @@ so the timer, the display and a command can not write over each other.
 
 ```sh
 wgtraf peer set wg0 alice-laptop --quota 50G           # per month; also 2G/day, 20G/week, 1T/total
+wgtraf peer set wg0 alice-laptop --over 2M             # over the quota: held to 2 Mb/s (or --over suspend)
 wgtraf peer set wg0 alice-laptop --limit 20M/5M        # 20 Mb/s down, 5 Mb/s up, as the peer sees it
 wgtraf peer add wg0 guest --quota 5G/day --limit 10M --expires 7d
 wgtraf usage                                           # who has used what
@@ -333,10 +334,13 @@ wgtraf peer set wg0 alice-laptop --quota none --limit none
 
 **Quotas** count both directions together. `wgtraf due` (the timer, `watch`,
 or the open display: the same three as for expiry) adds up what each peer has
-passed since it last looked, and suspends a peer that has reached its quota.
-The peer comes back by itself when a new period starts, when the quota is
-raised above what it has used, or after `wgtraf usage TUNNEL --reset PEER`;
-`resume` alone refuses while it is still over. Usage is counted for every
+passed since it last looked. It says so when a peer passes 80% and 95% of its
+quota (a line from `due`, and a `quota` event for `watch` and the display),
+and at 100% it holds the peer to a low rate: 1 Mb/s unless `--over` says
+otherwise (`--over 2M/512k`), or `--over suspend` to suspend it instead. The
+peer is let go by itself when a new period starts, when the quota is raised
+above what it has used, or after `wgtraf usage TUNNEL --reset PEER`. A peer
+suspended for its quota cannot simply be resumed while it is still over. Usage is counted for every
 peer, quota or not, and kept in `.wgtraf-usage.json` in the directory, so
 `wgtraf usage` and the traffic page can show it. Counting starts when wgtraf
 first looks: what a peer used before that is not known. With a look once a
@@ -372,7 +376,7 @@ ListenPort = 51820
 [Peer]
 # Name = alice-laptop
 # Expires = 2027-01-31T09:00:00Z    suspend it then
-# Quota = 50G/month                 suspend it when it has used this much
+# Quota = 50G/month                 what it may use; # Over = 2M or suspend says what then
 # Limit = 20M/5M                    hold it to this rate (down/up, its view)
 PublicKey = ...
 AllowedIPs = 10.8.0.2/32

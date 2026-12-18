@@ -653,9 +653,9 @@ def used(who="alice"):
     return wt.load_usage(D).get("wg0/" + c.find_peer(who).get("PublicKey"), {}).get("used")
 
 
-rc, out, err = wg("peer", "set", "wg0", "alice", "--quota", "1G")
-check("peer set --quota: kept in the file", (0, "1G/month"),
-      (rc, wt.Conf.parse(read(path)).find_peer("alice").cget("Quota")))
+rc, out, err = wg("peer", "set", "wg0", "alice", "--quota", "1G", "--over", "suspend")
+check("peer set --quota --over suspend: kept in the file", (0, "1G/month", "suspend"),
+      (rc, wt.Conf.parse(read(path)).find_peer("alice").cget("Quota"), wt.Conf.parse(read(path)).find_peer("alice").cget("Over")))
 running(alice=(100 * MB, 0))
 wg("due")
 check("usage: what a peer had used before the count began is not counted", 0, used())
@@ -692,10 +692,62 @@ check("quota: a new month starts the count again", 0, used())
 wt.account(D)
 running(alice=(710 * MB, 5 * MB))
 wg("due")
+running(alice=(5000 * MB, 5 * MB))                # a great deal more, that no look has counted yet
+sysm.take()
 rc, out, err = wg("usage", "wg0", "--reset", "alice")
-check("usage --reset: the count starts again from nothing", (0, 0, True), (rc, used(), "starts again" in out))
-rc, out, err = wg("peer", "set", "wg0", "alice", "--quota", "none")
+check("usage --reset: the count starts again from nothing, whatever had passed and not yet been counted, "
+      "and the peer is not suspended for a moment on the way", (0, 0, True, False, []),
+      (rc, used(), "starts again" in out, "so suspended" in out, [c for c in sysm.take() if c.startswith("wg syncconf")]))
+rc, out, err = wg("peer", "set", "wg0", "alice", "--quota", "none", "--over", "none")
 check("peer set --quota none", None, wt.Conf.parse(read(path)).find_peer("alice").cget("Quota"))
+
+# the same again, but held to a rate instead of suspended, with warnings on the way
+check("over: 'suspend', or a rate; and the share of a quota as the last mark passed",
+      ("suspend", "2M/512k", [0, 80, 95, 100, 100]),
+      (wt.parse_over("Suspend"), wt.parse_over("2m/512K"),
+       [wt.quota_mark(u, (1000, "month", "")) for u in (799, 800, 950, 1000, 5000)]))
+wg("usage", "wg0", "--reset", "alice")
+rc, out, err = wg("peer", "set", "wg0", "alice", "--quota", "1G", "--limit", "20M/512k")
+running(alice=(0, 0))
+wg("due")
+steps = []
+for total in (700, 850, 860, 980, 1100, 1150):
+    running(alice=(total * MB, 0))
+    sysm.take()
+    rc, out, err = wg("due", "--quiet")
+    steps.append((out, wt.Conf.parse(read(path)).find_peer("alice").cget("Held"),
+                  [c for c in sysm.take() if "tc filter add" in c and "10.0.0.2" in c]))
+check("quota: nothing is said below 80%, once at 80%, not again, and once at 95%",
+      ["", "alice on wg0 has used 83% of its quota (850 MiB of 1.00 GiB this month)", "",
+       "alice on wg0 has used 95% of its quota (980 MiB of 1.00 GiB this month)"], [s[0] for s in steps[:4]])
+check("quota: at 100% the peer is held to the rate for that, here the default, not suspended",
+      ("alice on wg0 is over its quota: held to 1M/512k until it is within it again", "throttle", False, ""),
+      (steps[4][0], steps[4][1], wt.Conf.parse(read(path)).find_peer("alice").suspended, steps[5][0]))
+check("quota: the kernel is given the lower rate each way: 1M down from the quota, 512k up from its own limit",
+      (True, True), (any(" egress " in c and "rate 1000000bit" in c for c in steps[4][2]),
+                     any(" ingress " in c and "rate 512000bit" in c for c in steps[4][2])))
+rc, out, err = wg("usage", "wg0")
+check("usage: says the peer is held, and at what rate", True,
+      any(x.split()[:2] == ["wg0", "alice"] and "1M/512k" in x and x.endswith("over quota: held") for x in out.splitlines()))
+rc, out, err = wg("resume", "wg0", "alice")
+check("quota: a held peer is not a suspended one", (0, "alice on wg0 is not suspended"), (rc, out))
+sysm.take()
+rc, out, err = wg("usage", "wg0", "--reset", "alice")
+back = [c for c in sysm.take() if "tc filter add" in c and " egress " in c and "10.0.0.2" in c]
+check("quota: when the count starts again it is let go, back to its own limit",
+      (True, None, True), ("alice on wg0 is within its quota again: no longer held" in out,
+                           wt.Conf.parse(read(path)).find_peer("alice").cget("Held"), "rate 20000000bit" in back[0]))
+wg("peer", "set", "wg0", "alice", "--over", "4M")
+running(alice=(3000 * MB, 0))
+rc, out, err = wg("due", "--quiet")
+check("peer set --over RATE: the rate to hold it to", True, "held to 4M/512k" in out)
+wg("peer", "set", "wg0", "alice", "--quota", "none", "--over", "none", "--limit", "none")
+rc, out, err = wg("due", "--quiet")
+alice = wt.Conf.parse(read(path)).find_peer("alice")
+check("quota: taking the quota away lets a held peer go at the next look", (None, None, False),
+      (alice.cget("Held"), alice.cget("Over"), "PostUp" in read(path)))
+running()
+sysm.take()
 running()
 
 sysm.take()
@@ -1305,6 +1357,18 @@ head, rows = wt.user_table(mon.peers("session"), 158)
 check("screens: a wide traffic page has columns for them",
       (True, ["256", "MiB", "25%", "20M/5M"]), (all(x in head for x in ("Used", "Quota", "Limit")),
                                                 [r for r, _ in rows if " alice " in r][0].split()[-4:]))
+for i, used_now in enumerate((700, 850, 990, 1100)):
+    mon.update(wt.parse_dump(reset), dict(confs, wg0=paid), T0 + 209.1 + i / 10, {"wg0/" + PA: {"used": used_now * 2 ** 20}})
+check("monitor: passing 80%, 95% and 100% of a quota are events",
+      ["has used 83% of its quota (850 MiB of 1.00 GiB this month)", "has used 96% of its quota (990 MiB of 1.00 GiB this month)",
+       "has used 107% of its quota (1.07 GiB of 1.00 GiB this month): over it"],
+      [e[4] for e in mon.events if e[3] == "quota"])
+heldc = paid.copy()
+heldc.find_peer("alice").cset("Held", "throttle")
+mon.update(wt.parse_dump(reset), dict(confs, wg0=heldc), T0 + 209.6, {"wg0/" + PA: {"used": 1100 * 2 ** 20}})
+shown = "".join(wt.detail_lines(al, T0 + 209.6, 100, 22))
+check("monitor: a peer held for its quota shows the rate it is held to", ("1M/1M", True, True),
+      (al.limit, "over it, so held to the rate below" in shown, "Rate limit        1Mbit/s to it, 1Mbit/s from it" in shown))
 mon.update(wt.parse_dump(reset), confs, T0 + 210)
 tick[0] = float(T0 + 211)
 s4 = Sock()

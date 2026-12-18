@@ -73,12 +73,14 @@ try:
 except ImportError:          # not a Unix: no locking, and no tunnels to manage either
     fcntl = None
 
-VERSION = "0.9.3"
+VERSION = "0.10.0"
 RELEASED = "2026-12-18"
 
 DEFAULT_DIR = "/etc/wireguard"
 ALIVE = 180               # seconds after a handshake during which a peer counts as up
 HIST = 600                # samples of rate history kept (per peer, and overall)
+OVER_DEFAULT = "1M"       # the rate a peer over its quota is held to, unless its file says otherwise
+QUOTA_MARKS = (80, 95)    # the shares of a quota at which a warning is given, before the 100 that acts
 MAX_FAR_TUNNELS, MAX_FAR_PEERS = 256, 5000      # the most that is taken from one other host
 MAX_FAR_CONF = 256 * 1024                       # and the most text of its files, each, and four times that in all
 DUE_EVERY = 30            # seconds between looks at what is due, while the monitor or watch runs
@@ -113,9 +115,10 @@ F2_SEQUENCES = ("OQ", "[12~", "[[B", "[2Q")
 STATE_TAG = {"up": "ok", "down": "err", "idle": "body", "never": "body", "susp": "warn", "off": "resp"}
 EVENT_TAG = {"up": "ok", "tun-up": "ok", "resume": "ok", "down": "err", "tun-dn": "err",
              "removed": "warn", "susp": "warn", "roam": "resp", "rekey": "body", "idle": "body",
-             "added": "resp", "rate": "err", "rate-ok": "ok", "loss": "err", "reply": "ok", "more": "warn"}
+             "added": "resp", "rate": "err", "rate-ok": "ok", "loss": "err", "reply": "ok", "more": "warn",
+             "quota": "warn"}
 EVENT_KINDS = ("tun-up", "tun-dn", "up", "down", "idle", "rekey", "roam", "added", "removed", "susp",
-               "resume", "rate", "rate-ok", "loss", "reply", "more")
+               "resume", "rate", "rate-ok", "loss", "reply", "more", "quota")
 NOTIFY_DEFAULT = tuple(k for k in EVENT_KINDS if k not in ("rekey", "idle"))    # those two are routine
 URGENT = ("tun-dn", "down", "rate", "loss")
 SO_TIMESTAMP = getattr(socket, "SO_TIMESTAMP", 29)      # Linux: the kernel's receive time with each packet
@@ -905,6 +908,33 @@ def held_why(s, now):
     return "until %s" % local(back) if back else ""
 
 
+def over_of(section):
+    """What is done to a peer that goes over its quota: None to suspend it, or the rate it is held
+    to as (bits a second to it, from it, the tidy text)."""
+    text = (section.cget("Over") or OVER_DEFAULT).strip()
+    if text.lower() == "suspend":
+        return None
+    try:
+        return parse_limit(text, "--over")
+    except (Fail, ValueError, OverflowError):
+        return parse_limit(OVER_DEFAULT)
+
+
+def rate_text(bits):
+    for unit, size in (("G", 10 ** 9), ("M", 10 ** 6), ("k", 10 ** 3)):
+        if bits >= size:
+            return ("%g" % (bits / size)) + unit
+    return "%d" % bits
+
+
+def quota_mark(used, quota):
+    """How far through its quota a peer is, as the last mark it has passed: 0, 80, 95 or 100."""
+    if not quota:
+        return 0
+    share = 100.0 * (used or 0) / quota[0]
+    return 100 if share >= 100 else max([m for m in QUOTA_MARKS if share >= m] or [0])
+
+
 def load(d, iface):
     path = conf_path(d, check_iface(iface))
     if not os.path.exists(path):
@@ -1011,17 +1041,25 @@ def has_default(conf):
     return any(a.endswith("/0") for p in conf.peers if not p.suspended for a in p.values("AllowedIPs"))
 
 
+def rate_of(p):
+    """The rate a peer is held to now: (bits a second to it, from it), or None. Its own limit, and
+    while it is over its quota the rate that goes with that, whichever is the lower each way."""
+    down = up = None
+    if p.cget("Limit"):
+        try:
+            down, up, _ = parse_limit(p.cget("Limit"))
+        except (Fail, ValueError, OverflowError):
+            pass
+    if p.cget("Held") == "throttle":
+        over = over_of(p)
+        if over:
+            down, up = min(down or over[0], over[0]), min(up or over[1], over[1])
+    return (down, up) if down and up else None
+
+
 def limits(conf, held=False):
-    """The peers with a rate limit: (section, bits a second to it, from it). held: suspended ones too."""
-    out = []
-    for p in (conf.peers if conf else []):
-        if p.cget("Limit") and (held or not p.suspended):
-            try:
-                down, up, _ = parse_limit(p.cget("Limit"))
-            except Fail:
-                continue
-            out.append((p, down, up))
-    return out
+    """The peers held to a rate: (section, bits a second to it, from it). held: suspended ones too."""
+    return [(p,) + rate_of(p) for p in (conf.peers if conf else []) if rate_of(p) and (held or not p.suspended)]
 
 
 def shape_cmds(iface, conf):
@@ -1287,11 +1325,41 @@ def quota_of(section):
 
 
 def limit_of(section):
-    """A peer's rate limit as it is kept ('20M/5M'), or '' if there is none or it is not one."""
-    try:
-        return parse_limit(section.cget("Limit"))[2] if section.cget("Limit") else ""
-    except (Fail, ValueError, OverflowError):
-        return ""
+    """The rate a peer is held to now, as text ('20M/5M'), or '' if it is not held to any."""
+    rate = rate_of(section)
+    return "%s/%s" % (rate_text(rate[0]), rate_text(rate[1])) if rate else ""
+
+
+def quota_hold(d, iface, key):
+    """A peer has used its quota up: hold it to the rate its file gives for that, or suspend it."""
+    conf = load(d, iface)
+    p = conf.find_peer(key)
+    who, over = p.name or key[:10], over_of(p)
+    if over is None:
+        suspend(d, iface, key, why="is over its quota, so suspended", held="quota")
+        return
+    old = conf.copy()
+    p.cset("Held", "throttle")
+    tidy_hook(conf)
+    save(d, iface, conf)
+    apply(d, iface, conf, old)
+    emit("%s on %s is over its quota: held to %s until it is within it again" % (who, iface, limit_of(p)))
+
+
+def quota_free(d, iface, key):
+    """A peer is within its quota again: let it go."""
+    conf = load(d, iface)
+    p = conf.find_peer(key)
+    if p.cget("Held") == "quota":       # it was suspended for it
+        if p.suspended:
+            resume(d, iface, key)
+        return
+    old = conf.copy()
+    p.cset("Held", None)
+    tidy_hook(conf)
+    save(d, iface, conf)
+    apply(d, iface, conf, old)
+    emit("%s on %s is within its quota again: no longer held" % (p.name or key[:10], iface))
 
 
 def usage_path(d):
@@ -1313,10 +1381,11 @@ def load_usage(d):
     return out
 
 
-def account(d, now=None):
+def account(d, now=None, act=True):
     """Add what has passed since the last look to each peer's count, start the counts of a new period
     again, hold the peers that are over their quota and let go the ones that no longer are.
-    Returns how many peers were held or let go."""
+    Returns how many things were done or said. act=False only counts: nobody is held, let go or
+    warned (for bringing the counts up to date just before one of them is started again)."""
     if DRY:
         return 0
     now = time.time() if now is None else now
@@ -1325,7 +1394,7 @@ def account(d, now=None):
     dump = parse_dump(out) if rc == 0 else {}
     data = load_usage(d)
     before = json.dumps(data, sort_keys=True)
-    todo, known = [], set()
+    todo, known, said = [], set(), []
     for name, conf in sorted(confs.items()):
         running = {r["key"]: r for r in dump.get(name, {}).get("peers", [])}
         for p in conf.peers:
@@ -1339,7 +1408,7 @@ def account(d, now=None):
             quota = quota_of(p)
             period = period_key(quota[1] if quota else "month", now)
             if rec.get("period") != period:
-                rec["period"], rec["used"] = period, 0
+                rec["period"], rec["used"], rec["warned"] = period, 0, 0
             row = running.get(key)
             rec.setdefault("since", int(now))           # when wgtraf first knew of this peer
             if row is None:
@@ -1353,22 +1422,29 @@ def account(d, now=None):
                         rec["used"] += more
                         rec["all"] += more
                     rec[c] = row[c]
-            if quota and not p.suspended and rec["used"] >= quota[0]:
+            mark, held = quota_mark(rec["used"], quota), p.cget("Held") in ("quota", "throttle")
+            if mark == 100 and not held and not p.suspended:
                 todo.append((True, name, key))
-            elif p.suspended and p.cget("Held") == "quota" and not (quota and rec["used"] >= quota[0]):
+            elif held and mark < 100:
                 todo.append((False, name, key))
+            if mark in QUOTA_MARKS and mark > rec.get("warned", 0) and not p.suspended:
+                said.append("%s on %s has used %d%% of its quota (%s of %s %s)" % (
+                    p.name or key[:10], name, 100 * rec["used"] // quota[0], fmt_bytes(rec["used"]),
+                    fmt_bytes(quota[0]), PERIODS[quota[1]]))
+            rec["warned"] = mark
     for k in [k for k in data if k not in known]:
         del data[k]
     if json.dumps(data, sort_keys=True) != before:
         os.makedirs(d, mode=0o700, exist_ok=True)
         write_private(usage_path(d), json.dumps(data, indent=1, sort_keys=True) + "\n")
-    done = 0
+    if not act:
+        return 0
+    for line in said:
+        emit(line)
+    done = len(said)
     for hold, name, key in todo:
         try:
-            if hold:
-                suspend(d, name, key, why="is over its quota, so suspended", held="quota")
-            else:
-                resume(d, name, key)
+            (quota_hold if hold else quota_free)(d, name, key)
             done += 1
         except Fail as e:
             emit("%s: %s" % (name, e))
@@ -1995,6 +2071,8 @@ class PeerStat:
         self.why = ""                       # and, suspended, why
         self.health = None                  # how it answers ping, while the peers are being pinged
         self.far_lost = False               # whether its own host last said it had stopped answering
+        self.held = False                   # over its quota and held to a rate for it
+        self.quota_seen = None              # the last mark of its quota it was seen to have passed
         self.at = None                      # when it was last sampled, by the clock of the host it is on
         self.quota = None                   # (bytes, period, text)
         self.limit = ""                     # '20M/5M'
@@ -2188,7 +2266,14 @@ class Monitor:
                 p.expires = from_iso(known[key].cget("Expires")) if key in known else None
                 p.quota = quota_of(known[key]) if key in known else None
                 p.limit = limit_of(known[key]) if key in known else ""
+                p.held = key in known and known[key].cget("Held") == "throttle"
                 p.used = usage.get("%s/%s" % (name, key), {}).get("used")
+                mark = quota_mark(p.used, p.quota)
+                if not first and p.quota_seen is not None and mark > p.quota_seen:
+                    self.event(now, name, p, "quota", "has used %d%% of its quota (%s of %s %s)%s" % (
+                        100 * (p.used or 0) // p.quota[0], fmt_bytes(p.used or 0), fmt_bytes(p.quota[0]),
+                        PERIODS[p.quota[1]], "" if mark < 100 else ": over it"))
+                p.quota_seen = mark
                 p.endpoint, p.allowed, p.handshake = row["endpoint"], row["allowed"], row["handshake"]
                 p.keepalive, p.psk = row["keepalive"], row["psk"]
                 p.live, p.suspended, p.at = True, False, at
@@ -2226,7 +2311,7 @@ class Monitor:
                 p.name = s.name
                 p.expires = from_iso(s.cget("Expires"))
                 p.why = held_why(s, now) if s.suspended else ""
-                p.quota, p.limit = quota_of(s), limit_of(s)
+                p.quota, p.limit, p.held = quota_of(s), limit_of(s), False
                 p.used = usage.get("%s/%s" % (name, key), {}).get("used")
                 if p.live and t.up and not first:
                     self.event(now, name, p, "susp" if s.suspended else "removed",
@@ -2506,8 +2591,9 @@ def detail_lines(p, now, width, height):
     if p.suspended:
         top.append(("Suspended", p.why or "until resumed"))
     if p.quota:
-        top.append(("Quota", "%s of %s used %s (%d%%)" % (fmt_bytes(p.used or 0), fmt_bytes(p.quota[0]),
-                                                          PERIODS[p.quota[1]], 100 * (p.used or 0) // p.quota[0])))
+        top.append(("Quota", "%s of %s used %s (%d%%)%s" % (
+            fmt_bytes(p.used or 0), fmt_bytes(p.quota[0]), PERIODS[p.quota[1]], 100 * (p.used or 0) // p.quota[0],
+            ": over it, so held to the rate below" if p.held else "")))
     elif p.used is not None:
         top.append(("Used", "%s %s" % (fmt_bytes(p.used), PERIODS["month"])))
     if p.limit:
@@ -3900,13 +3986,20 @@ def cmd_suspend(a):
     return 0
 
 
+def parse_over(text):
+    """--over: 'suspend', or the rate a peer over its quota is held to."""
+    return "suspend" if text.strip().lower() == "suspend" else parse_limit(text, "--over")[2]
+
+
 def cmd_usage(a):
     if a.reset:
         if not a.iface:
             raise Fail("--reset: say which tunnel the peer is in: wgtraf usage TUNNEL --reset PEER")
         p = load(a.dir, a.iface).find_peer(a.reset)
+        account(a.dir, act=False)   # what has passed until now belongs to the count that is ending, not the
+                                    # new one; and nobody is held for it a moment before being let go
         data = load_usage(a.dir)
-        data.setdefault("%s/%s" % (a.iface, p.get("PublicKey")), {"all": 0})["used"] = 0
+        data.setdefault("%s/%s" % (a.iface, p.get("PublicKey")), {"all": 0}).update(used=0, warned=0)
         if not DRY:
             write_private(usage_path(a.dir), json.dumps(data, indent=1, sort_keys=True) + "\n")
         emit("%s on %s: the count starts again from nothing" % (p.name or a.reset, a.iface))
@@ -3920,8 +4013,8 @@ def cmd_usage(a):
             rows.append({"tunnel": name, "peer": p.name or (p.get("PublicKey") or "")[:10],
                          "period": quota[1] if quota else "month", "used": rec.get("used", 0),
                          "quota": quota[0] if quota else None, "all_time": rec.get("all", 0),
-                         "limit": p.cget("Limit"), "state": ("suspended " + held_why(p, time.time())).strip()
-                         if p.suspended else "active"})
+                         "limit": limit_of(p), "state": ("suspended " + held_why(p, time.time())).strip()
+                         if p.suspended else "over quota: held" if p.cget("Held") == "throttle" else "active"})
     if a.iface:
         load(a.dir, a.iface)
     if a.json:
@@ -4039,12 +4132,14 @@ def cmd_peer_add(a):
             it.cset("Endpoint", server)
     expires = parse_when(a.expires, "--expires") if a.expires else None
     quota = parse_quota(a.quota)[2] if a.quota else None
+    over = parse_over(a.over) if a.over else None
     limit = parse_limit(a.limit)[2] if a.limit else None
     old = conf.copy()
     psk = gen_psk() if a.psk else None
     s = conf.add_peer(name, public, allowed, endpoint, keepalive, psk)
     s.cset("Expires", iso(expires) if expires else None)
     s.cset("Quota", quota)
+    s.cset("Over", over)
     s.cset("Limit", limit)
     tidy_hook(conf)
     save(a.dir, a.iface, conf)
@@ -4230,6 +4325,9 @@ def cmd_peer_set(a):
         p.cset("Expires", None if cleared(a.expires) else iso(parse_when(a.expires, "--expires")))
     if a.quota is not None:
         p.cset("Quota", None if cleared(a.quota) else parse_quota(a.quota)[2])
+    if a.over is not None:
+        p.cset("Over", None if cleared(a.over) else parse_over(a.over))
+        tidy_hook(conf)
     if a.limit is not None:
         p.cset("Limit", None if cleared(a.limit) else parse_limit(a.limit)[2])
         tidy_hook(conf)
@@ -4793,8 +4891,11 @@ def build_parser():
     sp.add_argument("--psk", action="store_true", help="add a preshared key")
     sp.add_argument("--expires", metavar="WHEN", help="suspend it by itself after 90m, 12h, 30d or 4w, or at "
                     "a date (2027-01-31, '2027-01-31 18:00'); 'wgtraf due' does it")
-    sp.add_argument("--quota", metavar="SIZE[/PERIOD]", help="suspend it when it has used this much, both ways "
-                    "together: 50G, 500M/day, 2T/total (per month if not said); 'wgtraf due' does it")
+    sp.add_argument("--quota", metavar="SIZE[/PERIOD]", help="what it may use, both ways together: 50G, "
+                    "500M/day, 2T/total (per month if not said). 'wgtraf due' warns at 80%% and 95%% and "
+                    "acts at 100%%")
+    sp.add_argument("--over", metavar="RATE|suspend", help="what is done when it is over its quota: hold it to "
+                    "this rate (default %s; 2M, or 2M/512k down/up), or 'suspend' it" % OVER_DEFAULT)
     sp.add_argument("--limit", metavar="RATE[/RATE]", help="hold it to this rate: 10M, or 20M/5M for what "
                     "the peer downloads/uploads (bits a second)")
     sp.add_argument("--server-endpoint", metavar="HOST[:PORT]",
@@ -4835,6 +4936,8 @@ def build_parser():
     sp.add_argument("--no-psk", action="store_true", help="drop its preshared key")
     sp.add_argument("--expires", metavar="WHEN", help="a new expiry: 30d, a date, or 'none'")
     sp.add_argument("--quota", metavar="SIZE[/PERIOD]", help="50G, 500M/day, 2T/total, or 'none'")
+    sp.add_argument("--over", metavar="RATE|suspend", help="over its quota: hold it to this rate, or 'suspend'; "
+                    "'none' for the default (%s)" % OVER_DEFAULT)
     sp.add_argument("--limit", metavar="RATE[/RATE]", help="10M, 20M/5M (download/upload, as the peer "
                     "sees it), or 'none'")
 
