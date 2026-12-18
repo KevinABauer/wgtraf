@@ -6,6 +6,15 @@ All notable changes to wgtraf. The format follows
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-18
+
+### Added
+- **Five themes** for the display: `blue` (as before), `dark`, `light`,
+  `green` and `mono` (no colours at all).
+- **An options page**, `o`: choose the theme, see at once how it draws each
+  kind of thing, and have the choice remembered (in
+  `~/.config/wgtraf/options.json`). `--theme NAME` sets one for a single run.
+
 ## [0.13.1] - 2026-12-18
 
 ### Security

@@ -268,6 +268,24 @@ that has answered before, since many peers never answer ping at all.
 the checks ordered so that the first failure is the explanation and the rest
 is not printed. Its `ping()` is a `Prober` used synchronously.
 
+## Themes and options
+
+A theme is a table: for each of eleven parts of the screen (`THEME_ROLES`)
+a foreground, a background and whether it is bold, reversed or underlined.
+The drawing code has always asked for a part by name (`self.a["err"]`), so a
+theme is applied by filling that one dictionary again; nothing that draws
+knows which theme is in use. `mono` has no colours, which makes it both the
+theme for terminals that have none and one that does not depend on telling
+red from green: every theme keeps up, down and warning apart by more than
+hue where it can, and `mono` does it by weight and reverse alone.
+
+`OPTIONS` is the list the options page is drawn from: a key, a title, the
+choices and a line about each. Adding an option is adding a row to it and
+acting on the value where it matters. What is chosen is kept per user
+(`$XDG_CONFIG_HOME/wgtraf/options.json`), not with the tunnels: it is about
+a person's eyes, not about the server. A saved value that is no longer one
+of the choices is ignored rather than trusted.
+
 ## Metrics
 
 `metrics_text()` is a view of the same `Monitor` the screens are built from,

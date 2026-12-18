@@ -1,4 +1,4 @@
-.TH WGTRAF 1 "2026-12-18" "wgtraf 0.13.1" "User Commands"
+.TH WGTRAF 1 "2026-12-18" "wgtraf 0.14.0" "User Commands"
 .SH NAME
 wgtraf \- WireGuard tunnel manager and live monitor
 .SH SYNOPSIS
@@ -365,6 +365,18 @@ change to its file.
 .BR g ", " s ", " / ", " p ", " r
 Ping the peers that are up; change the order; filter; pause; clear the
 session counters.
+.TP
+.B o
+Options: the colour theme
+.RB ( blue ,
+.BR dark ,
+.BR light ,
+.BR green ,
+.BR mono ).
+What is chosen is remembered in
+.IR ~/.config/wgtraf/options.json .
+.BI \-\-theme " name"
+sets it for one run.
 .TP
 .BR F2 ", " w
 Save the screen to a text file in

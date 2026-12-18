@@ -13,7 +13,7 @@ Python 3 standard library only.
   tunnel.
 
 ```
- wgtraf 0.13.1  WireGuard tunnels                                                   replay  10:14:50
+ wgtraf 0.14.0  WireGuard tunnels                                                   replay  10:14:50
 ┌─ Overall flow ───────────────────────────────────────────────────────────────────────────────────┐
 │Rx now               31.9 Mb/s   Rx history, full scale 44.2 Mb/s                                 │
 │Tx now               14.0 Mb/s      ## ###   ##       #     # #   #  #  #     ####      #    #  # │
@@ -160,6 +160,7 @@ for characters that are two columns wide.
 | `R` | Restart the selected tunnel |
 | `U` | Undo the last change to the selected tunnel's file (again puts it back) |
 | `g` | Ping the peers that are up, or stop |
+| `o` | Options: the colour theme |
 | `s` | Change the order: name, current rate, traffic this session, total traffic, latest handshake |
 | `/` | Filter by tunnel, name, endpoint, address, state or key; Esc clears |
 | `p` or space | Pause |
@@ -175,6 +176,14 @@ the screen once: `w` saves it to a file only you can read (in `--save-dir`),
 leaving the page forgets it. While the cursor is
 on the first row it stays there, on whoever is first now; once moved it stays
 on that peer as the list reorders.
+
+**Themes.** `o` opens the options, where Enter goes through five themes and
+shows at once how each draws what is up, down, suspended and selected:
+`blue` (white on blue, as iptraf-ng), `dark` (light on black), `light` (dark
+on white, for a bright room or a projector), `green` (green on black) and
+`mono` (no colours, only bold and reverse, for any terminal and for eyes that
+do not tell colours apart). The choice is remembered in
+`~/.config/wgtraf/options.json`; `--theme NAME` sets one for a single run.
 
 Rx is what this host receives from a peer, Tx what it sends, as in `wg show`.
 "Session" counts from when wgtraf started (or `r` was pressed); "total" is the

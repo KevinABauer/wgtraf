@@ -2030,6 +2030,28 @@ check("screens: with such a name every line is still exactly as wide as the scre
 check("names: cleaning takes out control characters, not Japanese", YAMADA, wt.clean(YAMADA + "\x1b"))
 wg("peer", "remove", "wg0", YAMADA)
 
+# -------------------------------------------------------- themes, options
+
+COLOURS = {"black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"}
+check("themes: five of them, each saying how every part of the screen looks, in colours curses has",
+      (["blue", "dark", "light", "green", "mono"], True, True),
+      (list(wt.THEMES), all(sorted(roles) == sorted(wt.THEME_ROLES) for _, roles in wt.THEMES.values()),
+       all((fg in COLOURS and bg in COLOURS) or (fg is None and bg is None) and set(how) <= set("bru")
+           for _, roles in wt.THEMES.values() for fg, bg, how in roles.values())))
+check("themes: within one, what is up, what is down and what is a warning never look the same",
+      True, all(len({roles[r] for r in ("ok", "err", "warn")}) == 3 for name, (_, roles) in wt.THEMES.items()
+                if name != "mono") and len({wt.THEMES["mono"][1][r] for r in ("body", "err", "warn")}) == 3)
+os.environ["XDG_CONFIG_HOME"] = os.path.join(TMP, "config")
+check("options: with nothing saved, the first choice of each", {"theme": "blue"}, wt.load_options())
+wt.save_options({"theme": "green"})
+check("options: what is chosen is remembered, in a file of the user's own", ({"theme": "green"}, True),
+      (wt.load_options(), wt.options_path().startswith(os.path.join(TMP, "config", "wgtraf"))))
+write(wt.options_path(), '{"theme": "pink", "other": 1}')
+check("options: a saved value that is not one of the choices is not taken", {"theme": "blue"}, wt.load_options())
+write(wt.options_path(), "not json")
+check("options: nor is a file that cannot be read", {"theme": "blue"}, wt.load_options())
+os.unlink(wt.options_path())
+
 # ---------------------------------------------------------- screens, as text
 
 mon = wt.Monitor()
@@ -2103,7 +2125,8 @@ if have_screen:
         if os.path.exists(shot):
             os.unlink(shot)
         env = {k: v for k, v in os.environ.items() if k not in ("LINES", "COLUMNS")}
-        env.update(TERM="xterm-256color", WGTRAF_DIR=M, TZ="UTC", LC_ALL="C.UTF-8", PYTHONUTF8="1")
+        env.update(TERM="xterm-256color", WGTRAF_DIR=M, TZ="UTC", LC_ALL="C.UTF-8", PYTHONUTF8="1",
+                   XDG_CONFIG_HOME=os.path.join(TMP, "config"))
         if live:
             env.update(WGTRAF_DIR=LIVE, WG_FAKE=FAKE, HOSTS=HOSTS, PATH=BIN + os.pathsep + env.get("PATH", ""))
         p = subprocess.Popen([sys.executable, TOOL, "monitor", "--snapshot", shot, "--save-dir", TMP]
@@ -2190,6 +2213,28 @@ if have_screen:
           (len(saved), bool(saved) and "─ Tunnels ─" in read(os.path.join(TMP, saved[0]))))
     s = screen([], 60, 15)
     check("display: a terminal that is too small says so", True, "wgtraf needs at least 72x20" in s)
+    for theme in wt.THEMES:
+        s = screen(["--theme", theme])
+        check("display: drawn in the %s theme" % theme, [True] * 3,
+              [x in s for x in ("─ Tunnels ─", "─ Peers by name ─", " alice ")])
+    s = screen(["--keys", "o"])
+    check("display: o opens the options, with the theme in use and what each part looks like",
+          [True] * 5, [x in s for x in ("─ Options ─", "Theme      < blue >   white on blue", "a peer that is up",
+                                        "Remembered in ", "Enter next choice")])
+    s = screen(["--keys", "o\n"])
+    saved = json.loads(read(os.path.join(TMP, "config", "wgtraf", "options.json")))
+    check("display: Enter takes the next theme, at once, and it is remembered", (True, {"theme": "dark"}),
+          ("Theme      < dark >   light on black" in s, saved))
+    s = screen(["--keys", "o"])
+    check("display: the next time, that theme is the one in use", True, "Theme      < dark >" in s)
+    s = screen(["--keys", "ollh"])
+    check("display: l goes on through the themes and h goes back", True, "Theme      < light >" in s)
+    s = screen(["--theme", "mono", "--keys", "o"])
+    check("display: --theme is for one run, and does not change what is remembered", (True, "light"),
+          ("Theme      < mono >" in s, json.loads(read(os.path.join(TMP, "config", "wgtraf", "options.json")))["theme"]))
+    s = screen(["--keys", "oo"])
+    check("display: o again, or Esc, leaves the options", True, "─ Tunnels ─" in s)
+    os.unlink(os.path.join(TMP, "config", "wgtraf", "options.json"))
     s = screen(["--keys", "?"])
     check("display: ? lists the keys", [True] * 3, [x in s for x in ("─ Keys ─", "the traffic page", "Esc back")])
     s = screen(["--keys", "??"])

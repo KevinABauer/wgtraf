@@ -13,7 +13,7 @@ display:
   * a detail page (d or Enter) for the selected peer
 
 Keys: q quit, ? all the keys, m monitor, t traffic, d or Enter detail, Tab
-tunnels/peers, arrows select, x suspend or resume the selected peer or tunnel,
+tunnels/peers, arrows select, o options (colour theme), x suspend or resume the selected peer or tunnel,
 X the selected peer's whole tunnel, a add a peer, e change one, D remove one,
 u tunnel up or down, R restart it, s sort, / filter, p or space pause, r reset
 the session counters, F2 (or w) save the screen to a text file.
@@ -76,7 +76,7 @@ try:
 except ImportError:          # not a Unix: no locking, and no tunnels to manage either
     fcntl = None
 
-VERSION = "0.13.1"
+VERSION = "0.14.0"
 RELEASED = "2026-12-18"
 
 DEFAULT_DIR = "/etc/wireguard"
@@ -125,6 +125,39 @@ EVENT_KINDS = ("tun-up", "tun-dn", "up", "down", "idle", "rekey", "roam", "added
 NOTIFY_DEFAULT = tuple(k for k in EVENT_KINDS if k not in ("rekey", "idle"))    # those two are routine
 URGENT = ("tun-dn", "down", "rate", "loss")
 SO_TIMESTAMP = getattr(socket, "SO_TIMESTAMP", 29)      # Linux: the kernel's receive time with each packet
+
+# The display's themes. For each part of the screen: foreground, background, and "b" for bold, "r"
+# for reverse, "u" for underline. A theme with no colours at all works on any terminal.
+THEME_ROLES = ("body", "title", "status", "resp", "ok", "err", "warn", "bar", "head", "sel", "qr")
+THEMES = {
+    "blue": ("white on blue, in the manner of iptraf-ng", {
+        "body": ("white", "blue", ""), "title": ("yellow", "blue", "b"), "status": ("black", "cyan", ""),
+        "resp": ("cyan", "blue", ""), "ok": ("green", "blue", "b"), "err": ("red", "blue", "b"),
+        "warn": ("yellow", "blue", "b"), "bar": ("blue", "white", "b"), "head": ("white", "blue", "b"),
+        "sel": ("black", "cyan", "b"), "qr": ("white", "black", "b")}),
+    "dark": ("light on black, easy on the eyes at night", {
+        "body": ("white", "black", ""), "title": ("cyan", "black", "b"), "status": ("black", "white", ""),
+        "resp": ("blue", "black", "b"), "ok": ("green", "black", "b"), "err": ("red", "black", "b"),
+        "warn": ("yellow", "black", "b"), "bar": ("black", "cyan", ""), "head": ("white", "black", "b"),
+        "sel": ("black", "cyan", "b"), "qr": ("white", "black", "b")}),
+    "light": ("dark on white, for a bright room or a projector", {
+        "body": ("black", "white", ""), "title": ("blue", "white", "b"), "status": ("white", "blue", ""),
+        "resp": ("blue", "white", ""), "ok": ("green", "white", ""), "err": ("red", "white", "b"),
+        "warn": ("magenta", "white", "b"), "bar": ("white", "blue", "b"), "head": ("black", "white", "b"),
+        "sel": ("white", "blue", "b"), "qr": ("white", "black", "b")}),
+    "green": ("green on black, like an old terminal", {
+        "body": ("green", "black", ""), "title": ("green", "black", "b"), "status": ("black", "green", ""),
+        "resp": ("green", "black", ""), "ok": ("green", "black", "b"), "err": ("green", "black", "br"),
+        "warn": ("green", "black", "bu"), "bar": ("black", "green", "b"), "head": ("green", "black", "b"),
+        "sel": ("black", "green", "b"), "qr": ("white", "black", "b")}),
+    "mono": ("no colours, only bold and reverse: for any terminal, and for eyes that do not tell colours apart", {
+        "body": (None, None, ""), "title": (None, None, "b"), "status": (None, None, "r"),
+        "resp": (None, None, ""), "ok": (None, None, ""), "err": (None, None, "br"),
+        "warn": (None, None, "bu"), "bar": (None, None, "r"), "head": (None, None, "b"),
+        "sel": (None, None, "r"), "qr": (None, None, "")}),
+}
+# What the options page offers: (key, title, the choices, a line about each choice).
+OPTIONS = [("theme", "Theme", list(THEMES), {name: THEMES[name][0] for name in THEMES})]
 
 DRY = False
 
@@ -2908,6 +2941,32 @@ def _stop(*_):
     raise Stop()
 
 
+def options_path():
+    """Where the display remembers its options: per user, as other programs do."""
+    base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+    return os.path.join(base, "wgtraf", "options.json")
+
+
+def load_options():
+    """The display's options: what was saved, where it is still one of the choices; else the first."""
+    out = {key: choices[0] for key, _, choices, _ in OPTIONS}
+    try:
+        with open(options_path(), encoding="utf-8") as f:
+            saved = json.load(f)
+    except (OSError, ValueError, RecursionError):
+        return out
+    for key, _, choices, _ in OPTIONS:
+        if isinstance(saved, dict) and saved.get(key) in choices:
+            out[key] = saved[key]
+    return out
+
+
+def save_options(options):
+    path = options_path()
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    write_private(path, json.dumps(options, indent=1, sort_keys=True) + "\n")
+
+
 # ------------------------------------------------------------------- display
 
 def capture(fn, *args):
@@ -2994,38 +3053,41 @@ class Display:
         except curses.error:
             pass
         scr.keypad(True)
-        if curses.has_colors():
+        self.colour = curses.has_colors()
+        if self.colour:
             curses.start_color()
-            for i, (fg, bg) in enumerate([
-                    (curses.COLOR_WHITE, curses.COLOR_BLUE),     # body
-                    (curses.COLOR_YELLOW, curses.COLOR_BLUE),    # titles
-                    (curses.COLOR_BLACK, curses.COLOR_CYAN),     # status bar, the selected row
-                    (curses.COLOR_CYAN, curses.COLOR_BLUE),      # quiet rows
-                    (curses.COLOR_GREEN, curses.COLOR_BLUE),     # up
-                    (curses.COLOR_RED, curses.COLOR_BLUE),       # down
-                    (curses.COLOR_BLUE, curses.COLOR_WHITE)], 1):  # title bar
-                curses.init_pair(i, fg, bg)
-            a = {"body": curses.color_pair(1), "title": curses.color_pair(2) | curses.A_BOLD,
-                 "status": curses.color_pair(3), "resp": curses.color_pair(4),
-                 "ok": curses.color_pair(5) | curses.A_BOLD, "err": curses.color_pair(6) | curses.A_BOLD,
-                 "warn": curses.color_pair(2) | curses.A_BOLD, "bar": curses.color_pair(7) | curses.A_BOLD,
-                 "head": curses.color_pair(1) | curses.A_BOLD, "sel": curses.color_pair(3) | curses.A_BOLD}
-            curses.init_pair(8, curses.COLOR_WHITE, curses.COLOR_BLACK)     # a QR code: light on dark
-            a["qr"] = curses.color_pair(8) | curses.A_BOLD
-        else:
-            n, b, r = curses.A_NORMAL, curses.A_BOLD, curses.A_REVERSE
-            a = {"body": n, "title": b, "status": r, "resp": n, "ok": n, "err": b, "warn": b, "bar": r,
-                 "head": b, "sel": r, "qr": n}
-        self.a = a
-        scr.bkgd(" ", a["body"])
+        self.options, self.opt_cur = load_options(), 0
+        if getattr(args, "theme", None):
+            self.options["theme"] = args.theme      # for this run; what is saved stays as it is
+        self.apply_theme(self.options["theme"])
+
+    def apply_theme(self, name):
+        """Take a theme into use: a colour pair and its attributes for each part of the screen."""
+        c = self.c
+        colours = {"black": c.COLOR_BLACK, "red": c.COLOR_RED, "green": c.COLOR_GREEN, "yellow": c.COLOR_YELLOW,
+                   "blue": c.COLOR_BLUE, "magenta": c.COLOR_MAGENTA, "cyan": c.COLOR_CYAN, "white": c.COLOR_WHITE}
+        flags = {"b": c.A_BOLD, "r": c.A_REVERSE, "u": c.A_UNDERLINE}
+        roles = THEMES[name if self.colour else "mono"][1]      # a terminal without colours gets the one without
+        self.a = {}
+        for i, role in enumerate(THEME_ROLES, 1):
+            fg, bg, how = roles[role]
+            attr = 0
+            for f in how:
+                attr |= flags[f]
+            if fg is not None:
+                c.init_pair(i, colours[fg], colours[bg])
+                attr |= c.color_pair(i)
+            self.a[role] = attr
+        self.scr.bkgd(" ", self.a["body"])
+        self.dirty = True
 
     # -- what is on the screen
     def now(self):
         return self.mon.last if self.readonly and self.mon.last else time.time()
 
     def view(self):
-        """The page whose lists are in use: the detail page borrows the one it was opened from."""
-        return self.back if self.page == "detail" else self.page
+        """The page whose lists are in use: a page opened over another borrows the one beneath it."""
+        return self.back if self.page in ("detail", "text", "options") else self.page
 
     def plist(self):
         return "users" if self.view() == "traffic" else "peers"
@@ -3176,7 +3238,7 @@ class Display:
             self.say("The new configuration was on the screen for %s and has been cleared from it"
                      % fmt_age(getattr(self.args, "secret_seconds", 300)), seconds=60)
         {"monitor": self.draw_monitor, "traffic": self.draw_traffic, "detail": self.draw_detail,
-         "text": self.draw_text}[self.page](1, 0, h - 2, w)
+         "text": self.draw_text, "options": self.draw_options}[self.page](1, 0, h - 2, w)
         self.draw_status(h - 1, w)
         scr.refresh()
 
@@ -3224,6 +3286,44 @@ class Display:
             return
         self.box(y, x, h, w, "Peer %s on %s" % (p.label, p.iface), None,
                  [(line, "body") for line in detail_lines(p, self.now(), w - 2, h - 2)])
+
+    def draw_options(self, y, x, h, w):
+        rows = [(fit("%-10s < %s >   %s" % (title, self.options[key], about[self.options[key]]), w - 2), "body")
+                for key, title, _, about in OPTIONS]
+        rows += [(" " * (w - 2), "body"), (fit("How this theme shows things:", w - 2), "head")]
+        rows += [(fit("  " + text, w - 2), tag) for text, tag in (
+            ("a peer that is up, a tunnel that is up", "ok"), ("a peer that does not answer, a tunnel that is down", "err"),
+            ("a suspended peer, a warning", "warn"), ("a peer that is not in the running tunnel", "resp"),
+            ("an idle peer, and ordinary text", "body"), ("a heading", "head"), ("the row under the cursor", "sel"),
+            ("the status line", "status"), ("the title bar", "bar"))]
+        rows += [(" " * (w - 2), "body"), (fit("Remembered in %s" % options_path(), w - 2), "body")]
+        self.box(y, x, h, w, "Options", None, rows, self.opt_cur)
+
+    def key_options(self, ch):
+        c = self.c
+        key, _, choices, _ = OPTIONS[self.opt_cur]
+        step = 0
+        if ch in (27, ord("o"), ord("O")):
+            self.page = self.back if self.back not in ("text", "options") else "monitor"
+        elif ch in (ord("q"), ord("Q")):
+            return "quit"
+        elif ch in (c.KEY_UP, ord("k")):
+            self.opt_cur = max(self.opt_cur - 1, 0)
+        elif ch in (c.KEY_DOWN, ord("j")):
+            self.opt_cur = min(self.opt_cur + 1, len(OPTIONS) - 1)
+        elif ch in (c.KEY_RIGHT, ord("l"), ord(" "), 10, 13, c.KEY_ENTER):
+            step = 1
+        elif ch in (c.KEY_LEFT, ord("h")):
+            step = -1
+        if step:
+            self.options[key] = choices[(choices.index(self.options[key]) + step) % len(choices)]
+            if key == "theme":
+                self.apply_theme(self.options[key])
+            try:
+                save_options(self.options)
+            except OSError as e:
+                self.say("Could not remember that in %s: %s" % (options_path(), e.strerror or e), True, 6)
+        return None
 
     def draw_text(self, y, x, h, w):
         t = self.text
@@ -3525,6 +3625,8 @@ class Display:
             return None
         if self.page == "text":
             return self.key_text(ch)
+        if self.page == "options":
+            return self.key_options(ch)
         if ch in (ord("q"), ord("Q")):
             return "quit"
         if ch in (ord("m"), ord("M")):
@@ -3586,6 +3688,8 @@ class Display:
                                 {"y": lambda: self.do(["undo", t.name])})
         elif ch in (ord("?"), ord("h")):
             self.show_help()
+        elif ch in (ord("o"), ord("O")):
+            self.back, self.page = self.view(), "options"
         elif ch == ord("g"):
             if self.readonly:
                 self.say("This is a replay: there is nobody to ping", True)
@@ -3624,12 +3728,13 @@ class Display:
 
 KEY_HELP = {
     "monitor": ("q quit", "? keys", "t traffic", "Tab tunnels", "d detail", "x suspend", "a add", "e change",
-                "D remove", "u up/down", "U undo", "g ping", "s sort", "/ filter", "F2 save"),
+                "D remove", "u up/down", "U undo", "g ping", "s sort", "/ filter", "o options", "F2 save"),
     "traffic": ("q quit", "? keys", "m monitor", "x suspend user", "X suspend tunnel", "e change", "s sort",
-                "/ filter", "d detail", "r reset", "F2 save"),
+                "/ filter", "d detail", "r reset", "o options", "F2 save"),
     "detail": ("q quit", "Esc back", "m monitor", "t traffic", "x suspend", "e change", "D remove", "F2 save"),
     "secret": ("Esc back", "arrows scroll", "w save to a file", "c QR code"),
     "help": ("Esc back", "arrows scroll", "q quit"),
+    "options": ("Esc back", "Enter next choice", "h previous", "Up/Down another option", "q quit"),
 }
 HELP_LINES = """\
 Pages
@@ -3667,6 +3772,8 @@ Tunnels
   U          undo the last change to the tunnel's file (U again puts it back)
 
 Other
+  o          options: the colour theme (Enter for the next, Esc to leave);
+             what is chosen is remembered
   F2, w      save the screen to a text file
   q          quit
 
@@ -5057,6 +5164,8 @@ def build_parser():
     sp = cmd(sub, "monitor", cmd_monitor, "the full-screen display (the default command)", lock=False)
     sp.add_argument("-i", "--interface", metavar="TUNNEL", help="only this tunnel")
     sp.add_argument("--page", choices=("monitor", "traffic"), default="monitor", help="start on this page")
+    sp.add_argument("--theme", choices=list(THEMES), help="the colours of the display for this run (o in the "
+                    "display chooses one and remembers it): %s" % ", ".join(THEMES))
     sp.add_argument("--sort", choices=SORTS, help="order of the peers and of the top users")
     sp.add_argument("-f", "--filter", metavar="TEXT", help="start with the peers filtered (as with /)")
     sp.add_argument("--interval", type=float, default=1.0, help="seconds between samples (default 1)")
