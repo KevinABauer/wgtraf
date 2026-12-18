@@ -6,6 +6,15 @@ All notable changes to wgtraf. The format follows
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-18
+
+### Added
+- **`wgtraf undo TUNNEL`**, and `U` in the display: the tunnel's file goes
+  back to what it was before the last change, the running tunnel follows
+  (peers, routes, rate limits), and undoing again puts the change back. It
+  says when what it restored needs a restart. A change that retired a key
+  cannot be undone, because the file with the old key is not kept.
+
 ## [0.10.0] - 2026-12-18
 
 ### Added

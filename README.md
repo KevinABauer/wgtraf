@@ -13,7 +13,7 @@ Python 3 standard library only.
   tunnel.
 
 ```
- wgtraf 0.10.0  WireGuard tunnels                                                   replay  10:14:50
+ wgtraf 0.11.0  WireGuard tunnels                                                   replay  10:14:50
 ┌─ Overall flow ───────────────────────────────────────────────────────────────────────────────────┐
 │Rx now               31.9 Mb/s   Rx history, full scale 44.2 Mb/s                                 │
 │Tx now               14.0 Mb/s      ## ###   ##       #     # #   #  #  #     ####      #    #  # │
@@ -119,6 +119,7 @@ when the peer is removed or suspended, as wg-quick would do at start.
 | `wgtraf add TUNNEL --address A/P` | A new tunnel with a new key. `--port`, `--client`, `--endpoint`, `--dns`, `--mtu`, `--up`, `--boot`. |
 | `wgtraf import TUNNEL FILE` | Install a configuration you were given as a tunnel. |
 | `wgtraf set TUNNEL ...` | Change address, port, MTU, DNS, NAT. `none` clears a setting. |
+| `wgtraf undo TUNNEL` | Put the tunnel's file, and the running tunnel, back as before the last change. Again redoes it. |
 | `wgtraf rekey TUNNEL` | A new key for the tunnel itself; prints the public key every peer must then be given. |
 | `wgtraf stale [TUNNEL]` | Peers that have not connected for `--days` (default 90), or never. `--suspend` suspends them. |
 | `wgtraf remove TUNNEL` | Take it down and set its file aside as `TUNNEL.conf.removed-DATE`. `--purge` deletes it. |
@@ -156,6 +157,7 @@ for characters that are two columns wide.
 | `D` | Remove the selected peer |
 | `u` | Take the selected tunnel down, or bring it up |
 | `R` | Restart the selected tunnel |
+| `U` | Undo the last change to the selected tunnel's file (again puts it back) |
 | `g` | Ping the peers that are up, or stop |
 | `s` | Change the order: name, current rate, traffic this session, total traffic, latest handshake |
 | `/` | Filter by tunnel, name, endpoint, address, state or key; Esc clears |
@@ -390,7 +392,9 @@ AllowedIPs = 10.8.0.2/32
 Files written by hand work as they are: comments, order and keys wgtraf does
 not know (`PostUp`, `Table`, ...) are left alone, and a comment line directly
 above a `[Peer]` is taken as its name. Before each change the previous file is
-kept as `TUNNEL.conf.bak`. Files are written with mode 600, in one step.
+kept as `TUNNEL.conf.bak`, which is what `wgtraf undo TUNNEL` puts back (one
+step, for whatever changed the file last, a command or a key in the display;
+not after a change that retired a key, whose old file is not kept). Files are written with mode 600, in one step.
 
 `SaveConfig = true` does not go with this: wg-quick then rewrites the file
 when the tunnel goes down, which drops the names and the suspended peers.

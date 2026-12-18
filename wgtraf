@@ -26,6 +26,7 @@ Commands (wgtraf COMMAND --help for each):
   doctor                       why a tunnel or a peer is not working
   apply                        bring a running tunnel in line with its file
   add, remove, set, import     a tunnel (add --nat lets its peers out to the Internet)
+  undo                         put a tunnel's file back as it was before the last change
   rekey, peer rekey            a new key for a tunnel, or for one peer
   stale                        the peers that have not connected for a long time
   up, down, restart            a tunnel now
@@ -73,7 +74,7 @@ try:
 except ImportError:          # not a Unix: no locking, and no tunnels to manage either
     fcntl = None
 
-VERSION = "0.10.0"
+VERSION = "0.11.0"
 RELEASED = "2026-12-18"
 
 DEFAULT_DIR = "/etc/wireguard"
@@ -3408,6 +3409,11 @@ class Display:
             self.up_down()
         elif ch == ord("R"):
             self.restart()
+        elif ch == ord("U"):
+            t = self.own_tunnel()
+            if t is not None:
+                self.confirm = ("Put %s's file back as it was before the last change to it? y/n" % t.name,
+                                {"y": lambda: self.do(["undo", t.name])})
         elif ch in (ord("?"), ord("h")):
             self.show_help()
         elif ch == ord("g"):
@@ -3448,7 +3454,7 @@ class Display:
 
 KEY_HELP = {
     "monitor": ("q quit", "? keys", "t traffic", "Tab tunnels", "d detail", "x suspend", "a add", "e change",
-                "D remove", "u up/down", "g ping", "s sort", "/ filter", "F2 save"),
+                "D remove", "u up/down", "U undo", "g ping", "s sort", "/ filter", "F2 save"),
     "traffic": ("q quit", "? keys", "m monitor", "x suspend user", "X suspend tunnel", "e change", "s sort",
                 "/ filter", "d detail", "r reset", "F2 save"),
     "detail": ("q quit", "Esc back", "m monitor", "t traffic", "x suspend", "e change", "D remove", "F2 save"),
@@ -3488,6 +3494,7 @@ Tunnels
   X          suspend or resume the selected peer's whole tunnel
   u          take the tunnel down, or bring it up
   R          restart the tunnel
+  U          undo the last change to the tunnel's file (U again puts it back)
 
 Other
   F2, w      save the screen to a text file
@@ -4391,6 +4398,39 @@ def cmd_feed(a):
         return 0
 
 
+def cmd_undo(a):
+    """Put the tunnel's file back as it was before the last change, and the running tunnel with it.
+    The file that is replaced becomes the one kept, so that undoing twice is doing again."""
+    conf = load(a.dir, a.iface)
+    path = conf_path(a.dir, a.iface)
+    if not os.path.exists(path + ".bak"):
+        raise Fail("%s: there is nothing to undo. No earlier file is kept: nothing has been changed yet, or "
+                   "the last change retired a key, and files with a retired key are not kept" % a.iface)
+    now_text, was_text = read_text(path), read_text(path + ".bak")
+    was = Conf.parse(was_text)
+    if was.interface is None:
+        raise Fail("%s.bak is not a tunnel's file: left alone" % path)
+    if DRY:
+        for line in difflib.unified_diff(redact(now_text).splitlines(), redact(was_text).splitlines(),
+                                         path, path + ".bak", lineterm=""):
+            emit(line)
+        apply(a.dir, a.iface, was, conf)
+        return 0
+    write_private(path, was_text)
+    write_private(path + ".bak", now_text)
+    live = apply(a.dir, a.iface, was, conf)
+    emit("%s: its file is as it was before the last change%s; 'wgtraf undo %s' again puts the change back"
+         % (a.iface, "" if live else " (the tunnel is down: nothing to apply)", a.iface))
+    restart = has_nat(was) != has_nat(conf) or any(
+        was.interface.values(k) != conf.interface.values(k) for k in ("Address", "MTU", "DNS"))
+    if live and restart:
+        emit("note: Address, MTU, DNS and NAT take effect at 'wgtraf restart %s'" % a.iface)
+    if bool(was.interface.cget("Suspended")) != bool(conf.interface.cget("Suspended")):
+        emit("note: whether the tunnel is suspended is a matter of the tunnel being up or down as well: "
+             "'wgtraf list' shows it, 'wgtraf up|down %s' sets it" % a.iface)
+    return 0
+
+
 def cmd_apply(a):
     conf = load(a.dir, a.iface)
     if not apply(a.dir, a.iface, conf):
@@ -4785,6 +4825,10 @@ def build_parser():
     sp = cmd(sub, "doctor", cmd_doctor, "look for why a tunnel, or one peer of it, is not working", lock=False)
     sp.add_argument("iface", metavar="TUNNEL")
     sp.add_argument("peer", nargs="?", metavar="PEER", help="a peer's name or public key")
+
+    sp = cmd(sub, "undo", cmd_undo, "put a tunnel's file back as it was before the last change, and the running "
+                                    "tunnel with it; undo again to put the change back")
+    sp.add_argument("iface", metavar="TUNNEL")
 
     sp = cmd(sub, "apply", cmd_apply, "bring a running tunnel in line with its file, without a restart "
                                       "(after editing the file by hand)")

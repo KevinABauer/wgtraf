@@ -1,4 +1,4 @@
-.TH WGTRAF 1 "2026-12-18" "wgtraf 0.10.0" "User Commands"
+.TH WGTRAF 1 "2026-12-18" "wgtraf 0.11.0" "User Commands"
 .SH NAME
 wgtraf \- WireGuard tunnel manager and live monitor
 .SH SYNOPSIS
@@ -18,7 +18,7 @@ wgtraf \- WireGuard tunnel manager and live monitor
 .RI [ option ...]
 .br
 .B wgtraf
-.BR add | set | remove | import | up | down | restart | enable | disable | apply | rekey
+.BR add | set | remove | import | up | down | restart | enable | disable | apply | undo | rekey
 .I tunnel
 .RI [ option ...]
 .br
@@ -125,6 +125,11 @@ deletes it.
 A tunnel now, and at boot (systemd's
 .B wg\-quick@
 unit).
+.TP
+.BI undo " tunnel"
+Put the tunnel's file back as it was before the last change, and the running
+tunnel with it. Again puts the change back. A change that retired a key
+cannot be undone.
 .TP
 .BI apply " tunnel"
 Bring a running tunnel in line with its file, after editing it by hand.
@@ -318,8 +323,9 @@ the selected peer's whole tunnel.
 .BR a ", " e ", " D
 Add a peer, change the selected one, remove it.
 .TP
-.BR u ", " R
-Take the selected tunnel down or bring it up; restart it.
+.BR u ", " R ", " U
+Take the selected tunnel down or bring it up; restart it; undo the last
+change to its file.
 .TP
 .BR g ", " s ", " / ", " p ", " r
 Ping the peers that are up; change the order; filter; pause; clear the

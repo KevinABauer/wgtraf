@@ -110,6 +110,13 @@ check "the display draws the real tunnel and its peer" sh -c "grep -q '│$T ' '
 script -qec "env TERM=xterm-256color LINES=30 COLUMNS=100 '$W' monitor --page traffic --ping --snapshot '$TMP/traffic.txt' --snapshot-after 3.5 --save-dir '$TMP'" /dev/null >/dev/null 2>&1
 check "the traffic page lists it as a user" sh -c "grep -q 'Top users' '$TMP/traffic.txt' && grep -q 'client1' '$TMP/traffic.txt'"
 
+# ---------------------------------------------------------------- undo
+"$W" peer add $T passing --public-key "$(wg genkey | wg pubkey)" >/dev/null
+check "a peer just added is in the running tunnel" test "$(wg show $T peers | wc -l)" = 2
+check "undo takes it out again, file and kernel" sh -c "'$W' undo $T >/dev/null && [ \"\$(wg show $T peers | wc -l)\" = 1 ] && ! grep -q passing /etc/wireguard/$T.conf"
+check "undo again puts it back" sh -c "'$W' undo $T >/dev/null && [ \"\$(wg show $T peers | wc -l)\" = 2 ]"
+"$W" peer remove $T passing >/dev/null
+
 # ---------------------------------------------------------------- suspend, resume
 ( timeout 12 "$W" watch --interval 1 > "$TMP/events.txt" 2>&1 & )
 sleep 2

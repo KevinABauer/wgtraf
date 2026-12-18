@@ -937,6 +937,34 @@ check("peer add -o: not into the tunnels' own directory, where it would be a tun
 wg("peer", "remove", "wg0", "zoe")
 sysm.take()
 
+# -------------------------------------------------------------------- undo
+
+wg("peer", "set", "wg0", "bob", "--keepalive", "none")
+sysm.take()
+rc, out, err = wg("peer", "add", "wg0", "zed", "--public-key", wt.public_of(wt.gen_private()))
+with_zed = read(path)
+rc, out, err = wg("undo", "wg0", "--dry-run")
+check("undo --dry-run: shows what would go, and changes nothing", (0, True, True),
+      (rc, "-# Name = zed" in out, read(path) == with_zed))
+sysm.take()
+rc, out, err = wg("undo", "wg0")
+gone = wt.Conf.parse(read(path))
+check("undo: the file is as it was before the last change, and the running tunnel with it",
+      (0, False, True, True), (rc, any(p.name == "zed" for p in gone.peers), read(path + ".bak") == with_zed,
+                               sysm.take()[0].startswith("wg syncconf wg0 ")))
+rc, out, err = wg("undo", "wg0")
+check("undo: again puts the change back", (0, with_zed), (rc, read(path)))
+wg("undo", "wg0")
+wg("set", "wg0", "--mtu", "1400")
+rc, out, err = wg("undo", "wg0")
+check("undo: says when what it put back needs a restart to take effect", True, "take effect at 'wgtraf restart wg0'" in out)
+wg("peer", "set", "wg0", "bob", "--new-psk")
+rc, out, err = wg("undo", "wg0")
+check("undo: a change that retired a key cannot be undone, since the old file was not kept", (1, True),
+      (rc, "nothing to undo" in err))
+wg("peer", "set", "wg0", "bob", "--no-psk")
+sysm.take()
+
 # ------------------------------------------- NAT, new keys, stale peers
 
 rc, out, err = wg("add", "wgn", "--address", "10.6.0.1/24,fd06::1/64", "--nat")
@@ -2028,6 +2056,9 @@ if have_screen:
           s.rstrip("\n").split("\n")[-1])
     s = screen(["--keys", "\tju"])
     check("display: and on a suspended one to resume it", " Resume tunnel wg1? y/n", s.rstrip("\n").split("\n")[-1])
+    s = screen(["--keys", "U"])
+    check("display: U asks before undoing the last change to a tunnel", True,
+          s.rstrip("\n").split("\n")[-1].startswith(" Put wg0's file back as it was before the last change"))
     s = screen(["--keys", "R"])
     check("display: R asks before restarting", True,
           s.rstrip("\n").split("\n")[-1].startswith(" Restart tunnel wg0? Its 4 peers are cut off"))
@@ -2152,6 +2183,10 @@ if have_screen:
     s = screen(["--keys", "elnonsense\n"], live=True)
     check("display, live: a value wgtraf refuses changes nothing", (True, "2M/2M"),
           ("is not a rate" in s.rstrip("\n").split("\n")[-1], lconf().find_peer("alice-laptop").cget("Limit")))
+    names = sorted(p.name for p in lconf().peers)
+    s = screen(["--keys", "anew-one\n\x1bUy"], 100, 30, live=True)
+    check("display, live: U then y undoes the last change, here the peer just added",
+          (True, names), ("its file is as it was before the last change" in s, sorted(p.name for p in lconf().peers)))
     s = screen(["--keys", "Dn"], live=True)
     check("display, live: D then anything but y removes nothing", 6, len(lconf().peers))
     s = screen(["--keys", "Dy"], live=True)
