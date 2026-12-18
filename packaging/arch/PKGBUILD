@@ -1,0 +1,26 @@
+# Maintainer: Kevin Bauer <kevin at bauer dot jp>
+pkgname=wgtraf
+pkgver=0.8.0
+pkgrel=1
+pkgdesc='WireGuard tunnel manager and live monitor in the style of iptraf-ng'
+arch=('any')
+url='https://github.com/KevinABauer/wgtraf'
+license=('MIT')
+depends=('python' 'wireguard-tools' 'iproute2')
+optdepends=('qrencode: QR codes for new peers'
+            'openssh: several servers in one screen')
+source=("$url/releases/download/v$pkgver/$pkgname-$pkgver.tar.gz")
+sha256sums=('SKIP')     # set to the release tarball's checksum once v$pkgver is published
+
+check() {
+  cd "$pkgname-$pkgver"
+  python -I tests/wgtraf-test.py
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  make install install-units DESTDIR="$pkgdir" PREFIX=/usr
+  sed -i '1s|^#!/usr/bin/env python3$|#!/usr/bin/python3|' "$pkgdir/usr/bin/wgtraf"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 README.md CHANGELOG.md docs/design.md -t "$pkgdir/usr/share/doc/$pkgname"
+}

@@ -1,0 +1,3 @@
+Tests: offline
+Depends: @, python3
+Restrictions: allow-stderr

@@ -1,0 +1,46 @@
+# Packaging
+
+For the maintainer. Three packages are described here, all built from the
+release tarball `wgtraf-X.Y.Z.tar.gz` (`make dist`, from the tag `vX.Y.Z`):
+
+| | File | Installs |
+| --- | --- | --- |
+| RPM (Fedora, EPEL, openSUSE) | `packaging/rpm/wgtraf.spec` | `/usr/bin/wgtraf`, the man page, the three systemd units |
+| Debian, Ubuntu | `debian/` at the top of the repository | the same |
+| Arch | `packaging/arch/PKGBUILD` | the same |
+
+All three depend on Python 3, wireguard-tools and iproute, and recommend
+qrencode (QR codes for new peers) and an SSH client (`--host`). They run the
+whole offline test suite at build time. The systemd units are installed but
+not enabled: `wgtraf-due.timer` is the one most installations want
+(`systemctl enable --now wgtraf-due.timer`).
+
+## Building and testing them
+
+```sh
+git archive --format=tar.gz --prefix=wgtraf-X.Y.Z/ -o /tmp/wgtraf-X.Y.Z.tar.gz HEAD
+packaging/test-build.sh /tmp/wgtraf-X.Y.Z.tar.gz            # fedora, debian and arch
+packaging/test-build.sh /tmp/wgtraf-X.Y.Z.tar.gz fedora     # one of them
+```
+
+`test-build.sh` builds each package in a throwaway podman container with
+memory capped, lints it (rpmlint, lintian, namcap), installs it, and replays
+the demo recording through the installed program. It needs a Linux machine
+with podman and about 2 GB free for images; they are not kept.
+
+## Before a release
+
+- Set `Version` in the spec, `pkgver` in the PKGBUILD and the top entry of
+  `debian/changelog` to the new version, and the date in `docs/wgtraf.1`.
+- The spec and the PKGBUILD fetch the tarball from the GitHub release, so the
+  release must be published, and the repository public, before they build
+  anywhere but in `test-build.sh`.
+- The PKGBUILD's `sha256sums` is `SKIP` until there is a release: put the
+  tarball's checksum (`dist/SHA256SUMS`) there in a commit after the tag,
+  since a tarball cannot contain its own checksum.
+- `debian/` is left out of the tarball (`export-ignore`), as Debian takes it
+  from the repository.
+
+## Status
+
+Written for 0.8.0 and not yet built: `test-build.sh` has not been run.

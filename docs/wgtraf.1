@@ -1,0 +1,373 @@
+.TH WGTRAF 1 "2026-12-18" "wgtraf 0.8.0" "User Commands"
+.SH NAME
+wgtraf \- WireGuard tunnel manager and live monitor
+.SH SYNOPSIS
+.B wgtraf
+.RB [ monitor ]
+.RB [ \-i
+.IR tunnel ]
+.RB [ \-\-page
+.BR monitor | traffic ]
+.RB [ \-\-host
+.IR hosts ]
+.RB [ \-\-ping ]
+.RI [ option ...]
+.br
+.B wgtraf
+.BR watch | status | top
+.RI [ option ...]
+.br
+.B wgtraf
+.BR add | set | remove | import | up | down | restart | enable | disable | apply | rekey
+.I tunnel
+.RI [ option ...]
+.br
+.B wgtraf peer
+.BR add | set | rekey | remove | list
+.I tunnel
+.RI [ peer ]
+.RI [ option ...]
+.br
+.B wgtraf
+.BR suspend | resume
+.I tunnel
+.RI [ peer ]
+.br
+.B wgtraf
+.BR list | check | doctor | usage | stale | due | limits | feed
+.RI [ argument ...]
+.SH DESCRIPTION
+.B wgtraf
+adds, removes and configures WireGuard tunnels and their peers, and shows
+them on a full-screen display in the style of
+.BR iptraf\-ng (8).
+It works on the ordinary
+.BR wg\-quick (8)
+files in
+.I /etc/wireguard
+and keeps what it needs to know (peer names, expiry dates, quotas, rate
+limits, suspended peers) in comments in those files, which
+.BR wg (8)
+and
+.BR wg\-quick (8)
+ignore. Changes reach a running tunnel at once, without restarting it.
+.PP
+With no command,
+.B wgtraf
+opens the display. Every command takes
+.BR \-\-help .
+Changing anything needs root.
+.SH COMMANDS
+.SS Watching
+.TP
+.B monitor
+The display (the default). See
+.B THE DISPLAY
+below.
+.TP
+.B watch
+The monitor without the display: one line per event on standard output, and
+events passed to syslog or to a command. Made to run as a service.
+.TP
+.BR status ", " top
+Tunnels and peers with their state and throughput, or the top users, as text;
+.B \-\-json
+for JSON.
+.TP
+.B list
+The tunnels configured here: state, whether they start at boot, port,
+address, number of peers.
+.TP
+.BI usage " \fR[\fPtunnel\fR]\fP"
+What each peer has used this period, against its quota.
+.BI \-\-reset " peer"
+starts one peer's count again.
+.SS Tunnels
+.TP
+.BI add " tunnel " \-\-address " addr/prefix"
+A new tunnel with a new key.
+.BR \-\-port ,
+.B \-\-client
+(no listening port),
+.BI \-\-endpoint " host"
+(where peers reach this side),
+.BR \-\-client\-dns ,
+.BR \-\-dns ,
+.BR \-\-mtu ,
+.B \-\-nat
+(let peers out to the Internet through this host),
+.BR \-\-up ,
+.BR \-\-boot .
+.TP
+.BI import " tunnel file"
+Install a configuration you were given as a tunnel.
+.TP
+.BI set " tunnel"
+Change address, port, MTU, DNS, endpoint or NAT.
+.B none
+clears a setting.
+.TP
+.BI remove " tunnel"
+Take it down and set its file aside as
+.IB tunnel .conf.removed\- date\fR.\fP
+.B \-\-purge
+deletes it.
+.TP
+.BR up ", " down ", " restart ", " enable ", " disable
+A tunnel now, and at boot (systemd's
+.B wg\-quick@
+unit).
+.TP
+.BI apply " tunnel"
+Bring a running tunnel in line with its file, after editing it by hand.
+.TP
+.BI rekey " tunnel"
+Give the tunnel a new key of its own. Every peer must then be given the new
+public key.
+.SS Peers
+.TP
+.BI "peer add" " tunnel name"
+Add a peer. Without
+.BI \-\-public\-key " key"
+its key pair is made here and its configuration printed once
+.RB ( \-o
+.I file
+writes it to a file,
+.B \-\-qr
+also shows a QR code); the private key is kept nowhere. Its address is the
+next free one unless
+.B \-\-ip
+says otherwise.
+.BR \-\-allowed\-ips ,
+.BR \-\-endpoint ,
+.BR \-\-keepalive ,
+.BR \-\-psk ,
+.BI \-\-expires " when\fR,\fP"
+.BI \-\-quota " size\fR[\fP/period\fR],\fP"
+.BI \-\-limit " rate\fR[\fP/rate\fR].\fP"
+.TP
+.BI "peer set" " tunnel peer"
+Change a peer:
+.BR \-\-name ,
+.BR \-\-allowed\-ips ,
+.BR \-\-endpoint ,
+.BR \-\-keepalive ,
+.BR \-\-new\-psk ,
+.BR \-\-no\-psk ,
+.BR \-\-expires ,
+.BR \-\-quota ,
+.BR \-\-limit .
+.TP
+.BI "peer rekey" " tunnel peer"
+Give a peer a new key pair and print its new configuration. The old key stops
+working at once.
+.TP
+.BI "peer remove" " tunnel peer\fR,\fP " "peer list" " tunnel"
+Remove a peer; list the peers in a tunnel's file.
+.PP
+A peer is named by its name, its public key, or the start of its public key.
+.SS Suspending, and things that happen later
+.TP
+.BI suspend " tunnel \fR[\fPpeer\fR] [\fP" \-\-for " when\fR]\fP"
+Suspend one peer (out of the running tunnel at once, kept in the file) or a
+whole tunnel (down, and not started at boot).
+.B \-\-for
+brings it back by itself.
+.TP
+.BI resume " tunnel \fR[\fPpeer\fR]\fP"
+Bring it back.
+.TP
+.B due
+Do what has come due: suspend the peers whose expiry date has passed, end the
+timed suspensions that are over, count usage and hold the peers that are over
+their quota.
+.B \-\-list
+shows the schedule. Run it from a timer; a running
+.B watch
+or display does the same.
+.TP
+.BI stale " \fR[\fPtunnel\fR]\fP"
+The peers that have not connected for
+.B \-\-days
+(default 90), or never.
+.B \-\-suspend
+suspends them.
+.PP
+.I when
+is
+.BR 90m ,
+.BR 12h ,
+.BR 30d
+or
+.B 4w
+from now, or a date in local time
+.RB ( 2027\-01\-31 ,
+.BR "2027\-01\-31 18:00" ).
+.SS Finding faults
+.TP
+.BI check " \fR[\fPtunnel\fR]\fP"
+Problems in the files: shared ports and addresses, bad keys, loose
+permissions.
+.TP
+.BI doctor " tunnel \fR[\fPpeer\fR]\fP"
+Why a tunnel, or one peer, is not working, and what to change. Exit status 1
+if it found something to fix.
+.TP
+.BI limits " tunnel"
+Put the tunnel's rate limits in place again;
+.B \-\-show
+prints the kernel's counters.
+.TP
+.B feed
+A sample a line as JSON, with the keys taken out: what
+.B \-\-host
+runs on each machine.
+.SH OPTIONS
+.TP
+.BI \-\-dir " dir"
+Where the tunnel files are. Default
+.IR /etc/wireguard ,
+or
+.BR $WGTRAF_DIR .
+.TP
+.BR \-n ", " \-\-dry\-run
+Show the commands and the change to the file (keys hidden), and do nothing.
+.TP
+.BI \-\-host " hosts"
+For
+.BR monitor ,
+.BR watch ,
+.B status
+and
+.BR top :
+show the tunnels of these machines, reached over
+.BR ssh (1),
+as
+.IR host : tunnel .
+A comma list;
+.B local
+in it is this machine. Each needs wgtraf installed.
+.BI \-\-ssh " command"
+and
+.BI \-\-remote\-wgtraf " command"
+say how they are reached and how wgtraf is run there.
+.TP
+.B \-\-ping
+Ping the peers that are up, through the tunnel, and report the round trip
+and the share lost.
+.TP
+.BI \-\-on\-event " command\fR,\fP " \-\-syslog ", " \-\-notify " events"
+Pass events on: to a command run once per event without a shell, with the
+details in
+.BR WGTRAF_EVENT ,
+.BR WGTRAF_TUNNEL ,
+.BR WGTRAF_PEER ,
+.BR WGTRAF_KEY ,
+.B WGTRAF_TEXT
+and
+.BR WGTRAF_TIME ;
+and to syslog.
+.TP
+.BI \-\-alert\-rate " rate\fR[\fP:seconds\fR]\fP"
+Add a
+.B rate
+event when one peer stays at or above
+.I rate
+(bits a second:
+.BR 500k ,
+.BR 50M ,
+.BR 1G )
+for
+.I seconds
+(default 10).
+.TP
+.BI \-\-replay " file"
+Show recorded
+.B wg show all dump
+output (each dump under a line
+.BR "@ UNIX\-TIME" )
+instead of the running tunnels. Changes nothing and needs no root.
+.SH THE DISPLAY
+.TP
+.BR ? ", " h
+All the keys.
+.TP
+.BR m ", " t ", " d
+The monitor page (tunnels, peers, events), the traffic page (overall flow,
+flow by tunnel, top users), and the detail of the selected peer.
+.TP
+.BR Tab ", arrows, " j ", " k
+Move between the tunnels and the peers, and within them.
+.TP
+.BR x ", " X
+Suspend or resume the selected peer, or tunnel;
+.B X
+the selected peer's whole tunnel.
+.TP
+.BR a ", " e ", " D
+Add a peer, change the selected one, remove it.
+.TP
+.BR u ", " R
+Take the selected tunnel down or bring it up; restart it.
+.TP
+.BR g ", " s ", " / ", " p ", " r
+Ping the peers that are up; change the order; filter; pause; clear the
+session counters.
+.TP
+.BR F2 ", " w
+Save the screen to a text file in
+.BR \-\-save\-dir .
+.TP
+.B q
+Quit.
+.PP
+Every change asks first.
+.SH FILES
+.TP
+.IB /etc/wireguard/ tunnel .conf
+The tunnel, as
+.BR wg\-quick (8)
+reads it.
+.B "# Name ="
+in a
+.B [Peer]
+section names the peer;
+.BR "# Expires =" ,
+.BR "# Quota =" ,
+.B "# Limit ="
+and
+.B "# Resume ="
+hold what the commands above set; a suspended peer is its block with
+.B #suspended#
+before every line.
+.TP
+.IB tunnel .conf.bak
+The file as it was before the last change.
+.TP
+.I /etc/wireguard/.wgtraf\-usage.json
+What each peer has used, and when it last connected.
+.TP
+.I /etc/wireguard/.wgtraf.lock
+Held while a file is changed.
+.SH EXIT STATUS
+0 on success, 1 on an error or when
+.B check
+or
+.B doctor
+found something to fix, 2 for a command line that was not understood.
+.SH EXAMPLES
+.nf
+wgtraf add wg0 \-\-address 10.8.0.1/24 \-\-endpoint vpn.example.com \-\-nat \-\-up \-\-boot
+wgtraf peer add wg0 alice\-laptop \-\-quota 50G \-\-limit 20M/5M
+wgtraf suspend wg0 alice\-laptop \-\-for 2h
+wgtraf doctor wg0 alice\-laptop
+wgtraf \-\-host osaka,toronto \-\-page traffic
+wgtraf watch \-\-syslog \-\-alert\-rate 50M:30
+.fi
+.SH SEE ALSO
+.BR wg (8),
+.BR wg\-quick (8),
+.BR tc (8),
+.BR ssh (1)
+.SH AUTHOR
+Kevin Bauer <kevin@bauer.jp>

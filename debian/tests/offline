@@ -1,0 +1,4 @@
+#!/bin/sh
+# The whole offline suite, against the source tree.
+set -e
+python3 -I tests/wgtraf-test.py

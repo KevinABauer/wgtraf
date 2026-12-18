@@ -183,6 +183,39 @@ every host, which also keeps the two ends agreeing about the format.
   raise in the middle of drawing.
 - `due()` is only run for the local machine: each host does its own timed
   work from its own timer or `watch`.
+- Ping is done where the tunnel is: `feed --ping` runs a monitor and a
+  prober of its own and sends how each peer answered (`FarHealth` on the
+  receiving side). Toggling `g` restarts the feeds with or without it.
+
+## NAT
+
+`--nat` writes three lines into `[Interface]`, each ending in the comment
+`# wgtraf nat`, which is how they are found again: forwarding switched on by
+`sysctl`, one `nft` command that makes a table named after the tunnel
+(`wgtraf_NAME`, with anything nftables would not take in a name turned into
+`_`), and its removal on the way down. A table of its own means taking NAT
+away is deleting one table, and nothing of the host's own firewall is read
+or touched. The table is flushed before it is filled, so a tunnel that was
+not taken down cleanly does not end up masquerading twice. `nft` is checked
+for when `--nat` is asked for, because wg-quick tears a tunnel down again if
+a `PostUp` fails.
+
+## New keys
+
+`peer rekey` is `peer add` for a peer that exists: same addresses, same
+preshared key, new key pair, configuration shown once. Its usage record is
+moved to the new key, since the count belongs to the peer. `rekey` for the
+tunnel itself is applied to the running tunnel at once, which cuts every
+peer off until it has the new public key; that is what the command is for,
+so it does not ask.
+
+## Stale peers
+
+The kernel forgets a peer's latest handshake when the tunnel restarts, so
+`account()` keeps the latest one it has ever seen (`seen`) and when it first
+knew of the peer (`since`) in the usage file. `stale` reads those. A peer that
+has never connected is only called stale once wgtraf has known of it for the
+whole period.
 
 ## Ping
 

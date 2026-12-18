@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# packaging/test-build.sh: build, lint and install-test the RPM, Debian and Arch
+# packages in throwaway containers.
+#
+#   git archive --format=tar.gz --prefix=wgtraf-X.Y.Z/ -o /tmp/wgtraf-X.Y.Z.tar.gz HEAD
+#   packaging/test-build.sh /tmp/wgtraf-X.Y.Z.tar.gz [fedora|debian|arch ...]
+#
+# Needs podman (or docker as PODMAN=docker). Every container is removed
+# afterwards, memory is capped so a build cannot starve the host, and the
+# inputs are mounted read-only. Each build runs the test suite, and each
+# installed package replays the demo recording as a smoke test. Built packages
+# and lint output land in ./packaging-out/.
+set -uo pipefail
+HERE=$(cd "$(dirname "$0")" && pwd)
+TARBALL=$(readlink -f "${1:?usage: test-build.sh wgtraf-X.Y.Z.tar.gz [distro...]}")
+shift
+DISTROS=("${@:-fedora debian arch}")
+read -ra DISTROS <<<"${DISTROS[*]}"
+PODMAN=${PODMAN:-podman}
+VERSION=$(basename "$TARBALL" .tar.gz); VERSION=${VERSION#wgtraf-}
+W=$(mktemp -d)          # mode 0700: nobody else can swap inputs or outputs
+OUT=$PWD/packaging-out
+mkdir -p "$OUT" "$W/in" "$W/out"
+cp -r "$HERE" "$W/in/packaging"
+cp -r "$HERE/../debian" "$W/in/debian"
+cp "$TARBALL" "$W/in/"
+trap 'rm -rf "$W"' EXIT
+
+# What every installed package must do: say its version, have its man page and
+# units, and replay the demo recording made by the tarball's own generator.
+SMOKE='
+set -e
+wgtraf --version
+printf "first line: "; head -1 "$(command -v wgtraf)"
+ls /usr/share/man/man1/wgtraf.1* /usr/lib/systemd/system/wgtraf-due.timer
+grep -H ExecStart /usr/lib/systemd/system/wgtraf-due.service
+tar -xzf /w/wgtraf-*.tar.gz -C /tmp
+python3 /tmp/wgtraf-*/tests/make-demo.py /tmp/demo >/dev/null
+n=$(wgtraf --dir /tmp/demo/wireguard --replay /tmp/demo/replay.txt --dump | wc -l)
+echo "demo replay: $n events"
+[ "$n" -ge 4 ]
+'
+
+run() { # IMAGE SCRIPT
+  "$PODMAN" run --rm --memory=600m --memory-swap=2g -e V="$VERSION" -e SMOKE="$SMOKE" \
+    -v "$W/in":/w:ro,Z -v "$W/out":/out:Z "$1" bash -c "$2"
+}
+
+build_fedora() {
+  run registry.fedoraproject.org/fedora:latest '
+set -e
+dnf -y -q install rpm-build rpmlint make python3 systemd-rpm-macros procps-ng >/dev/null
+mkdir -p ~/rpmbuild/SOURCES && cp /w/wgtraf-$V.tar.gz ~/rpmbuild/SOURCES/
+rpmbuild -ba /w/packaging/rpm/wgtraf.spec > /out/rpm-build.log 2>&1 || { tail -30 /out/rpm-build.log; exit 1; }
+grep -E "passed, [0-9]+ failed" /out/rpm-build.log | tail -1
+cp ~/rpmbuild/RPMS/noarch/*.rpm ~/rpmbuild/SRPMS/*.rpm /out/
+echo "--- rpmlint"; rpmlint /w/packaging/rpm/wgtraf.spec ~/rpmbuild/RPMS/noarch/*.rpm 2>&1 | tee /out/rpm-lint.txt | tail -12 || true
+echo "--- files"; rpm -qlp ~/rpmbuild/RPMS/noarch/*.rpm
+dnf -y -q install ~/rpmbuild/RPMS/noarch/*.rpm >/dev/null
+bash -c "$SMOKE"'
+}
+
+build_debian() {
+  run docker.io/library/debian:stable '
+set -e
+export DEBIAN_FRONTEND=noninteractive
+apt-get -qq update >/dev/null && apt-get -qq -y install build-essential debhelper dh-python python3 lintian >/dev/null 2>&1
+mkdir /b && tar -xzf /w/wgtraf-$V.tar.gz -C /b && cp -r /w/debian /b/wgtraf-$V/
+cd /b/wgtraf-$V
+dpkg-buildpackage -us -uc -b > /out/deb-build.log 2>&1 || { tail -30 /out/deb-build.log; exit 1; }
+grep -E "passed, [0-9]+ failed" /out/deb-build.log | tail -1
+cp ../*.deb /out/
+echo "--- lintian"; lintian ../*.deb 2>&1 | tee /out/deb-lint.txt | tail -12 || true
+echo "--- files"; dpkg -c ../*.deb | awk "{print \$6}" | grep -v "/$"
+apt-get -qq -y install ../*.deb >/dev/null 2>&1
+bash -c "$SMOKE"'
+}
+
+build_arch() {
+  run docker.io/library/archlinux:latest '
+set -e
+pacman -Syu --noconfirm --needed base-devel namcap python >/dev/null 2>&1 ||
+  pacman --disable-sandbox -Syu --noconfirm --needed base-devel namcap python >/dev/null
+useradd -m b && mkdir /home/b/p
+cp /w/packaging/arch/PKGBUILD /w/wgtraf-$V.tar.gz /home/b/p/ && chown -R b /home/b/p
+cd /home/b/p
+su b -c "makepkg -f --noconfirm --nodeps" > /out/arch-build.log 2>&1 || { tail -30 /out/arch-build.log; exit 1; }
+grep -E "passed, [0-9]+ failed" /out/arch-build.log | tail -1
+cp *.pkg.tar.zst /out/
+echo "--- namcap"; { namcap PKGBUILD; namcap *.pkg.tar.zst; } 2>&1 | tee /out/arch-lint.txt | tail -12
+echo "--- files"; pacman -Qlp *.pkg.tar.zst | awk "{print \$2}" | grep -v "/$"
+pacman -Udd --noconfirm *.pkg.tar.zst >/dev/null
+bash -c "$SMOKE"'
+}
+
+status=0
+for d in "${DISTROS[@]}"; do
+  echo "=== $d"
+  if "build_$d"; then echo "=== $d: ok"; else echo "=== $d: FAILED"; status=1; fi
+done
+cp -r "$W/out/." "$OUT/" 2>/dev/null
+exit $status

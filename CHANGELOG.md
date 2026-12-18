@@ -6,6 +6,33 @@ All notable changes to wgtraf. The format follows
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-18
+
+### Added
+- **Ping across hosts:** with `--host`, `--ping` and `g` have each host ping
+  its own peers and report; `loss` and `reply` events come through too.
+- **`add --nat`** and **`set --nat on|off`:** let a tunnel's peers out to the
+  Internet through the host (forwarding, and an nftables table of the
+  tunnel's own, put in place by `PostUp` and removed by `PostDown`).
+- **`peer rekey`** gives one peer a new key pair and prints its new
+  configuration (`e` then `k` in the display); **`rekey`** gives the tunnel
+  itself a new key and names the peers to tell.
+- **`wgtraf stale`** lists peers that have not connected for `--days`
+  (default 90), or never; `--suspend` suspends them. The latest handshake of
+  every peer is now remembered across tunnel restarts.
+- A man page, `wgtraf(1)`; `make install` installs it, `make install-units`
+  the systemd units, `make dist` the release files.
+- Package descriptions for RPM, Debian and Arch, and
+  `packaging/test-build.sh` to build and test them in containers.
+
+### Security
+- A counter in a dump made of digits other than 0 to 9 (which Python calls
+  digits but cannot convert) no longer raises.
+
+### Not yet verified
+- The packages have not been built. The `nft` commands of `--nat` have not
+  been run on a real system.
+
 ## [0.7.2] - 2026-12-17
 
 ### Security

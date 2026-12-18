@@ -729,6 +729,88 @@ rc, out, err = wg("peer", "remove", "wg0", "capped")
 check("peer remove: the last limited peer takes the PostUp line with it", (0, False), (rc, "PostUp" in read(path)))
 sysm.take()
 
+# ------------------------------------------- NAT, new keys, stale peers
+
+rc, out, err = wg("add", "wgn", "--address", "10.6.0.1/24,fd06::1/64", "--nat")
+npath = os.path.join(D, "wgn.conf")
+ntext = read(npath)
+marked = [x for x in ntext.splitlines() if x.endswith("# wgtraf nat")]
+check("add --nat: forwarding for both families, a table of the tunnel's own that masquerades, and its removal",
+      (0, 3, True, True, True),
+      (rc, len(marked), marked[0].startswith("PostUp = sysctl -q -w net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1"),
+       "add chain inet wgtraf_wgn post { type nat hook postrouting priority 100; }; add rule inet wgtraf_wgn post "
+       'iifname "%i" oifname != "%i" masquerade' in marked[1],
+       marked[2].startswith("PostDown = nft delete table inet wgtraf_wgn")))
+check("add --nat: those lines are wg-quick's alone, and the file still reads back the same",
+      (False, ntext), ("PostUp" in wt.Conf.parse(ntext).stripped(), wt.Conf.parse(ntext).text()))
+rc, out, err = wg("set", "wgn", "--nat", "off")
+check("set --nat off: they go", (0, False), (rc, "wgtraf nat" in read(npath)))
+wg("set", "wgn", "--nat", "on")
+rc, out, err = wg("set", "wgn", "--nat", "on")
+check("set --nat on: they come back, once", (3, "wgn: nothing to change"), (read(npath).count("# wgtraf nat"), out))
+rc, out, err = wg("add", "w-n.1", "--address", "10.7.0.1/24", "--nat")
+check("add --nat: the table's name is made of what nftables allows", True,
+      "add table inet wgtraf_w_n_1;" in read(os.path.join(D, "w-n.1.conf")))
+real_which = wt.shutil.which
+wt.shutil.which = lambda name: None
+rc, out, err = wg("add", "wgm", "--address", "10.7.1.1/24", "--nat")
+wt.shutil.which = real_which
+check("add --nat: refused where there is no nft", (1, True, False),
+      (rc, "needs nftables" in err, os.path.exists(os.path.join(D, "wgm.conf"))))
+wg("remove", "wgn", "--purge")
+wg("remove", "w-n.1", "--purge")
+
+running(alice=(5 * MB, 5 * MB))
+wg("due")
+was = wt.Conf.parse(read(path)).find_peer("alice").get("PublicKey")
+count_before = used()
+sysm.take()
+rc, out, err = wg("peer", "rekey", "wg0", "alice")
+now_key = wt.Conf.parse(read(path)).find_peer("alice").get("PublicKey")
+given = wt.Conf.parse(out[out.index("[Interface]"):])
+check("peer rekey: a new key pair, the same addresses, and the configuration to hand over",
+      (0, True, now_key, ["10.0.0.2/32", "fd00::2/128"], True),
+      (rc, now_key != was, wt.public_of(given.interface.get("PrivateKey")), given.interface.values("Address"),
+       sysm.take()[0].startswith("wg syncconf wg0 ")))
+check("peer rekey: what the peer has used stays with it", (count_before, False),
+      (used(), "wg0/" + was in wt.load_usage(D)))
+rc, out, err = wg("rekey", "wg0")
+SERVER_PUB = wt.public_of(wt.Conf.parse(read(path)).interface.get("PrivateKey"))
+check("rekey: the tunnel's own key is new, and the peers to tell are named",
+      (0, True, True, True), (rc, SERVER_PUB in out.splitlines(), SERVER_PUB != given.peers[0].get("PublicKey"),
+                              "peers to update: alice, bob, branch" in out))
+def long_ago(who, what, days):
+    """Rewrite what wgtraf remembers of a peer, as if that many days had passed."""
+    data = wt.load_usage(D)
+    data["wg0/" + wt.Conf.parse(read(path)).find_peer(who).get("PublicKey")][what] = int(time.time()) - days * 86400
+    write(os.path.join(D, ".wgtraf-usage.json"), json.dumps(data))
+
+
+running(_hs=int(time.time()) - 100 * 86400, alice=(1, 2))
+wg("due")
+check("stale: the latest handshake ever seen is remembered, not just the tunnel's present one", True,
+      time.time() - wt.load_usage(D)["wg0/" + now_key]["seen"] < 3600)
+long_ago("alice", "seen", 100)
+rc, out, err = wg("stale", "wg0")
+check("stale: a peer whose last handshake is older than 90 days", (0, True, False),
+      (rc, any(x.split()[:2] == ["wg0", "alice"] and x.split()[-1] in ("99", "100") for x in out.splitlines()),
+       "bob" in out))
+rc, out, err = wg("stale", "wg0", "--days", "200")
+check("stale --days: none that long", (0, True), (rc, out.startswith("No peer has been away for 200 days")))
+long_ago("bob", "since", 95)
+rc, out, err = wg("stale", "--json")
+check("stale: a peer that has never connected counts from when wgtraf first knew of it",
+      [("alice", True), ("bob", False)], [(r["peer"], bool(r["last_handshake"])) for r in json.loads(out)])
+running(bob=(1, 2))
+rc, out, err = wg("stale", "wg0", "--suspend")
+c = wt.Conf.parse(read(path))
+check("stale --suspend: suspends the ones that have not been seen, not the one that is connected now",
+      (0, True, False, True), (rc, c.find_peer("alice").suspended, c.find_peer("bob").suspended,
+                               "alice on wg0 has not connected for 90 days, so suspended" in out))
+wg("resume", "wg0", "alice")
+running()
+sysm.take()
+
 # ---------------------------------------------------------- ping, doctor
 
 check("format: milliseconds", ["0.4ms", "12ms", "250ms", "1.5s"], [wt.fmt_ms(x) for x in (0.0004, 0.012, 0.25, 1.5)])
@@ -798,12 +880,12 @@ def refuse(version):
 pr = wt.Prober(opener=refuse)
 check("ping: not allowed to ping is said once, not fatal", ([], "ping: Operation not permitted"),
       (pr.tick(WHO), pr.error))
-if os.name == "posix" and os.geteuid() == 0:
-    times = wt.ping("127.0.0.1", 2, 0.2)
+times = wt.ping("127.0.0.1", 2, 0.2) if os.name == "posix" and os.geteuid() == 0 else None
+if times is not None:
     check("ping: this host answers on its own loopback, for real", (2, True),
           (len(times), all(0 <= t < 0.5 for t in times)))
 else:
-    print("skip  a real ping: needs root on a Unix")
+    print("skip  a real ping: needs root on a Unix, and the right to open a raw socket")
 
 REAL_PING = wt.ping
 answers = [[0.012, 0.015]]
@@ -1239,6 +1321,36 @@ odd = wt.feed_sample('{"dump": "x", "time": 1e999, "usage": {"a": {"used": 1e999
                      '"c": {"used": %d}, "d": {"used": 7.5}}}' % 10 ** 400)
 check("feed: numbers that are not finite, negative or absurd are not taken", (None, {"d": {"used": 7.5}}),
       (odd["time"], odd["usage"]))
+odd = wt.parse_dump(frame(iface(), peer(PA, "(none)", "10.8.0.2/32", "\u00b2\u00b3", "\u0663", "12")))
+check("dump: digits that are not 0 to 9 are not numbers", (0, 0, 12),
+      (odd["wg0"]["peers"][0]["handshake"], odd["wg0"]["peers"][0]["rx"], odd["wg0"]["peers"][0]["tx"]))
+said = wt.feed_sample(json.dumps({"dump": "x", "ping": {
+    "wg0/K": {"rtt": 0.012, "avg": 0.013, "loss": 5, "count": 20, "misses": 0, "ever": True, "lost": False},
+    "wg0/L": {"rtt": "fast", "avg": -1, "loss": 500, "count": 10 ** 30, "lost": "yes"}, "wg0/M": 7}}))["ping"]
+check("feed: how peers answer ping there is taken with the same care",
+      (["wg0/K", "wg0/L"], "12ms", (None, None, None, 0, False)),
+      (sorted(said), wt.fmt_ping(said["wg0/K"]),
+       (said["wg0/L"].rtt, said["wg0/L"].avg, said["wg0/L"].loss, said["wg0/L"].count, said["wg0/L"].lost)))
+monf = wt.Monitor()
+answer = {"rtt": 0.012, "avg": 0.012, "loss": 0, "count": 3, "misses": 0, "ever": True, "lost": False}
+for i, lost in enumerate((False, False, True, True, False)):
+    od, oc = far("osaka", 1000 * i, 5000 + i - 3)
+    monf.update(od, oc, 2000 + i, None, {"osaka:wg0": 5000.0 + i},
+                {"osaka:wg0/" + PA: wt.FarHealth(dict(answer, lost=lost, rtt=None if lost else 0.012))})
+fp = monf.tunnels["osaka:wg0"].peers[PA]
+check("hosts: a peer's ping, measured on its own host, is shown here, and its loss and return are events",
+      ("12ms", ["loss", "reply"], True),
+      (wt.fmt_ping(fp.health), [e[3] for e in monf.events if e[3] in ("loss", "reply")],
+       "Ping              12ms now, 12ms on average, 0% of the last 3 lost" in "".join(wt.detail_lines(fp, 5004, 78, 22))))
+REAL_PROBER = wt.Prober
+wt.Prober = lambda *a, **k: REAL_PROBER(opener=lambda v: (Sock(), True))
+sysm.dump = frame(iface(), peer(PA, "198.51.100.7:40000", "10.8.0.2/32", int(time.time()), 1, 2))
+rc, out, err = wg("feed", "--count", "2", "--interval", "0.2", "--ping", "--dir", M)
+wt.Prober = REAL_PROBER
+sysm.dump = ""
+check("feed --ping: says how each peer that is up answers", (0, True, ["wg0/" + PA]),
+      (rc, json.loads(out.splitlines()[0])["ping"]["wg0/" + PA]["rtt"] is None,
+       sorted(json.loads(out.splitlines()[1])["ping"])))
 huge = wt.parse_dump(frame(iface(port="9" * 400), peer(PA, "(none)", "10.8.0.2/32", "-5", "9" * 400, "1e9")))
 check("dump: a counter that is not a whole number of sane size counts as nothing", (0, 0, 0, 0),
       (huge["wg0"]["port"], huge["wg0"]["peers"][0]["handshake"], huge["wg0"]["peers"][0]["rx"],
@@ -1446,8 +1558,11 @@ if have_screen:
     s = screen(["--keys", "a\x1b"])
     check("display: Esc leaves a question unanswered", " Nothing changed", s.rstrip("\n").split("\n")[-1])
     s = screen(["--keys", "e"])
-    check("display: e offers what can be changed", " Change alice: n name, l rate limit, q quota, e expiry",
-          s.rstrip("\n").split("\n")[-1])
+    check("display: e offers what can be changed",
+          " Change alice: n name, l rate limit, q quota, e expiry, k new key", s.rstrip("\n").split("\n")[-1])
+    s = screen(["--keys", "ek"])
+    check("display: e then k asks before giving a peer a new key", True,
+          s.rstrip("\n").split("\n")[-1].startswith(" Give alice a new key? Its present configuration stops"))
     s = screen(["--keys", "jD"])
     check("display: j moves down; D asks before removing", " Remove bob from wg0 for good? y/n",
           s.rstrip("\n").split("\n")[-1])
@@ -1569,6 +1684,13 @@ if have_screen:
     al9 = lconf().find_peer("alice-laptop")
     check("display, live: e then q, e, n set a quota, an expiry and a new name",
           ("5G/day", True, "2M/2M"), (al9.cget("Quota"), bool(al9.cget("Expires")), al9.cget("Limit")))
+    old_key = lconf().find_peer("alice-laptop").get("PublicKey")
+    s = screen(["--keys", "eky"], 100, 30, live=True)
+    shown = [x for x in s.split("\n") if x.startswith("│PrivateKey = ")]
+    check("display, live: e, k, y gives the peer a new key and shows its new configuration",
+          (True, True, True),
+          ("─ New key for alice-laptop ─" in s, lconf().find_peer("alice-laptop").get("PublicKey") != old_key,
+           bool(shown) and wt.public_of(shown[0].split()[2].rstrip("│")) == lconf().find_peer("alice-laptop").get("PublicKey")))
     s = screen(["--keys", "elnonsense\n"], live=True)
     check("display, live: a value wgtraf refuses changes nothing", (True, "2M/2M"),
           ("is not a rate" in s.rstrip("\n").split("\n")[-1], lconf().find_peer("alice-laptop").cget("Limit")))
@@ -1642,6 +1764,16 @@ WG_FAKE="$HOSTS/$host" WGTRAF_DIR="$HOSTS/$host/wireguard" exec sh -c "$*"
     rc, out, err = far_run("status", "--host", "osaka,evil", "--seconds", "0")
     check("hosts: escape sequences in what a host says do not reach the terminal",
           (True, False, False), ("evil: [2J[31mowned" in err, "\x1b" in err + out, "\x07" in err + out))
+    if times is not None:
+        rc, out, err = far_run("status", "--host", "osaka", "--ping", "--seconds", "2.5", "--json")
+        pings = [p["ping"] for p in json.loads(out)["tunnels"][0]["peers"]] if rc == 0 else []
+        check("hosts: --ping has each host ping its own peers (here on the loopback) and report",
+              (0, True), (rc, bool(pings) and all(isinstance(x, float) and 0 <= x < 1 for x in pings)))
+        s = screen(["--host", "osaka,toronto", "--remote-wgtraf", REMOTE, "--keys", "g", "--keys-after", "2",
+                    "--snapshot-after", "7"], 100, 30, live=True)
+        row = [x for x in s.split("\n") if x.startswith("│osaka:wgt9") and " alice " in x]
+        check("display, hosts: g has the hosts ping, and the Ping column fills in", (True, True),
+              ("Ping" in s, bool(row) and "ms" in row[0]))
     rc, out, err = far_run("top", "--host", "local,toronto", "--seconds", "0.5", "--sort", "total")
     check("hosts: 'local' in the list is this machine", (0, True, True),
           (rc, "local:wgt9" in out, "toronto:wgt9" in out))

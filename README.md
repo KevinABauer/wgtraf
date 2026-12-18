@@ -13,7 +13,7 @@ Python 3 standard library only.
   tunnel.
 
 ```
- wgtraf 0.7.2  WireGuard tunnels                                                   replay  10:14:50
+ wgtraf 0.8.0  WireGuard tunnels                                                   replay  10:14:50
 ┌─ Overall flow ───────────────────────────────────────────────────────────────────────────────────┐
 │Rx now               31.9 Mb/s   Rx history, full scale 44.2 Mb/s                                 │
 │Tx now               14.0 Mb/s      ## ###   ##       #     # #   #  #  #     ####      #    #  # │
@@ -58,18 +58,29 @@ More screens: [monitor](docs/screenshots/monitor.txt),
 ## Install
 
 ```sh
-sudo make install          # /usr/local/bin/wgtraf
+sudo make install                 # /usr/local/bin/wgtraf and its man page
+sudo make install-units           # the systemd units of contrib/, not enabled
+sudo systemctl enable --now wgtraf-due.timer    # expiry, quotas, timed suspensions
 ```
 
-or copy the single file `wgtraf` anywhere on the path.
+or copy the single file `wgtraf` anywhere on the path. `man wgtraf` has
+everything on one page. Package descriptions for RPM, Debian and Arch are in
+[packaging/](packaging/README.md).
 
 ## A tunnel in three commands
 
 ```sh
-wgtraf add wg0 --address 10.8.0.1/24 --endpoint vpn.example.com --up --boot
+wgtraf add wg0 --address 10.8.0.1/24 --endpoint vpn.example.com --nat --up --boot
 wgtraf peer add wg0 alice-laptop          # prints the configuration to give to alice
 wgtraf                                    # watch it
 ```
+
+`--nat` lets the peers out to the Internet through this host: the tunnel's
+file gets `PostUp` lines that switch forwarding on and add an nftables table
+of the tunnel's own that masquerades what comes in from the tunnel, and a
+`PostDown` line that removes it. Leave it out for a tunnel that only joins
+networks. (`wgtraf set wg0 --nat on|off` changes it later; the UDP port still
+has to be open in the host's own firewall.)
 
 `peer add` picks the next free address in the tunnel's network, makes the
 peer's key pair, adds the peer to the running tunnel, and prints the peer's
@@ -100,7 +111,9 @@ when the peer is removed or suspended, as wg-quick would do at start.
 | `wgtraf apply TUNNEL` | Bring a running tunnel in line with its file, without a restart. |
 | `wgtraf add TUNNEL --address A/P` | A new tunnel with a new key. `--port`, `--client`, `--endpoint`, `--dns`, `--mtu`, `--up`, `--boot`. |
 | `wgtraf import TUNNEL FILE` | Install a configuration you were given as a tunnel. |
-| `wgtraf set TUNNEL ...` | Change address, port, MTU, DNS. `none` clears a setting. |
+| `wgtraf set TUNNEL ...` | Change address, port, MTU, DNS, NAT. `none` clears a setting. |
+| `wgtraf rekey TUNNEL` | A new key for the tunnel itself; prints the public key every peer must then be given. |
+| `wgtraf stale [TUNNEL]` | Peers that have not connected for `--days` (default 90), or never. `--suspend` suspends them. |
 | `wgtraf remove TUNNEL` | Take it down and set its file aside as `TUNNEL.conf.removed-DATE`. `--purge` deletes it. |
 | `wgtraf up\|down\|restart TUNNEL` | Now. |
 | `wgtraf enable\|disable TUNNEL` | At boot (systemd's `wg-quick@`). |
@@ -110,6 +123,7 @@ when the peer is removed or suspended, as wg-quick would do at start.
 | `wgtraf usage [TUNNEL]` | What each peer has used this period, against its quota. `--reset PEER`, `--json`. |
 | `wgtraf limits TUNNEL` | Put the tunnel's rate limits in place again. `--show` prints the kernel's counters. |
 | `wgtraf peer add\|remove\|set\|list TUNNEL ...` | The peers of a tunnel. |
+| `wgtraf peer rekey TUNNEL PEER` | A new key pair for one peer, and its new configuration; the old one stops working. |
 
 Every command takes `--dir DIR` (default `/etc/wireguard`, or `$WGTRAF_DIR`)
 and `-n`/`--dry-run`, which shows the commands and the change to the file
@@ -129,7 +143,7 @@ A peer is named by its name, its public key, or the start of its public key.
 | `x` | Suspend or resume what is under the cursor: a peer, or a tunnel when the cursor is on the tunnels |
 | `X` | Suspend or resume the whole tunnel of the selected peer |
 | `a` | Add a peer to the selected tunnel: asks its name, then shows its configuration once |
-| `e` | Change the selected peer: `n` name, `l` rate limit, `q` quota, `e` expiry |
+| `e` | Change the selected peer: `n` name, `l` rate limit, `q` quota, `e` expiry, `k` a new key |
 | `D` | Remove the selected peer |
 | `u` | Take the selected tunnel down, or bring it up |
 | `R` | Restart the selected tunnel |
@@ -197,8 +211,8 @@ all of them together.
 
 Each host keeps doing its own timed work (`wgtraf due` from its timer or its
 own `watch`): expiry, quotas and timed suspensions are not driven from the
-screen you happen to have open. `--ping` and `g` work on this machine's own
-tunnels only.
+screen you happen to have open. With `--ping` or `g`, each host pings its own
+peers and reports how they answer.
 
 ## When something does not work
 
