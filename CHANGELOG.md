@@ -6,6 +6,115 @@ All notable changes to wgtraf. The format follows
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-19
+
+A review of the whole program before its first public release: five
+independent readings of the code, each finding checked against the running
+program, and the tests' coverage measured. What follows is what they found.
+
+### Fixed: a running tunnel
+- **A change applied to a running tunnel reset what its file does not say.**
+  `wg syncconf` sets the listening port, the firewall mark and the private
+  key from the file even where the file has none: to nothing. A tunnel that
+  routes everything has its mark from wg-quick, not from its file, so adding
+  or suspending a peer on it (or an expiry, by itself) cut it off until it
+  was restarted; a tunnel with no `ListenPort` got a new port. What the
+  running tunnel has is now carried over.
+- `resume TUNNEL`: if the tunnel would not come up, the file no longer said
+  it was suspended and a timed resume was not tried again. `suspend TUNNEL`
+  likewise marks the file only once the tunnel is down.
+- A file that names a routing table (`Table = 1234`) has its routes put in
+  that table, not in the main one.
+- Rate limits: with overlapping networks (a peer that routes everything
+  beside ordinary peers) a packet could be counted against the wrong peer's
+  limit. Filters are now asked longest prefix first, and a peer without a
+  limit inside a limited network is let through.
+
+### Fixed: files
+- **An imported file could hide a command.** A line marked `#suspended#`
+  above a suspended peer was taken for part of that peer and written without
+  its mark when the peer was resumed: a hidden `PostUp` would then run as
+  root, past `import`'s check for such lines. Only comments are taken so.
+- A key written `Private Key = ...` (wg allows the space) was shown in clear
+  by `--dry-run`.
+- A key given twice in a file: the last one counts, as it does for wg.
+- A command that changed nothing could still rewrite a file with Windows
+  line ends, and so overwrite the copy kept for `undo`.
+- Files are flushed to disk before they replace the old one.
+- The next free address is no longer one inside a network routed to another
+  peer.
+- One very long line (from another host, say) could stall the program for
+  minutes.
+
+### Fixed: quotas
+- A peer held to a rate whose rule was changed to `--over suspend` was set
+  free instead of suspended.
+- Where the kernel would not take a rate (no `tc` installed), the file said
+  the peer was held when it was not. `--limit` and `--quota` now say at once
+  when `tc` is missing.
+- A peer within its quota again but expired meanwhile, or with a timed
+  suspension that ran out while it was over its quota, produced an error
+  every minute.
+- A peer suspended for its quota and then suspended by hand is no longer
+  resumed by a new month.
+- A clock that is plainly wrong (a machine just started, before its clock is
+  set) no longer starts every period again and lets everybody go; the units
+  now wait for the clock.
+
+### Fixed: adding and changing peers
+- `peer add` and `peer rekey` checked `-o`, `--client-allowed-ips` and
+  `--client-dns` only after the peer was saved; a mistake there lost the new
+  private key, which exists nowhere else. Everything is checked first, and
+  if the running tunnel refuses the change the configuration is handed over
+  all the same.
+- `peer add --allowed-ips NET` with a generated key left the peer's own
+  address out of its AllowedIPs, so its traffic was dropped.
+- An empty peer name matched a peer that has no name: `peer remove wg0 ""`
+  removed it.
+- `link` waited a minute and failed when one end was this machine under its
+  own name. Ctrl-C half way now removes what was made, and the message says
+  what was in fact removed.
+- `usage --json` and `stale --json` print JSON alone on stdout.
+
+### Fixed: the display
+- **A confirmation could be answered before it was seen**: keys typed ahead
+  or pasted (`Dy`) removed a peer. A question is now answered only by a key
+  pressed after it has been on the screen for a moment, and not at all on a
+  screen too small to show it.
+- A new peer's configuration, shown once, is no longer closed by Enter (the
+  key that made it, pressed twice): Esc or q.
+- The detail page stays on the peer it was opened on.
+- At a prompt, what is typed is always in sight.
+- Saving a configuration never fails because a file of that name exists.
+- Starting with `--theme` or `--private` and then changing another option no
+  longer saved those as well.
+- The display starts under a locale the machine does not have, ends cleanly
+  on SIGTERM and SIGHUP, says so when it has no terminal, and does not stop
+  watching when the tunnels' directory cannot be written or another wgtraf
+  holds its lock.
+
+### Fixed: watching
+- With `--host`, every tunnel of another host was reported as coming up at
+  each start; a host that went silent kept its last figures for ever, with
+  nothing said. A silent host is now marked `no news`, said once, left out
+  of the metrics, and its connection made anew.
+- A tunnel restarted between two looks produced an event of no known kind,
+  which no notification passed on; a peer that reconnected and left again
+  during a gap was reported as rekeyed.
+- `--on-event` with a command that cannot be run is refused at the start,
+  and a command that fails later is said.
+- A key pressed just after a sample showed every rate as nothing.
+- `monitor --dump` and `top --json` take `--private`.
+- `--dry-run` with `--host` was a real run on the other host.
+
+### Changed
+- Options are no longer accepted by their first letters (`--s` for
+  `--suspend`).
+- The default SSH command adds `ServerAliveInterval`, so that a dead
+  connection is noticed.
+- A fault inside wgtraf is one line and exit status 2; `WGTRAF_DEBUG=1`
+  shows where.
+
 ## [0.16.1] - 2026-12-18
 
 ### Fixed

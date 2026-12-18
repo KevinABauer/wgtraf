@@ -76,8 +76,8 @@ try:
 except ImportError:          # not a Unix: no locking, and no tunnels to manage either
     fcntl = None
 
-VERSION = "0.16.1"
-RELEASED = "2026-12-18"
+VERSION = "0.17.0"
+RELEASED = "2026-12-19"
 
 DEFAULT_DIR = "/etc/wireguard"
 ALIVE = 180               # seconds after a handshake during which a peer counts as up
@@ -97,15 +97,15 @@ KEYISH_RE = re.compile(r"^[A-Za-z0-9+/=]{1,88}\Z")
 # surrogates (which cannot be written out): none of them belongs in a name or on a terminal.
 CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff\ud800-\udfff]")
 SSH_HOST_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.@:\[\]-]*\Z")
-HOST_RE = re.compile(r"^(?:\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9._-]+)(?::(\d{1,5}))?\Z")
+HOST_RE = re.compile(r"^(?:\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9._-]+)(?::([0-9]{1,5}))?\Z")
 HEADER = re.compile(r"^\[(interface|peer)\]\Z", re.I)
 # wg takes the spaces out of a line before it reads it, so 'Public Key = x' is a key to it: to us too.
-KV = re.compile(r"^([A-Za-z][A-Za-z \t]*?)\s*=\s*(.*?)\s*\Z")
+KEY_NAME = re.compile(r"^[A-Za-z][A-Za-z \t]*\Z")
 ADDRESS_RE = re.compile(r"^[0-9A-Fa-f:./]+\Z")
 KNOWN_KEYS = {"interface": ("privatekey", "listenport", "fwmark", "address", "dns", "mtu", "table", "preup", "postup",
                             "predown", "postdown", "saveconfig"),
               "peer": ("publickey", "presharedkey", "allowedips", "endpoint", "persistentkeepalive")}
-CKV = re.compile(r"^#\s*([A-Za-z_]+)\s*[=:]\s*(.*?)\s*$")
+CKV = re.compile(r"^#\s*([A-Za-z_]+)\s*[=:](.*)\Z")
 CANON = {k.lower(): k for k in (
     "PrivateKey", "ListenPort", "FwMark", "PublicKey", "PresharedKey", "AllowedIPs", "Endpoint",
     "PersistentKeepalive")}
@@ -176,7 +176,7 @@ OPTIONS = [
 # that turn figures into text, so that every screen and table follows without being told.
 SHOW = {"rates": "bits", "private": False}
 ADDRESS_IN_TEXT = re.compile(
-    r"\[[0-9A-Fa-f:.]+\](?::\d+)?|\b\d{1,3}(?:\.\d{1,3}){3}(?:/\d+)?(?::\d+)?"
+    r"\[[0-9A-Fa-f:.]+(?:%[\w.-]+)?\](?::\d+)?|\b\d{1,3}(?:\.\d{1,3}){3}(?:/\d+)?(?::\d+)?"
     r"|\b[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{0,4}){2,7}(?:/\d+)?")
 KEY_IN_TEXT = re.compile(r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{43}=")
 FEED = None     # a secret for a command run inside this process, in place of its standard input
@@ -379,11 +379,26 @@ def clean(text):
 
 def wlen(text):
     """How many columns a text takes on the screen: two for the wide characters of Chinese, Japanese
-    and Korean, none for the marks that combine with the character before them."""
+    and Korean, none for the marks that combine with the character before them (which is more of
+    them than have a combining class: Thai and Indic vowel signs, variation selectors, the vowels
+    and finals of a Korean syllable written in parts)."""
     if text.isascii():
         return len(text)
-    return sum(0 if unicodedata.combining(ch) else 2 if unicodedata.east_asian_width(ch) in "WF" else 1
-               for ch in text)
+    n = 0
+    for ch in text:
+        if unicodedata.combining(ch) or unicodedata.category(ch) in ("Mn", "Me", "Cf") or "\u1160" <= ch <= "\u11ff":
+            continue
+        n += 2 if unicodedata.east_asian_width(ch) in "WF" else 1
+    return n
+
+
+def kv(text):
+    """'Key = value' as (key, value), or None. One pass, whatever the line: a pattern with two
+    stretches of optional space takes time with the square of a long line's length, and lines come
+    from other hosts too."""
+    left, eq, right = text.partition("=")
+    left = left.strip()
+    return (left, right.strip()) if eq and KEY_NAME.match(left) else None
 
 
 def clip(text, width):
@@ -559,21 +574,23 @@ class Section:
 
     def _keys(self):
         for i, line in enumerate(self.lines):
-            m = KV.match(line.split("#", 1)[0].strip())
+            m = kv(line.split("#", 1)[0])
             if m:
-                yield i, re.sub(r"\s+", "", m.group(1)).lower(), m.group(2)
+                yield i, re.sub(r"\s+", "", m[0]).lower(), m[1]
 
     def _notes(self):
         for i, line in enumerate(self.lines):
             m = CKV.match(line.strip()) if i else None
             if m:
-                yield i, m.group(1).lower(), m.group(2)
+                yield i, m.group(1).lower(), m.group(2).strip()
 
     def get(self, key):
+        """The value of a key that has one. Where a file gives it twice, the last, as wg takes it."""
+        found = None
         for _, k, v in self._keys():
             if k == key.lower():
-                return v
-        return None
+                found = v
+        return found
 
     def values(self, key):
         """Every value of a key that may repeat or hold a comma list (Address, AllowedIPs, DNS)."""
@@ -624,7 +641,7 @@ class Section:
         for line in reversed(self.lead):
             t = clean(line).strip().lstrip("#").strip()
             if t and "=" not in t:
-                return t.split(":", 1)[1].strip() if ":" in t and t.split(":", 1)[1].strip() else t
+                return (t.split(":", 1)[1].strip() if ":" in t and t.split(":", 1)[1].strip() else t)[:64]
         return None
 
 
@@ -654,10 +671,17 @@ class Conf:
             if m:
                 prev, lead = sections[-1], []
                 while len(prev.lines) > (1 if prev.kind else 0) and prev.lines[-1].strip().startswith("#"):
-                    lead.append(prev.lines.pop())
+                    x = prev.lines[-1]
+                    if inner is not None and not prev.suspended and unmark(x) is not None:
+                        # A suspended block's own comment lines above it carry the mark too. But only
+                        # comments: a marked line that would be a setting with the mark off (a PostUp,
+                        # an AllowedIPs) is no part of this block, or resuming it would make it live.
+                        x = unmark(x)
+                        if x.strip() and not x.strip().startswith("#"):
+                            break
+                    lead.append(x)
+                    prev.lines.pop()
                 lead.reverse()
-                if inner is not None:       # a suspended block's own comment lines above it carry the mark too
-                    lead = [x if unmark(x) is None else unmark(x) for x in lead]
                 s = Section(m.group(1).lower(), [probe.strip()], inner is not None)
                 s.lead = lead
                 sections.append(s)
@@ -695,6 +719,9 @@ class Conf:
 
     def find_peer(self, ident):
         """A peer by name, by public key, or by the start of its public key."""
+        ident = (ident or "").strip()
+        if not ident:               # an empty name would be the name of every peer that has none
+            raise Fail("say which peer: its name or its public key ('wgtraf peer list' shows them)")
         peers = self.peers
         hits = [p for p in peers if (p.name or "").lower() == ident.lower() or p.get("PublicKey") == ident]
         if not hits and len(ident) >= 6:
@@ -780,6 +807,11 @@ def check_host(text, need_port=False):
         except ValueError:
             pass
     m = HOST_RE.match(text)
+    if m and text.startswith("["):
+        try:
+            ipaddress.IPv6Address(text[1:text.index("]")])
+        except ValueError:
+            m = None
     if not m or (m.group(1) and not 1 <= int(m.group(1)) <= 65535):
         raise Fail("%r is not HOST or HOST:PORT (IPv6 as [ADDRESS]:PORT)" % text)
     if need_port and not m.group(1):
@@ -787,8 +819,17 @@ def check_host(text, need_port=False):
     return text
 
 
+def host_port(host):
+    """The port in HOST or HOST:PORT, or None. What is neither (a note in a file, edited by hand) is
+    refused, not tripped over."""
+    m = HOST_RE.match(host or "")
+    if not m:
+        raise Fail("%r is not HOST or HOST:PORT" % clean(str(host))[:60])
+    return m.group(1)
+
+
 def with_port(host, port):
-    return host if HOST_RE.match(host).group(1) else "%s:%s" % (host, port)
+    return host if host_port(host) else "%s:%s" % (host, port)
 
 
 def split_list(values):
@@ -843,8 +884,30 @@ def parse_dns(values, what="--dns"):
 
 
 def is_host(net):
-    n = ipaddress.ip_network(net, strict=False)
+    try:
+        n = ipaddress.ip_network(net, strict=False)
+    except ValueError:              # something in a file that is no network at all
+        return False
     return n.prefixlen == n.max_prefixlen
+
+
+def need_tc():
+    if not shutil.which("tc"):
+        raise Fail("holding a peer to a rate needs the tc program, which is not installed (the iproute-tc "
+                   "package on Fedora, RHEL and their kin; iproute2 elsewhere)")
+
+
+@contextlib.contextmanager
+def aside(on):
+    """While a command prints JSON, what is said on the way goes to stderr, not in among it."""
+    global emit
+    shown = emit
+    if on:
+        emit = lambda line: print(line, file=sys.stderr)        # noqa: E731
+    try:
+        yield
+    finally:
+        emit = shown
 
 
 def iface_networks(conf):
@@ -862,27 +925,41 @@ def next_free(conf):
     own = iface_networks(conf)
     if not own:
         raise Fail("this tunnel has no Address to take peer addresses from; give --ip")
-    used = {i.ip for i in own}
+    used, routed = {i.ip for i in own}, []
     for p in conf.peers:
         for a in p.values("AllowedIPs"):
             try:
-                if is_host(a):
-                    used.add(ipaddress.ip_network(a, strict=False).network_address)
+                n = ipaddress.ip_network(a, strict=False)
             except ValueError:
                 continue
+            if n.prefixlen == n.max_prefixlen:
+                used.add(n.network_address)
+            else:
+                routed.append(n)
     out, done = [], set()
     for i in own:
         if i.version in done:
             continue
         done.add(i.version)
-        if i.network.prefixlen >= i.network.max_prefixlen - 1:
-            raise Fail("%s has no room for peers; give --ip" % i.network)
-        for host in i.network.hosts():
-            if host not in used:
-                out.append("%s/%d" % (host, host.max_prefixlen))
+        net = i.network
+        if net.prefixlen >= net.max_prefixlen - 1:
+            raise Fail("%s has no room for peers; give --ip" % net)
+        # A part of the tunnel's network that is routed to a peer as a whole is that peer's.
+        taken = [n for n in routed if n.version == net.version and n != net and n.subnet_of(net)]
+        host = int(net.network_address) + 1
+        last = int(net.broadcast_address) - (1 if net.version == 4 else 0)
+        while host <= last:
+            addr = type(net.network_address)(host)
+            inside = [n for n in taken if addr in n]
+            if inside:
+                host = max(int(n.broadcast_address) for n in inside) + 1     # past it in one step
+            elif addr in used:
+                host += 1
+            else:
+                out.append("%s/%d" % (addr, addr.max_prefixlen))
                 break
         else:
-            raise Fail("%s is full; give --ip" % i.network)
+            raise Fail("%s is full; give --ip" % net)
     return out
 
 
@@ -955,6 +1032,8 @@ def write_private(path, text):
     try:
         with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape", newline="\n") as f:
             f.write(text)
+            f.flush()
+            os.fsync(f.fileno())        # or a power cut just after could leave the name on an empty file
         os.replace(tmp, path)
     except BaseException:
         try:
@@ -967,19 +1046,31 @@ def write_private(path, text):
 _LOCKS = {}
 
 
+# How another host is reached. ServerAlive: a connection that has died is noticed in under a minute.
+SSH_DEFAULT = "ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3"
+
+
+class Busy(Fail):
+    """The directory's lock is held by another wgtraf, and this one was not to wait for it."""
+
+
 class Lock:
     """One wgtraf at a time changes the files of a directory: the commands, the display and the
     timer may all be at it. May be taken again by whoever holds it."""
 
-    def __init__(self, d):
-        self.d = os.path.abspath(d)
+    def __init__(self, d, wait=True):
+        self.d, self.wait = os.path.abspath(d), wait
 
     def __enter__(self):
         count, f = _LOCKS.get(self.d, (0, None))
         if not count and fcntl is not None and not DRY and os.path.isdir(self.d):
             f = os.fdopen(os.open(os.path.join(self.d, ".wgtraf.lock"),
                                   os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600), "w")
-            fcntl.flock(f, fcntl.LOCK_EX)
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX if self.wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:         # wait=False, and another wgtraf is at work in the directory
+                f.close()
+                raise Busy("another wgtraf is changing the tunnels in %s" % self.d)
         _LOCKS[self.d] = (count + 1, f)
         return self
 
@@ -1053,7 +1144,12 @@ def load_all(d):
 def redact(text):
     """A file's text with every key value hidden, for showing a change: also in lines that are
     commented out, where an old key may have been left."""
-    return re.sub(r"(?im)^((?:[#\s]|suspended#)*(?:PrivateKey|PresharedKey)\s*=\s*).*$", r"\1(hidden)", text)
+    return REDACT_RE.sub(r"\1(hidden)", text)
+
+
+# wg takes the spaces out of a line before reading it: 'Private Key = x' holds a key as well.
+REDACT_RE = re.compile(r"(?im)^((?:[#\s]|suspended#)*(?:%s|%s)[ \t]*=[ \t]*).*$"
+                       % (r"[ \t]*".join("PrivateKey"), r"[ \t]*".join("PresharedKey")))
 
 
 FEED_KEYS = {"interface": ("address", "listenport"),
@@ -1082,7 +1178,9 @@ def save(d, iface, conf, keep=True):
     the change retires a secret (a key, a preshared key): then no copy of the old file is left."""
     path, text = conf_path(d, iface), conf.text()
     old = read_text(path) if os.path.exists(path) else None
-    if old == text:
+    if old == text or (old is not None and Conf.parse(old).text() == text):
+        # Nothing changed, or nothing but how the file was laid out (line ends, a last line without
+        # its newline). Writing it would put a copy that differs in nothing over the copy kept for undo.
         return False
     if DRY:
         for line in difflib.unified_diff(redact(old or "").splitlines(), redact(text).splitlines(),
@@ -1112,12 +1210,20 @@ def unit_is(what, d, iface):
     return is_default(d) and run(["systemctl", what, "--quiet", unit(iface)], check=False)[0] == 0
 
 
+def route_table(conf):
+    """The routing table the file names for the tunnel's routes, or None for wg-quick's own choice."""
+    table = (conf.interface.get("Table") or "") if conf and conf.interface else ""
+    return table if table.lower() not in ("", "auto", "off") and re.match(r"^[A-Za-z0-9_.-]{1,32}\Z", table) else None
+
+
 def routes(conf):
-    """The routes wg-quick would add for the peers: AllowedIPs outside the tunnel's own networks."""
+    """The routes wg-quick would add for the peers: AllowedIPs outside the tunnel's own networks, or
+    every one of them where the file names a table for them."""
     it = conf.interface if conf else None
     if it is None or (it.get("Table") or "").lower() == "off":
         return set()
-    own = [i.network for i in iface_networks(conf)]
+    named = route_table(conf)
+    own = [] if named else [i.network for i in iface_networks(conf)]
     out = set()
     for p in conf.peers:
         if p.suspended:
@@ -1127,7 +1233,7 @@ def routes(conf):
                 n = ipaddress.ip_network(a, strict=False)
             except ValueError:
                 continue
-            if n.prefixlen and not any(n.version == o.version and n.subnet_of(o) for o in own):
+            if (named or n.prefixlen) and not any(n.version == o.version and n.subnet_of(o) for o in own):
                 out.add(n)
     return out
 
@@ -1169,20 +1275,39 @@ def shape_cmds(iface, conf):
     if not todo:
         return cmds
     cmds.append(["tc", "qdisc", "add", "dev", iface, "clsact"])
-    pref = 0
+    rows, limited = [], []
     for p, down, up in todo:
         for a in p.values("AllowedIPs"):
             try:
                 net = ipaddress.ip_network(a, strict=False)
             except ValueError:
                 continue
-            pref += 1
-            for hook, match, rate, tag in (("egress", "dst_ip", down, "d"), ("ingress", "src_ip", up, "u")):
-                index = (zlib.crc32(("%s/%s/%s" % (iface, p.get("PublicKey"), tag)).encode()) & 0x7fffffff) or 1
-                cmds.append(["tc", "filter", "add", "dev", iface, hook, "pref", str(pref), "protocol",
-                             "ip" if net.version == 4 else "ipv6", "flower", match, str(net), "action", "police",
-                             "index", str(index), "rate", "%dbit" % rate, "burst", str(max(65536, rate // 32)),
-                             "mtu", "65535", "conform-exceed", "drop"])
+            rows.append((net, p, down, up))
+            limited.append(net)
+    # A packet is done with at the first filter it matches. So the filters are asked longest prefix
+    # first, as routing is; and a peer with no limit whose address lies inside a limited peer's
+    # network (a client beside a peer that routes everything) gets a filter that lets it through.
+    for p in conf.peers:
+        if p.suspended or rate_of(p):
+            continue
+        for a in p.values("AllowedIPs"):
+            try:
+                net = ipaddress.ip_network(a, strict=False)
+            except ValueError:
+                continue
+            if any(n.version == net.version and net.subnet_of(n) for n in limited):
+                rows.append((net, p, None, None))
+    rows.sort(key=lambda r: (r[0].version, -r[0].prefixlen))       # within one length, the order they were in
+    for pref, (net, p, down, up) in enumerate(rows, 1):
+        for hook, match, rate, tag in (("egress", "dst_ip", down, "d"), ("ingress", "src_ip", up, "u")):
+            head = ["tc", "filter", "add", "dev", iface, hook, "pref", str(pref), "protocol",
+                    "ip" if net.version == 4 else "ipv6", "flower", match, str(net), "action"]
+            if rate is None:
+                cmds.append(head + ["ok"])
+                continue
+            index = (zlib.crc32(("%s/%s/%s" % (iface, p.get("PublicKey"), tag)).encode()) & 0x7fffffff) or 1
+            cmds.append(head + ["police", "index", str(index), "rate", "%dbit" % rate, "burst",
+                                str(max(65536, rate // 32)), "mtu", "65535", "conform-exceed", "drop"])
     return cmds
 
 
@@ -1229,6 +1354,11 @@ def tidy_hook(conf, d=None):
                  "Install wgtraf ('make install'), then 'wgtraf peer set' the limit again" % path)
             return
         where = " --dir %s" % shlex.quote(os.path.abspath(d)) if d and not is_default(d) else ""
+        if "#" in path + where:
+            emit("note: no PostUp line was written, since wg-quick ends a line at a # and there is one in %s: "
+                 "the rate limits are in place now, but will not be after the tunnel restarts"
+                 % (path if "#" in path else os.path.abspath(d)))
+            return
         it.lines.insert(it._end(), "PostUp = %s limits %%i%s || true" % (shlex.quote(path), where))
     elif not limits(conf, held=True):
         for i in reversed(mine):
@@ -1271,6 +1401,31 @@ def set_nat(conf, iface, on):
     it.lines[at:at] = new
 
 
+def sync_text(iface, conf):
+    """What 'wg syncconf' is given: the file as wg reads it, and with it what the running tunnel has
+    that the file does not say.
+
+    wg syncconf sets the port, the firewall mark and the private key from the file even where the file
+    has none: to nothing. wg-quick gives a tunnel that routes everything (a /0 peer) its mark at 'up',
+    without writing it down, and the kernel picks the port of a tunnel whose file names none. A sync
+    that left them out would take them away: the tunnel's own packets would go into the tunnel, or
+    every peer would be answered from a new port."""
+    text, it, have = conf.stripped(), conf.interface, []
+    for key, what, ok in (
+            ("ListenPort", "listen-port", lambda v: v.isascii() and v.isdigit() and 0 < int(v) < 65536),
+            ("FwMark", "fwmark", lambda v: bool(re.match(r"^(0x[0-9a-fA-F]{1,8}|[0-9]{1,10})\Z", v))
+             and int(v, 0) != 0),
+            ("PrivateKey", "private-key", lambda v: key_bytes(v) is not None)):
+        if it is None or it.get(key):
+            continue
+        rc, out = run(["wg", "show", iface, what], check=False)
+        if rc == 0 and ok(out.strip()):
+            have.append("%s = %s" % (key, out.strip()))
+    if have and "[Interface]\n" in text:
+        text = text.replace("[Interface]\n", "[Interface]\n%s\n" % "\n".join(have), 1)
+    return text
+
+
 def apply(d, iface, conf, old=None):
     """Bring a running tunnel in line with its file without restarting it. False when it is down."""
     if iface not in up_ifaces():
@@ -1278,18 +1433,20 @@ def apply(d, iface, conf, old=None):
     if DRY:
         emit("+ wg syncconf %s (the file, without wg-quick's own keys and suspended peers)" % iface)
     else:
+        text = sync_text(iface, conf)
         fd, tmp = tempfile.mkstemp(prefix=".wgtraf-sync-", suffix=".tmp", dir=d)   # not *.conf: no tunnel
         try:
             with os.fdopen(fd, "w") as f:
-                f.write(conf.stripped())
+                f.write(text)
             run(["wg", "syncconf", iface, tmp], mutate=True)
         finally:
             os.unlink(tmp)
     new, was = routes(conf), routes(old) if old else set()
+    table = ["table", route_table(conf)] if route_table(conf) else []
     for n in sorted(new - was, key=str):
-        run(["ip", "-%d" % n.version, "route", "replace", str(n), "dev", iface], mutate=True, check=False)
+        run(["ip", "-%d" % n.version, "route", "replace", str(n), "dev", iface] + table, mutate=True, check=False)
     for n in sorted(was - new, key=str):
-        run(["ip", "-%d" % n.version, "route", "del", str(n), "dev", iface], mutate=True, check=False)
+        run(["ip", "-%d" % n.version, "route", "del", str(n), "dev", iface] + table, mutate=True, check=False)
     if old is not None and has_default(conf) != has_default(old):
         emit("note: a default route (/0) changed; 'wgtraf restart %s' applies it" % iface)
     shape(iface, conf, old)
@@ -1348,18 +1505,24 @@ def suspend(d, iface, ident=None, until=None, why=None, held=None):
             s.cset("Resume", stamp)
             save(d, iface, conf)
             emit("%s is already suspended; now until %s" % (who, local(until)))
+        elif not whole and held is None and s.cget("Held") == "quota":
+            # It was suspended for being over its quota, and now somebody suspends it by hand: then
+            # it is theirs to resume, and a new month does not bring it back.
+            s.cset("Held", None)
+            save(d, iface, conf)
+            emit("%s was suspended for being over its quota; it now stays suspended until resumed" % who)
         else:
             emit("%s is already suspended" % who)
         return
     ends = " until %s" % local(until) if until else ""
     if whole:
         boot = unit_is("is-enabled", d, iface)
+        tunnel_down(d, iface, quiet=True)       # first: if it will not go down, the file must not say it is
         s.cset("Suspended", "boot" if boot else "yes")
         s.cset("Resume", stamp)
         save(d, iface, conf)
         if boot:
             run(["systemctl", "disable", unit(iface)], mutate=True)
-        tunnel_down(d, iface, quiet=True)
         emit("%s suspended: down%s%s" % (iface, ", not started at boot" if boot else "",
                                          ends or " until 'wgtraf resume %s'" % iface))
         return
@@ -1382,10 +1545,18 @@ def resume(d, iface, ident=None):
             return
         it.cset("Suspended", None)
         it.cset("Resume", None)
-        save(d, iface, conf)
-        if mark == "boot" and is_default(d):
+        # Up first, and only then is the file told: if it will not come up (a name that does not
+        # resolve yet, a port taken), it is still suspended, and a timed resume is tried again.
+        boot = mark == "boot" and is_default(d)
+        if boot:
             run(["systemctl", "enable", unit(iface)], mutate=True)
-        tunnel_up(d, iface, conf)
+        try:
+            tunnel_up(d, iface, conf)
+        except Fail:
+            if boot:        # not to be started at boot while its file says it is suspended
+                run(["systemctl", "disable", unit(iface)], mutate=True, check=False)
+            raise
+        save(d, iface, conf)
         return
     p = conf.find_peer(ident)
     who = p.name or (p.get("PublicKey") or "")[:10]
@@ -1438,7 +1609,15 @@ def quota_hold(d, iface, key):
     p.cset("Held", "throttle")
     tidy_hook(conf, d)
     save(d, iface, conf)
-    apply(d, iface, conf, old)
+    try:
+        apply(d, iface, conf, old)
+    except Fail:
+        # The kernel did not take the rate (no tc here, or no policer in this kernel). The file must
+        # not say the peer is held when it is not: the next look tries again, and says so again.
+        p.cset("Held", None)
+        tidy_hook(conf, d)
+        save(d, iface, conf)
+        raise
     emit("%s on %s is over its quota: held to %s until it is within it again" % (who, iface, limit_of(p)))
 
 
@@ -1447,7 +1626,14 @@ def quota_free(d, iface, key):
     conf = load(d, iface)
     p = conf.find_peer(key)
     if p.cget("Held") == "quota":       # it was suspended for it
-        if p.suspended:
+        gone = from_iso(p.cget("Expires"))
+        if p.suspended and gone and gone <= time.time():
+            # Within its quota again, but its time ran out meanwhile: that keeps it suspended.
+            p.cset("Held", None)
+            save(d, iface, conf)
+            emit("%s on %s is within its quota again, but has expired: it stays suspended"
+                 % (p.name or key[:10], iface))
+        elif p.suspended:
             resume(d, iface, key)
         return
     old = conf.copy()
@@ -1484,6 +1670,12 @@ def account(d, now=None, act=True):
     warned (for bringing the counts up to date just before one of them is started again)."""
     if DRY:
         return 0
+    if now is None and time.time() < time.mktime(time.strptime(RELEASED, "%Y-%m-%d")) - 86400:
+        # A clock from before this program existed is wrong (a machine just started, its clock not
+        # yet set). Counting by it would begin every period again and let go everybody who is held.
+        emit("the clock says %s, which cannot be right: nothing is counted until it is set"
+             % time.strftime("%Y-%m-%d %H:%M"))
+        return 0
     now = time.time() if now is None else now
     confs = load_all(d)
     rc, out = run(["wg", "show", "all", "dump"], check=False)
@@ -1518,7 +1710,9 @@ def account(d, now=None, act=True):
                         rec["used"] += more
                         rec["all"] += more
                     rec[c] = row[c]
-            mark, held = quota_mark(rec["used"], quota), p.cget("Held") in ("quota", "throttle")
+            # Held to a rate, with a file that no longer gives a rate to hold it to: not held.
+            held = p.cget("Held") == "quota" or (p.cget("Held") == "throttle" and over_of(p) is not None)
+            mark = quota_mark(rec["used"], quota)
             if mark == 100 and not held and not p.suspended:
                 todo.append((True, name, key))
             elif held and mark < 100:
@@ -1565,8 +1759,8 @@ def schedule(d, now=None):
                 continue
             if gone and not p.suspended:
                 out.append((gone, name, p, p, "expires"))
-            elif p.suspended and back and not (gone and gone <= now):
-                out.append((back, name, p, p, "resumes"))
+            elif p.suspended and back and not (gone and gone <= now) and p.cget("Held") != "quota":
+                out.append((back, name, p, p, "resumes"))      # over its quota: that decides when, not this
     return sorted(out, key=lambda x: (x[0], x[1]))
 
 
@@ -1622,11 +1816,13 @@ def parse_dump(text):
         if not IFACE_RE.match(f[0]):
             continue                    # not a line of wg's: it may have come from another host
         if len(f) == 5:
-            out[f[0]] = {"pub": clean(f[2]), "port": _int(f[3]), "peers": []}
+            out[f[0]] = {"pub": clean(f[2])[:64], "port": _int(f[3]), "peers": []}
         elif len(f) == 9 and f[0] in out and KEYISH_RE.match(f[1]):
             out[f[0]]["peers"].append({
-                "key": f[1], "psk": f[2] != "(none)", "endpoint": "" if f[3] == "(none)" else clean(f[3]),
-                "allowed": "" if f[4] == "(none)" else clean(f[4]).replace(",", ", "), "handshake": min(_int(f[5]), 10 ** 11),
+                # No endpoint is longer than a name and a port; a host that says otherwise is not believed.
+                "key": f[1], "psk": f[2] != "(none)", "endpoint": "" if f[3] == "(none)" else clean(f[3])[:300],
+                "allowed": "" if f[4] == "(none)" else clean(f[4][:8000]).replace(",", ", "),
+                "handshake": min(_int(f[5]), 10 ** 11),
                 "rx": _int(f[6]), "tx": _int(f[7]), "keepalive": _int(f[8])})
     return out
 
@@ -1774,7 +1970,7 @@ class HostFeed:
         self.host, self.interval = host, interval
         self.base = ssh + ["--", host, "%s feed --interval %g" % (remote, interval)]
         self.argv = self.base[:-1] + [self.base[-1] + (" --ping" if ping else "")]
-        self.proc, self.buf, self.snap, self.confs = None, b"", None, {}
+        self.proc, self.buf, self.snap, self.confs, self.said = None, b"", None, {}, b""
         self.error, self.wait, self.retry, self.heard = "connecting", 5.0, 0.0, time.time()
         self.start()
 
@@ -1786,7 +1982,7 @@ class HostFeed:
                 os.set_blocking(pipe.fileno(), False)
         except (OSError, AttributeError) as e:
             self.proc, self.error = None, getattr(e, "strerror", None) or str(e)
-        self.buf, self.heard = b"", time.time()
+        self.buf, self.said, self.heard = b"", b"", time.time()
 
     @staticmethod
     def drain(pipe, limit):
@@ -1817,6 +2013,9 @@ class HostFeed:
                 self.start()
             return self.snap
         self.buf += self.drain(self.proc.stdout, self.MAX + 1 - len(self.buf))
+        # What it says on the side is taken in as it comes, and the end of it kept: left unread, a
+        # talkative ssh fills the pipe and stops.
+        self.said = (self.said + self.drain(self.proc.stderr, 65536))[-4096:]
         lines = self.buf.split(b"\n")
         self.buf = lines.pop()
         for line in reversed(lines[-3:]):       # the newest is the one wanted; do not chew through a flood
@@ -1832,9 +2031,12 @@ class HostFeed:
         if len(self.buf) > self.MAX:
             self.drop(now, "sent over %d MiB without the end of a sample: not wgtraf's feed" % (self.MAX // 2 ** 20))
         elif self.proc.poll() is not None:
-            said = self.drain(self.proc.stderr, 65536).decode("utf-8", "replace").strip().splitlines()
+            said = self.said.decode("utf-8", "replace").strip().splitlines()
             self.drop(now, said[-1] if said else "the connection ended (exit status %d)" % self.proc.returncode)
-        elif not self.error and now - self.heard > max(10.0, 5 * self.interval):
+        elif now - self.heard > max(30.0, 10 * self.interval):
+            # Connected, and silent: a session that hangs is not one that will get better.
+            self.drop(now, "nothing heard for %s: connecting again" % fmt_age(now - self.heard))
+        elif (not self.error or self.error.startswith("nothing heard")) and now - self.heard > max(10.0, 5 * self.interval):
             self.error = "nothing heard for %s" % fmt_age(now - self.heard)
         return self.snap
 
@@ -1859,7 +2061,12 @@ class Sources:
         hosts = split_list(getattr(a, "host", None))
         self.multi = bool(hosts)
         self.local = not hosts or "local" in hosts
-        self.ssh = shlex.split(getattr(a, "ssh", None) or "ssh -o BatchMode=yes -o ConnectTimeout=10")
+        try:
+            self.ssh = shlex.split(getattr(a, "ssh", None) or SSH_DEFAULT)
+        except ValueError as e:
+            raise Fail("--ssh: %s" % e)
+        if not self.ssh:
+            raise Fail("--ssh: no command")
         self.remote_cmd = getattr(a, "remote_wgtraf", None) or "wgtraf"
         for h in hosts:
             if not SSH_HOST_RE.match(h):
@@ -1937,8 +2144,9 @@ class Sources:
             finally:
                 FEED = None
         try:
+            # A dry run here is a dry run there.
             rc, out, err = run_bounded(self.ssh + ["--", host, "%s %s" % (
-                self.remote_cmd, " ".join(shlex.quote(x) for x in argv))],
+                self.remote_cmd, " ".join(shlex.quote(x) for x in list(argv) + (["--dry-run"] if DRY else [])))],
                 feed=None if feed is None else (feed + "\n").encode())
         except OSError as e:
             return False, ["%s: %s" % (host, e.strerror or e)]
@@ -2040,10 +2248,11 @@ class Prober:
                 error = e
                 continue
             s.setblocking(False)
-            try:
-                s.setsockopt(socket.SOL_SOCKET, SO_TIMESTAMP, 1)
-            except OSError:
-                pass
+            for option, value in ((SO_TIMESTAMP, 1), (socket.SO_RCVBUF, 4 * 2 ** 20)):
+                try:        # room for the answers of some hundreds of peers, which come all at once
+                    s.setsockopt(socket.SOL_SOCKET, option, value)
+                except OSError:
+                    pass
             return s, kind == socket.SOCK_RAW
         raise error
 
@@ -2073,8 +2282,9 @@ class Prober:
             got[0].sendto(packet, (str(ip), 0))
         except OSError:
             health.miss()
-            return
+            return False
         self.sent[self.seq] = (key, left, ip)
+        return True
 
     def read(self, now):
         """Take the answers that have come in; returns whose they were."""
@@ -2113,22 +2323,32 @@ class Prober:
         """One round. targets: {key: address}. Returns [(key, 'loss' or 'reply')]: a peer that had been
         answering and has now missed several in a row, and one that answers again."""
         now, changes = self.clock(), []
-        for key in self.read(now):
-            if self.stats[key].lost:
-                self.stats[key].lost = False
-                changes.append((key, "reply"))
+
+        def heard(keys):
+            for key in keys:
+                if key in self.stats and self.stats[key].lost:
+                    self.stats[key].lost = False
+                    changes.append((key, "reply"))
+
+        def missed(key):
+            h = self.stats.setdefault(key, Health())
+            if h.ever and not h.lost and h.misses >= self.LOST_AFTER:
+                h.lost = True
+                changes.append((key, "loss"))
+
+        heard(self.read(now))
         for seq, (key, since, _) in list(self.sent.items()):
             if now - since >= self.TIMEOUT:
                 del self.sent[seq]
-                h = self.stats.setdefault(key, Health())
-                h.miss()
-                if h.ever and not h.lost and h.misses >= self.LOST_AFTER:
-                    h.lost = True
-                    changes.append((key, "loss"))
+                self.stats.setdefault(key, Health()).miss()
+                missed(key)
         for key in [k for k in self.stats if k not in targets]:
             del self.stats[key]
-        for key, addr in targets.items():
-            self.send(key, addr)
+        for n, (key, addr) in enumerate(targets.items(), 1):
+            if self.send(key, addr) is False:
+                missed(key)             # an echo that could not even be sent is one that was not answered
+            if n % 64 == 0:
+                heard(self.read(self.clock()))      # or the answers of the first pile up behind the last
         return changes
 
     def close(self):
@@ -2218,10 +2438,12 @@ class TunnelStat:
         self.rx_rate = self.tx_rate = 0.0
         self.srx = self.stx = 0
         self.at = None                      # the time of the last sample taken in
+        self.heard = None                   # when, by this machine's clock, it came
+        self.stale = False                  # on another host, which has not been heard from for a while
 
     @property
     def state(self):
-        return "up" if self.up else "suspended" if self.suspended else "down"
+        return "no news" if self.stale else "up" if self.up else "suspended" if self.suspended else "down"
 
     def count(self, state="up"):
         return sum(1 for p in self.peers.values() if p.state == state)
@@ -2260,6 +2482,8 @@ class Monitor:
         self.counts = collections.Counter()     # events of each kind since the start, for the metrics
         self.trouble = 0                        # how many of them were trouble
         self.metrics = None                     # a Metrics to keep up to date, if any
+        self.hosts = set()                      # the hosts a first sample has come from ("": this one)
+        self.stale_after = 20.0                 # how long a host may be silent before its tunnels are
         self.hist = collections.deque(maxlen=HIST)
         self.started = self.last = None
         self.error = None
@@ -2281,7 +2505,7 @@ class Monitor:
 
     def event(self, ts, iface, who, kind, text):
         """Record an event. who: a peer, or "" for the tunnel itself."""
-        ev = (ts, iface, getattr(who, "label", who), kind, text, getattr(who, "key", ""))
+        ev = (ts, iface, getattr(who, "label", who), kind, text[:300], getattr(who, "key", ""))
         self.counts[kind] += 1
         if kind in ("tun-dn", "down", "loss") or (kind == "quota" and text.endswith(": over it")):
             self.trouble += 1           # what the bell is for
@@ -2335,6 +2559,7 @@ class Monitor:
             dump = {k: v for k, v in dump.items() if k == self.only}
             confs = {k: v for k, v in confs.items() if k == self.only}
         all_rx = all_tx = 0
+        met = set()
         for name in sorted(set(dump) | set(confs) | set(self.tunnels)):
             d, conf, t = dump.get(name), confs.get(name), self.tunnels.get(name)
             if d is None and conf is None:
@@ -2345,12 +2570,35 @@ class Monitor:
             if t is None:
                 t = self.tunnels[name] = TunnelStat(name)
             at = times.get(name, now) if times else now
+            host = name.rpartition(":")[0]
+            met.add(host)
             if times and t.at == at:
-                continue                    # the sample we already have: its host has sent nothing new
-            dt = 0.0 if t.at is None else at - t.at
+                # The sample we already have: its host has sent nothing new. After a while that is
+                # news itself: what is shown is old, and its rates are no rates.
+                if host and not t.stale and t.heard is not None and now - t.heard > self.stale_after:
+                    t.stale = True
+                    t.rx_rate = t.tx_rate = 0.0
+                    for p in t.peers.values():
+                        p.rx_rate = p.tx_rate = 0.0
+                        p.over, p.alert = None, False
+                    self.event(now, name, "", "tun-dn", "nothing heard from %s for %s: this is the last it said"
+                               % (host, fmt_age(now - t.heard)))
+                continue
+            # The first sample from a host is where things stand, not news: of this machine at the
+            # start, of another when its feed first answers, which may be much later.
+            first = self.last is None or host not in self.hosts
+            if t.stale:
+                t.stale = False
+                self.event(now, name, "", "tun-up", "%s is heard from again" % host)
+            t.heard = now
+            # Two looks too close together (a key pressed just after a sample) tell no rate: the last
+            # one stands, and the counters are left for the next look to measure from.
+            close = t.at is not None and 0 <= at - t.at < 0.05
+            dt = 0.0 if t.at is None or close else at - t.at
             if not dt >= 0.05:
-                dt = 0.0                    # too close together, or backwards, to divide by
-            t.at = at
+                dt = 0.0                    # backwards: nothing to divide by
+            if not close:
+                t.at = at
             was_up = t.up
             t.up, t.configured = d is not None, conf is not None
             it = conf.interface if conf else None
@@ -2374,11 +2622,14 @@ class Monitor:
                     p = t.peers[key] = PeerStat(name, key)
                 was_live, was_susp = p.live, p.suspended
                 prev_state, prev_hs, prev_ep = p.state, p.handshake, p.endpoint
-                drx = row["rx"] - p.rx if was_live and row["rx"] >= p.rx else 0
-                dtx = row["tx"] - p.tx if was_live and row["tx"] >= p.tx else 0
-                p.rx, p.tx = row["rx"], row["tx"]
-                p.rx_rate = drx / dt if dt > 0 else 0.0
-                p.tx_rate = dtx / dt if dt > 0 else 0.0
+                if close and was_live:
+                    drx = dtx = 0
+                else:
+                    drx = row["rx"] - p.rx if was_live and row["rx"] >= p.rx else 0
+                    dtx = row["tx"] - p.tx if was_live and row["tx"] >= p.tx else 0
+                    p.rx, p.tx = row["rx"], row["tx"]
+                    p.rx_rate = drx / dt if dt > 0 else 0.0
+                    p.tx_rate = dtx / dt if dt > 0 else 0.0
                 p.srx += drx
                 p.stx += dtx
                 t_rx += drx
@@ -2407,12 +2658,17 @@ class Monitor:
                         self.event(now, name, p, "resume" if was_susp else "added",
                                    "back in the tunnel" if was_susp else "peer added")
                     continue
-                if p.handshake and p.handshake != prev_hs:
-                    if prev_state != "up":
-                        self.event(now, name, p, "up",
-                                   "handshake" + (" from " + p.endpoint if p.endpoint else ""))
-                    else:
-                        self.event(now, name, p, "rekey", "new handshake")
+                # By what it is now, not by what changed: after a gap in the samples a peer may have
+                # had a new handshake and gone again, and that is a peer that is down.
+                if p.state == "up" and prev_state != "up":
+                    self.event(now, name, p, "up", "handshake" + (" from " + p.endpoint if p.endpoint else ""))
+                elif p.state == "up" and p.handshake != prev_hs:
+                    self.event(now, name, p, "rekey", "new handshake")
+                elif prev_state == "up" and not p.handshake:
+                    # Its handshake is gone, not old: the tunnel was started again between two looks,
+                    # or the peer taken out and put back.
+                    self.event(now, name, p, "down", "its session was reset: the tunnel started again, "
+                                                     "or the peer was put in anew")
                 elif prev_state == "up" and p.state != "up":
                     self.event(now, name, p, p.state, "no handshake for " + fmt_age(at - p.handshake))
                 if prev_ep and p.endpoint and prev_ep != p.endpoint:
@@ -2447,8 +2703,9 @@ class Monitor:
                 p.state = peer_state(p, at)
                 if not first:
                     p.hist.append((0.0, 0.0))
-            t.rx_rate = t_rx / dt if dt > 0 else 0.0
-            t.tx_rate = t_tx / dt if dt > 0 else 0.0
+            if not close:
+                t.rx_rate = t_rx / dt if dt > 0 else 0.0
+                t.tx_rate = t_tx / dt if dt > 0 else 0.0
             t.srx += t_rx
             t.stx += t_tx
             all_rx += t_rx
@@ -2458,6 +2715,8 @@ class Monitor:
         self.namew = min(max([len(tunnel_label(n, 99)) for n in self.tunnels] + [7]), 13) if times is not None else 7
         self.srx += all_rx
         self.stx += all_tx
+        first = self.last is None
+        self.hosts |= met
         if not first:
             self.hist.append((self.rx_rate, self.tx_rate))
             self.peak_rx, self.peak_tx = max(self.peak_rx, self.rx_rate), max(self.peak_tx, self.tx_rate)
@@ -2513,9 +2772,10 @@ class Monitor:
     def peers(self, sort="name", flt=""):
         rows = [p for t in self.tunnels.values() for p in t.peers.values()]
         if flt:
-            flt = flt.lower()
+            flt = flt.lower()       # in privacy mode only what is shown is matched, or a match would tell
             rows = [p for p in rows
-                    if flt in " ".join((p.iface, p.label, p.endpoint, p.allowed, p.state, p.key)).lower()]
+                    if flt in " ".join((p.iface, p.shown, p.state) if SHOW["private"] else
+                                       (p.iface, p.label, p.endpoint, p.allowed, p.state, p.key)).lower()]
         if sort == "name":
             return sorted(rows, key=lambda p: (p.iface, p.label.lower(), p.key))
         first = {"rate": lambda p: -(p.rx_rate + p.tx_rate), "session": lambda p: -(p.srx + p.stx),
@@ -2748,9 +3008,11 @@ def event_lines(events, width):
 
 
 def event_text(ev):
-    ts, iface, who, kind, text, _ = ev
+    ts, iface, who, kind, text, key = ev
+    if SHOW["private"] and key and who == key[:10]:
+        who = "(unnamed)"
     return "%s %s %s %s %s" % (time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts)), iface, who or "-",
-                                kind, text)
+                                kind, hide_addresses(text))
 
 
 # -------------------------------------------------------------------- alerts
@@ -2791,6 +3053,10 @@ class Notifier:
             raise Fail("--on-event: %s" % e)
         if cmd and not self.argv:
             raise Fail("--on-event: no command given")
+        if cmd and not shutil.which(self.argv[0]):
+            raise Fail("--on-event: %s is not a program that can be run (is the path right, and may it "
+                       "be executed?)" % self.argv[0])
+        self.told = (0, 0)
         self.kinds = frozenset(kinds or NOTIFY_DEFAULT)
         self.queue, self.running = collections.deque(), []
         self.dropped = self.failed = self.started = 0
@@ -2836,6 +3102,16 @@ class Notifier:
                             self.queue.append(ev)
                             break
         self.tick()
+
+    def complaints(self):
+        """What has gone wrong since this was last asked, as lines to say; nothing if nothing new."""
+        out = []
+        if self.failed > self.told[0]:
+            out.append("the --on-event command, or syslog, has failed %d times" % self.failed)
+        if self.dropped > self.told[1]:
+            out.append("%d events were not passed to the --on-event command: too many at once" % self.dropped)
+        self.told = (self.failed, self.dropped)
+        return out
 
     def tick(self):
         now, keep = time.monotonic(), []
@@ -2891,11 +3167,15 @@ def metrics_text(mon, now):
             out.append("%s%s %s" % (name, "{%s}" % ",".join('%s="%s"' % (k, _label(v)) for k, v in labels)
                                     if labels else "", repr(float(value)) if isinstance(value, float) else int(value)))
 
-    tunnels, peers = mon.tunnel_list(), []
+    # A tunnel on a host that has gone silent is left out: no figure is better than an old one that
+    # looks new, and a series that stops is what a monitoring system alerts on.
+    tunnels, peers = [t for t in mon.tunnel_list() if not t.stale], []
     for t in tunnels:
         used = set()
         for p in sorted(t.peers.values(), key=lambda p: (p.label, p.key)):
-            name = p.label if p.label not in used else "%s#%s" % (p.label, p.key[:6])    # no two series alike
+            name, n = p.label, 6
+            while name in used:             # no two series alike, whatever the keys and names are
+                name, n = "%s#%s" % (p.label, p.key[:n]), n + 6
             used.add(name)
             peers.append((p, (("tunnel", t.name), ("peer", name))))
     family("wgtraf_build_info", "gauge", "The version of wgtraf that wrote this.", [((("version", VERSION),), 1)])
@@ -2977,6 +3257,9 @@ class Metrics:
                 daemon_threads = True
                 address_family = socket.AF_INET6 if ":" in host else socket.AF_INET
 
+                def handle_error(self, request, client_address):
+                    pass        # a client that hangs up half way: not a traceback across the display
+
             try:
                 self.server = Server((host, port), Handler)
             except OSError as e:
@@ -2985,8 +3268,8 @@ class Metrics:
             threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
     def tick(self, mon, now, force=False):
-        if not force and now < self.due:
-            return
+        if not force and self.due - self.interval <= now < self.due:
+            return                  # not yet. (A clock set back does not make it wait the difference.)
         self.due = now + self.interval
         self.body = metrics_text(mon, now).encode("utf-8", "replace")
         if self.path:
@@ -3050,7 +3333,9 @@ def theme_plan(name, many):
 
 def options_path():
     """Where the display remembers its options: per user, as other programs do."""
-    base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+    base = os.environ.get("XDG_CONFIG_HOME") or ""
+    if not os.path.isabs(base):         # one that is not a full path means nothing, the standard says
+        base = os.path.join(os.path.expanduser("~"), ".config")
     return os.path.join(base, "wgtraf", "options.json")
 
 
@@ -3115,8 +3400,11 @@ def run_command(d, argv):
             args = build_parser().parse_args(list(argv) + ["--dir", d])
     except SystemExit:
         return False, ["wgtraf did not understand: %s" % " ".join(argv)]
-    with Lock(d):
-        ok, said = capture(lambda: (trust_dir(d) if getattr(args, "lock", False) else None, args.fn(args)))
+    try:
+        with Lock(d):
+            ok, said = capture(lambda: (trust_dir(d) if getattr(args, "lock", False) else None, args.fn(args)))
+    except OSError as e:        # the lock itself: a directory that cannot be written to
+        return False, ["%s: %s" % (e.strerror or e, e.filename or d)]
     return ok, [line for x in said for line in str(x).split("\n")]
 
 
@@ -3164,6 +3452,11 @@ class Display:
         if self.colour:
             curses.start_color()
         self.options, self.opt_cur, self.rung = load_options(), 0, mon.trouble
+        self.saved = dict(self.options)         # what is remembered: not what this run was started with
+        self.asked = None                       # the confirmation that has been drawn, and when
+        self.asked_at = 0.0
+        self.detail_of = None                   # whose detail page is open
+        self.told_lock = False
         for key, given in (("theme", getattr(args, "theme", None)), ("rates", getattr(args, "rates", None)),
                            ("privacy", "on" if getattr(args, "private", False) else None),
                            ("bell", getattr(args, "bell", None))):
@@ -3191,8 +3484,9 @@ class Display:
         colours = {"black": c.COLOR_BLACK, "red": c.COLOR_RED, "green": c.COLOR_GREEN, "yellow": c.COLOR_YELLOW,
                    "blue": c.COLOR_BLUE, "magenta": c.COLOR_MAGENTA, "cyan": c.COLOR_CYAN, "white": c.COLOR_WHITE}
         flags = {"b": c.A_BOLD, "r": c.A_REVERSE, "u": c.A_UNDERLINE}
-        # A terminal without colours gets the theme without.
-        roles = theme_plan(name if self.colour else "mono", self.colour and c.COLORS >= 256)
+        # A terminal without colours gets the theme without. Exactly 256: where there are more (direct
+        # colour), a number is a shade of blue, not a place in the palette.
+        roles = theme_plan(name if self.colour else "mono", self.colour and c.COLORS == 256)
         self.a = {}
         for i, role in enumerate(THEME_ROLES, 1):
             fg, bg, how = roles[role]
@@ -3200,9 +3494,15 @@ class Display:
             for f in how:
                 attr |= flags[f]
             if fg is not None:
-                c.init_pair(i, colours.get(fg, fg), colours.get(bg, bg))
+                try:
+                    c.init_pair(i, colours.get(fg, fg), colours.get(bg, bg))
+                except (c.error, ValueError, OverflowError):    # too few pairs, or colours, after all
+                    self.colour = False
+                    return self.apply_theme("mono")
                 attr |= c.color_pair(i)
             self.a[role] = attr
+        # A prompt or a message on the status line is that line in bold: but not bold black, which is grey.
+        self.a["prompt"] = self.a["status"] | (0 if roles["status"][0] == "black" else c.A_BOLD)
         self.scr.bkgd(" ", self.a["body"])
         self.dirty = True
 
@@ -3256,7 +3556,7 @@ class Display:
 
     def say(self, text, error=False, seconds=5):
         text = hide_addresses(text, self.mon.peers() if SHOW["private"] else ())
-        attr = self.a["err"] | self.c.A_REVERSE if error else self.a["status"] | self.c.A_BOLD
+        attr = self.a["err"] | self.c.A_REVERSE if error else self.a["prompt"]
         self.message = (text, attr, time.time() + seconds)
 
     # -- drawing helpers
@@ -3354,7 +3654,10 @@ class Display:
         over = sum(1 for t in self.mon.tunnels.values() for p in t.peers.values() if p.alert)
         note = (self.mon.error or (self.mon.prober.error if self.mon.prober else None)
                 or (self.mon.metrics.failed if self.mon.metrics else None)
-                or ("PAUSED" if self.paused else "%d OVER THE ALERT RATE" % over if over else ""))
+                or ("%d OVER THE ALERT RATE" % over if over else ""))
+        if self.paused:                 # first, whatever else there is to say: what is shown is not now
+            note = "PAUSED" + ("  " + note if note else "")
+        note = hide_addresses(note)
         if note and len(left) + 6 < w - len(right):
             self.put(0, len(left) + 2, (" %s " % note)[:w - len(right) - len(left) - 3],
                      self.a["err"] | self.c.A_REVERSE)
@@ -3407,8 +3710,12 @@ class Display:
 
     def draw_detail(self, y, x, h, w):
         p = self.selected(self.plist())
-        if p is None:
-            self.box(y, x, h, w, "Peer", None, [("No peer selected.".ljust(w - 2), "body")])
+        if p is None or (self.detail_of is not None and (p.iface, p.key) != self.detail_of):
+            # The peer this page was opened on is gone, or no longer where the cursor is: the page is
+            # not quietly somebody else's, on whom the next key would then act.
+            self.box(y, x, h, w, "Peer", None, [("That peer is no longer there.".ljust(w - 2), "body")])
+            self.page, self.detail_of, self.dirty = self.back, None, True
+            self.say("That peer is no longer there")
             return
         self.box(y, x, h, w, "Peer %s on %s" % (p.shown, p.iface), None,
                  [(line, "body") for line in detail_lines(p, self.now(), w - 2, h - 2)])
@@ -3442,10 +3749,10 @@ class Display:
         elif ch in (c.KEY_LEFT, ord("h")):
             step = -1
         if step:
-            self.options[key] = choices[(choices.index(self.options[key]) + step) % len(choices)]
+            self.options[key] = self.saved[key] = choices[(choices.index(self.options[key]) + step) % len(choices)]
             self.apply_options()
             try:
-                save_options(self.options)
+                save_options(self.saved)
             except OSError as e:
                 self.say("Could not remember that in %s: %s" % (options_path(), e.strerror or e), True, 6)
         return None
@@ -3470,14 +3777,31 @@ class Display:
     def draw_status(self, y, w):
         if self.confirm:
             self.put(y, 0, (" " + self.confirm[0]).ljust(w), self.a["err"] | self.c.A_REVERSE)
+            if self.asked is not self.confirm:
+                # Now it is on the screen. Keys typed before this moment (a paste, a key held down)
+                # were not answers to it, and are thrown away.
+                self.asked, self.asked_at = self.confirm, time.monotonic()
+                try:
+                    self.c.flushinp()
+                except self.c.error:
+                    pass
             return
         if self.asking:
-            self.put(y, 0, (" %s %s_   (Enter, or Esc to leave it)" % tuple(self.asking[:2])).ljust(w),
-                     self.a["status"] | self.c.A_BOLD)
+            prompt, text = self.asking[0], self.asking[1] + "_"
+            room = w - 3 - wlen(text)               # for the prompt: what is typed is always in sight
+            if room < 12:
+                while wlen(text) > w - 16:
+                    text = text[1:]
+                room = w - 3 - wlen(text)
+            if wlen(prompt) > room:
+                prompt = clip(prompt, room - 1) + "~"
+            line = " %s %s" % (prompt, text)
+            hint = "   (Enter, or Esc to leave it)"
+            self.put(y, 0, fit(line + hint if wlen(line + hint) < w else line, w), self.a["prompt"])
             return
         if self.editing:
             self.put(y, 0, (" Filter: %s_   (Enter keeps it, Esc clears it)" % self.filter).ljust(w),
-                     self.a["status"] | self.c.A_BOLD)
+                     self.a["prompt"])
             return
         if self.message and time.time() < self.message[2]:
             self.put(y, 0, (" " + self.message[0]).ljust(w), self.message[1])
@@ -3515,7 +3839,9 @@ class Display:
         if self.which() == "tunnels":
             return self.selected("tunnels")
         p = self.selected(self.plist())
-        return self.mon.tunnels.get(p.iface) if p else None
+        # With no peer to go by (a new tunnel, a filter nothing matches), the tunnel the tunnels' own
+        # cursor is on: the question that follows names it.
+        return self.mon.tunnels.get(p.iface) if p else self.selected("tunnels")
 
     def own_tunnel(self):
         t = self.target_tunnel()
@@ -3574,7 +3900,12 @@ class Display:
         if start == len(lines):
             self.say(head[-1] if head else "Done")
             return
+        try:
+            self.c.flushinp()       # what was typed before this page was there is not about it
+        except self.c.error:
+            pass
         self.text = {"title": title % name, "name": name, "off": 0, "qr": None, "since": time.time(),
+                     "shown": time.monotonic(),
                      "secret": "\n".join(lines[start:]) + "\n",
                      "lines": head + ["", "Its configuration, shown this once: the private key in it is kept nowhere.",
                                       "w saves it to a file, c shows it as a QR code, Esc leaves.", ""] + lines[start:]}
@@ -3653,25 +3984,44 @@ class Display:
             self.text["qr"] = code
 
     def save_config(self):
-        name = re.sub(r"[^\w.-]", "_", self.text["name"]) + ".conf"
-        path = os.path.join(self.args.save_dir, name)
+        name = re.sub(r"[^\w.-]", "_", self.text["name"])
         if os.path.realpath(self.args.save_dir) == os.path.realpath(self.args.dir):
             self.say("Not saved: in %s it would be taken for a tunnel of this host. Start wgtraf elsewhere, "
                      "or give --save-dir" % self.args.dir, True, 8)
             return
-        try:
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write(self.text["secret"])
-            self.say("Saved %s, readable by you only" % path, seconds=8)
-        except OSError as e:
-            self.say("Could not save %s: %s" % (path, e.strerror or e), True, 6)
+        for n in range(100):        # never over a file that is there: alice.conf, alice-1.conf, ...
+            path = os.path.join(self.args.save_dir, "%s%s.conf" % (name, "-%d" % n if n else ""))
+            try:
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            except FileExistsError:
+                continue
+            except OSError as e:
+                self.say("Could not save %s: %s" % (path, e.strerror or e), True, 6)
+                return
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8", errors="replace") as f:
+                    f.write(self.text["secret"])
+                self.say("Saved %s, readable by you only" % path, seconds=8)
+            except OSError as e:
+                self.say("Could not save %s: %s" % (path, e.strerror or e), True, 6)
+            return
+        self.say("Could not save: %s.conf and a hundred like it are there already" % name, True, 6)
 
     def key_text(self, ch):
         c, t = self.c, self.text
         room = max(self.scr.getmaxyx()[0] - 4, 1)
         last = max(len(t["lines"]) - room, 0)
-        if ch in (27, 10, 13, c.KEY_ENTER) or (ch in (ord("q"), ord("Q")) and t["secret"]):
+        if t["secret"]:
+            # A configuration that is shown once is not left by the Enter that made it (typed twice,
+            # or at the end of a pasted name), nor by anything typed before it could be read.
+            if not self.args.keys and time.monotonic() - t["shown"] < self.GUARD:
+                return None
+            if ch in (27, ord("q"), ord("Q")):
+                self.leave_text()
+                return None
+            if ch in (10, 13, c.KEY_ENTER):
+                return None
+        if ch in (27, 10, 13, c.KEY_ENTER):
             self.leave_text()
         elif ch in (ord("q"), ord("Q")):
             return "quit"
@@ -3706,10 +4056,21 @@ class Display:
             if len(self.filter) < 40:
                 self.filter += text.lower()
 
+    GUARD = 0.4         # seconds a question must have been on the screen before a key answers it
+
     def key(self, ch):
         c = self.c
         self.dirty = True
+        h, w = self.scr.getmaxyx()
+        if h < self.MIN_H or w < self.MIN_W:
+            # Nothing can be shown, so nothing is asked or done: a question nobody can read is not
+            # one to answer.
+            self.confirm = self.asking = None
+            return "quit" if ch in (ord("q"), ord("Q")) else None
         if self.confirm:
+            if not self.args.keys and (self.asked is not self.confirm
+                                       or time.monotonic() - self.asked_at < self.GUARD):
+                return None             # typed before the question could be read
             fn = self.confirm[1].get(chr(ch).lower()) if 0 < ch < 256 else None
             self.confirm = None
             if fn:
@@ -3762,6 +4123,9 @@ class Display:
             if self.page == "detail":
                 self.page = self.back
             elif self.which() != "tunnels" and self.selected(self.plist()) is not None:
+                p = self.selected(self.plist())
+                self.pin[self.plist()] = True       # the page stays on this peer, wherever the list moves it
+                self.detail_of = (p.iface, p.key)
                 self.back, self.page = self.page, "detail"
         elif ch == 27:
             if self.page == "detail":
@@ -3857,7 +4221,7 @@ KEY_HELP = {
     "traffic": ("q quit", "? keys", "m monitor", "x suspend user", "X suspend tunnel", "e change", "s sort",
                 "/ filter", "d detail", "r reset", "o options", "F2 save"),
     "detail": ("q quit", "Esc back", "m monitor", "t traffic", "x suspend", "e change", "D remove", "F2 save"),
-    "secret": ("Esc back", "arrows scroll", "w save to a file", "c QR code"),
+    "secret": ("Esc leaves it", "arrows scroll", "w save to a file", "c QR code"),
     "help": ("Esc back", "arrows scroll", "q quit"),
     "options": ("Esc back", "Enter next choice", "h previous", "Up/Down another option", "q quit"),
 }
@@ -3957,11 +4321,12 @@ def run_ui(scr, args, mon, cache, frames, notifier=None, sources=None):
             notifier.handle(mon.take())
         disp.ring()
     scr.timeout(100)
-    started, next_poll, next_draw, next_due = time.time(), 0.0, 0.0, 0.0
+    # What is next is timed by a clock that only goes forward: the time of day may be set back.
+    started, next_poll, next_draw, next_due, idle = time.time(), 0.0, 0.0, 0.0, 0
     typed = list(args.keys or "")
     while True:
-        now = time.time()
-        if frames is None and (disp.want_poll or (now >= next_poll and not disp.paused)):
+        now, tick = time.time(), time.monotonic()
+        if frames is None and (disp.want_poll or (tick >= next_poll and not disp.paused)):
             try:
                 dump, confs, usage, times, errors = sources.collect(now)
                 mon.update(dump, confs, now, usage, times, sources.health)
@@ -3970,25 +4335,35 @@ def run_ui(scr, args, mon, cache, frames, notifier=None, sources=None):
                 mon.error = str(e)
             except Exception as e:          # data nobody foresaw becomes a line in the title bar, not the end
                 mon.error = "bad data: %s" % clean(repr(e))[:120]
-            disp.want_poll, disp.dirty, next_poll = False, True, now + args.interval
+            disp.want_poll, disp.dirty, next_poll = False, True, tick + args.interval
             if notifier:
                 notifier.handle(mon.take())
             disp.ring()
-        if frames is None and sources.local and now >= next_due:
-            next_due = now + DUE_EVERY
-            with Lock(args.dir):
-                ok, said = capture(due, args.dir)
+        if frames is None and sources.local and tick >= next_due:
+            next_due = tick + DUE_EVERY
+            ok, said = True, []
+            try:
+                with Lock(args.dir, wait=False):
+                    ok, said = capture(due, args.dir)
+            except Busy:
+                next_due = tick + 2.0       # another wgtraf is at work there: look again shortly, do not wait
+            except OSError as e:
+                if not disp.told_lock:      # a directory that cannot be written to: watching still works
+                    disp.told_lock = True
+                    said, ok = ["Nothing that is due can be done from here: %s" % (e.strerror or e)], False
             if said:
                 disp.say(said[-1], not ok, 8)
                 disp.want_poll = True
         if notifier:
             notifier.tick()
-        if disp.dirty or now >= next_draw:
+            for line in notifier.complaints():
+                disp.say(line, True, 8)
+        if disp.dirty or tick >= next_draw:
             try:
                 disp.draw()
             except Exception as e:
                 disp.dirty, mon.error = False, "could not draw: %s" % clean(repr(e))[:100]
-            next_draw = now + 1.0
+            next_draw = tick + 1.0
         if typed and now - started >= args.keys_after:
             ch = typed.pop(0)
             if not ch.isascii():
@@ -4001,7 +4376,13 @@ def run_ui(scr, args, mon, cache, frames, notifier=None, sources=None):
             return
         ch, wide = read_key(scr)
         if ch == -1:
+            # Nothing typed in a tenth of a second is the usual. Nothing, at once, again and again, is
+            # a terminal that has gone away: then this must not spin.
+            idle = idle + 1 if time.monotonic() - tick < 0.02 else 0
+            if idle > 50:
+                time.sleep(0.1)
             continue
+        idle = 0
         if ch == WIDE:
             disp.typed(wide)
             continue
@@ -4034,14 +4415,19 @@ def run_dump(args, mon, cache, frames, notifier=None, quiet=False, sources=None)
         signal.signal(signal.SIGTERM, _stop)
     except (ValueError, OSError):
         pass
-    next_due, seen_errors = 0.0, []
+    next_due, seen_errors, lock_failed = 0.0, [], False
     try:
         while True:
             now = time.time()
             if sources.local and now >= next_due:
                 next_due = now + DUE_EVERY
-                with Lock(args.dir):
-                    said = capture(due, args.dir)[1]
+                try:
+                    with Lock(args.dir):
+                        said = capture(due, args.dir)[1]
+                except OSError as e:        # a directory that cannot be written to: said once, and watched on
+                    said = [] if lock_failed else ["nothing that is due can be done: %s: %s"
+                                                   % (e.strerror or e, e.filename or args.dir)]
+                    lock_failed = True
                 if not quiet:
                     for line in said:
                         print("%s %s" % (time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now)), line), flush=True)
@@ -4057,7 +4443,13 @@ def run_dump(args, mon, cache, frames, notifier=None, quiet=False, sources=None)
                     print("wgtraf: %s" % line, file=sys.stderr, flush=True)
             seen_errors = errors
             flush()
-            time.sleep(args.interval)
+            until = time.monotonic() + args.interval
+            while time.monotonic() < until:
+                time.sleep(max(min(until - time.monotonic(), 0.5), 0.0))
+                if notifier:
+                    notifier.tick()
+                    for line in notifier.complaints():
+                        print("wgtraf: %s" % line, file=sys.stderr, flush=True)
     except Stop:
         return 0
 
@@ -4077,6 +4469,9 @@ def cmd_monitor(a):
             live_dump()     # fail here, in plain text, rather than behind the display
 
     mon.limit = parse_rate(a.alert_rate) if a.alert_rate else None
+    mon.stale_after = max(20.0, 6 * a.interval)
+    if a.dump:                  # the display sets these from its options; with no display, they are as given
+        SHOW["rates"], SHOW["private"] = getattr(a, "rates", None) or "bits", bool(getattr(a, "private", False))
     mon.set_ping(a.ping and frames is None, sources.local if sources else True)
     notifier = make_notifier(a)
     mon.metrics = make_metrics(a)
@@ -4099,9 +4494,27 @@ def cmd_monitor(a):
     except ImportError:
         raise Fail("the display needs Python's curses module, which this system lacks; "
                    "'wgtraf status' and 'wgtraf top' work without it")
-    locale.setlocale(locale.LC_ALL, "")
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        raise Fail("the display needs a terminal (with ssh, 'ssh -t'). Without one, 'wgtraf status' and "
+                   "'wgtraf top' show the tunnels once, and 'wgtraf watch' follows them")
+    for name in ("", "C.UTF-8", "C"):       # a locale named by the caller's machine may not exist on this one
+        try:
+            locale.setlocale(locale.LC_ALL, name)
+            break
+        except locale.Error:
+            continue
+    for sig in ("SIGTERM", "SIGHUP"):       # ended from outside: the terminal is given back as it was
+        try:
+            signal.signal(getattr(signal, sig), _stop)
+        except (AttributeError, ValueError, OSError):
+            pass
     try:
         curses.wrapper(run_ui, a, mon, cache, frames, notifier, sources)
+    except Stop:
+        pass
+    except curses.error as e:
+        raise Fail("the display could not use this terminal (TERM=%s): %s"
+                   % (os.environ.get("TERM", "unset"), e))
     finally:
         if mon.metrics:
             mon.metrics.close()
@@ -4165,9 +4578,11 @@ def cmd_status(a):
 
 def cmd_top(a):
     mon = sample(a)
+    if a.count < 1:
+        raise Fail("--count: at least 1")
     peers = mon.peers(a.sort)[:a.count]
     if a.json:
-        emit(json.dumps([{"name": p.name, "public_key": p.key, "tunnel": p.iface, "state": p.state,
+        emit(json.dumps([{"name": p.name, "public_key": private(p.key), "tunnel": p.iface, "state": p.state,
                           "rx_rate": p.rx_rate, "tx_rate": p.tx_rate, "rx": p.rx, "tx": p.tx}
                          for p in peers], indent=2))
         return 0
@@ -4354,7 +4769,7 @@ def cmd_set(a):
             raise Fail("--nat needs nftables (the nft command)")
         had = has_nat(conf)
         set_nat(conf, a.iface, a.nat == "on")
-        restart = a.nat == "on"
+        restart = restart or a.nat == "on"
         if had and a.nat == "off" and a.iface in up_ifaces():
             # The line that would have removed the table at the next 'down' has just left the file:
             # take the table away now, or the tunnel goes on masquerading with nothing to stop it.
@@ -4412,7 +4827,8 @@ def parse_over(text):
     return "suspend" if text.strip().lower() == "suspend" else parse_limit(text, "--over")[2]
 
 
-def cmd_usage(a):
+def usage_first(a):
+    """Before usage is shown: a count started again if asked for, and the counts brought up to date."""
     if a.reset:
         if not a.iface:
             raise Fail("--reset: say which tunnel the peer is in: wgtraf usage TUNNEL --reset PEER")
@@ -4425,6 +4841,11 @@ def cmd_usage(a):
             write_private(usage_path(a.dir), json.dumps(data, indent=1, sort_keys=True) + "\n")
         emit("%s on %s: the count starts again from nothing" % (p.name or a.reset, a.iface))
     account(a.dir)
+
+
+def cmd_usage(a):
+    with aside(a.json):
+        usage_first(a)
     data, rows = load_usage(a.dir), []
     for name, conf in sorted(load_all(a.dir).items()):
         if a.iface and name != a.iface:
@@ -4524,12 +4945,18 @@ def cmd_peer_add(a):
     hosts = parse_nets(a.ip, "--ip") if a.ip else None
     if hosts and not all(is_host(n) for n in hosts):
         raise Fail("--ip takes single addresses; networks behind the peer go in --allowed-ips")
+    mine = {str(i.ip) for i in iface_networks(conf)}
+    for n in hosts or []:
+        if n.partition("/")[0] in mine:
+            raise Fail("--ip: %s is this tunnel's own address" % n.partition("/")[0])
     if a.allowed_ips:
         allowed = parse_nets(a.allowed_ips)
         addrs = hosts or [n for n in allowed if is_host(n)]
         if private and not addrs:
             addrs = next_free(conf)
-        allowed = allowed + [n for n in (hosts or []) if n not in allowed]
+        # The address the peer is given is one it may use: without it among its AllowedIPs, what the
+        # peer sends from that address would be dropped.
+        allowed = allowed + [n for n in addrs if n not in allowed]
     else:
         addrs = hosts or next_free(conf)
         allowed = addrs
@@ -4545,16 +4972,19 @@ def cmd_peer_add(a):
         if not server:
             raise Fail("the address peers reach this tunnel at is not known yet: add "
                        "--server-endpoint HOST (it is remembered), or give the peer's own --public-key")
-        if not it.get("ListenPort") and not HOST_RE.match(server).group(1):
+        if not it.get("ListenPort") and not host_port(server):
             raise Fail("%s has no ListenPort; give --server-endpoint HOST:PORT" % a.iface)
         if a.qr and not shutil.which("qrencode"):
             raise Fail("--qr needs the qrencode program")
         if a.server_endpoint:
             it.cset("Endpoint", server)
+    plan = client_plan(a, conf, server) if private else None
     expires = parse_when(a.expires, "--expires") if a.expires else None
     quota = parse_quota(a.quota)[2] if a.quota else None
     over = parse_over(a.over) if a.over else None
     limit = parse_limit(a.limit)[2] if a.limit else None
+    if limit or (quota and over != "suspend"):
+        need_tc()
     if a.psk and getattr(a, "psk_stdin", False):
         raise Fail("--psk makes a preshared key and --psk-stdin takes one: not both")
     old = conf.copy()
@@ -4566,7 +4996,19 @@ def cmd_peer_add(a):
     s.cset("Limit", limit)
     tidy_hook(conf, a.dir)
     save(a.dir, a.iface, conf)
-    live = apply(a.dir, a.iface, conf, old)
+    failed = None
+    try:
+        live = apply(a.dir, a.iface, conf, old)
+    except Fail as e:
+        # The peer is in the file by now, with a key that exists nowhere else: whatever went wrong
+        # with the running tunnel, its configuration is still handed over, and then the trouble said.
+        live, failed = True, e
+
+    def done():
+        if failed:
+            raise Fail("%s is in the file, but the running tunnel did not take the change: %s" % (name, failed))
+        return 0
+
     emit("%s added to %s: %s%s" % (name, a.iface, ", ".join(allowed),
                                    "" if live else " (the tunnel is down: applied when it comes up)"))
     if expires:
@@ -4575,12 +5017,12 @@ def cmd_peer_add(a):
         emit("this tunnel's public key, for the other side: %s" % own_public)
         if psk and a.psk and not DRY:
             emit("preshared key, for the other side: %s" % psk)
-        return 0
+        return done()
     if DRY:
         emit("(dry run: no configuration made for the peer)")
         return 0
-    hand_over(a, conf, name, private, addrs, own_public, psk, server, client_keepalive)
-    return 0
+    hand_over(a, conf, name, private, addrs, own_public, psk, plan, client_keepalive)
+    return done()
 
 
 def server_for(a, it):
@@ -4589,7 +5031,7 @@ def server_for(a, it):
     if not server:
         raise Fail("the address peers reach this tunnel at is not known yet: add "
                    "--server-endpoint HOST (it is remembered)")
-    if not it.get("ListenPort") and not HOST_RE.match(server).group(1):
+    if not it.get("ListenPort") and not host_port(server):
         raise Fail("%s has no ListenPort; give --server-endpoint HOST:PORT" % a.iface)
     if a.qr and not shutil.which("qrencode"):
         raise Fail("--qr needs the qrencode program")
@@ -4598,8 +5040,11 @@ def server_for(a, it):
     return server
 
 
-def hand_over(a, conf, name, private, addrs, own_public, psk, server, client_keepalive):
-    """Print, or write to a file, the configuration for a peer whose key pair was made here."""
+def client_plan(a, conf, server):
+    """What a peer's configuration holds besides its key: (what it routes here, its DNS, where it
+    reaches this side). Worked out, and with it everything that can be wrong with the request, before
+    anything is changed: once the peer is saved its new key exists nowhere but in memory, and a
+    mistake found only then would lose it."""
     it = conf.interface
     if a.full_tunnel:
         reach = ["0.0.0.0/0", "::/0"]
@@ -4608,17 +5053,35 @@ def hand_over(a, conf, name, private, addrs, own_public, psk, server, client_kee
     else:
         reach = [str(i.network) for i in iface_networks(conf)] or ["0.0.0.0/0", "::/0"]
     dns = parse_dns(a.client_dns, "--client-dns") if a.client_dns else it.cget("ClientDNS")
-    text = client_config(name, a.iface, private, addrs, own_public, psk,
-                         with_port(server, it.get("ListenPort")), reach, dns, client_keepalive, it.get("MTU"))
     if a.out:
-        if os.path.realpath(os.path.dirname(os.path.abspath(a.out))) == os.path.realpath(a.dir):
+        where = os.path.dirname(os.path.abspath(a.out))
+        if os.path.realpath(where) == os.path.realpath(a.dir):
             raise Fail("-o: not in %s, where it would be taken for a tunnel of this host" % a.dir)
-        fd = os.open(a.out, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:      # a new file: never over another
-            f.write(text)
-        emit("configuration for %s written to %s (it holds the peer's private key, which is kept "
-             "nowhere else)" % (name, a.out))
-    else:
+        if os.path.lexists(a.out):
+            raise Fail("-o: %s is there already, and a configuration is never written over a file" % a.out)
+        if not os.path.isdir(where):
+            raise Fail("-o: there is no directory %s" % where)
+    return reach, dns, with_port(server, it.get("ListenPort"))
+
+
+def hand_over(a, conf, name, private, addrs, own_public, psk, plan, client_keepalive):
+    """Print, or write to a file, the configuration for a peer whose key pair was made here."""
+    it = conf.interface
+    reach, dns, endpoint = plan
+    text = client_config(name, a.iface, private, addrs, own_public, psk, endpoint, reach, dns,
+                         client_keepalive, it.get("MTU"))
+    written = False
+    if a.out:
+        try:
+            fd = os.open(a.out, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:      # a new file: never over another
+                f.write(text)
+            written = True
+            emit("configuration for %s written to %s (it holds the peer's private key, which is kept "
+                 "nowhere else)" % (name, a.out))
+        except OSError as e:        # it is not lost for that: here it is instead
+            emit("could not write %s (%s): the configuration follows here instead" % (a.out, e.strerror or e))
+    if not written:
         emit("")
         emit("# Configuration for %s. Its private key is kept nowhere else: save this now." % name)
         emit(text.rstrip("\n"))
@@ -4636,12 +5099,17 @@ def cmd_peer_rekey(a):
         raise Fail("%s has no address of its own among its AllowedIPs to put in a configuration" % who)
     client_keepalive = check_int(a.client_keepalive, "--client-keepalive", 0, 65535)
     server = server_for(a, it)
+    plan = client_plan(a, conf, server)
     old, was = conf.copy(), p.get("PublicKey")
     private = gen_private()
     p.set("PublicKey", public_of(private))
     save(a.dir, a.iface, conf)
-    if not p.suspended:
-        apply(a.dir, a.iface, conf, old)
+    failed = None
+    try:
+        if not p.suspended:
+            apply(a.dir, a.iface, conf, old)
+    except Fail as e:               # the new key is handed over all the same: it is the only copy
+        failed = e
     if DRY:
         emit("(dry run: no key made)")
         return 0
@@ -4653,7 +5121,9 @@ def cmd_peer_rekey(a):
         write_private(usage_path(a.dir), json.dumps(data, indent=1, sort_keys=True) + "\n")
     emit("%s on %s has a new key: its old configuration no longer works" % (who, a.iface))
     hand_over(a, conf, p.name or who, private, addrs, public_of(it.get("PrivateKey") or ""),
-              p.get("PresharedKey"), server, client_keepalive)
+              p.get("PresharedKey"), plan, client_keepalive)
+    if failed:
+        raise Fail("the new key is in the file, but the running tunnel did not take the change: %s" % failed)
     return 0
 
 
@@ -4674,7 +5144,8 @@ def cmd_rekey(a):
 
 
 def cmd_stale(a):
-    account(a.dir)
+    with aside(a.json):
+        account(a.dir)
     now, data, rows = time.time(), load_usage(a.dir), []
     if a.iface:
         load(a.dir, a.iface)
@@ -4699,8 +5170,8 @@ def cmd_stale(a):
                  local(seen) if seen else "never (known since %s)" % local(since),
                  int((now - (seen or since)) // 86400)] for n, p, seen, since in rows]):
             emit(line)
-    if a.suspend:
-        for n, p, _, _ in rows:
+    with aside(a.json):
+        for n, p, _, _ in rows if a.suspend else ():
             suspend(a.dir, n, p.get("PublicKey"), why="has not connected for %d days, so suspended" % days)
     return 0
 
@@ -4739,6 +5210,8 @@ def cmd_peer_set(a):
         n = 0 if cleared(a.keepalive) else check_int(a.keepalive, "--keepalive", 0, 65535)
         p.set("PersistentKeepalive", str(n) if n else None)
     psk = None
+    if a.new_psk and a.no_psk:
+        raise Fail("--new-psk gives it a preshared key and --no-psk takes it away: not both")
     if a.new_psk:
         psk = gen_psk()
         p.set("PresharedKey", psk)
@@ -4750,16 +5223,25 @@ def cmd_peer_set(a):
         p.cset("Quota", None if cleared(a.quota) else parse_quota(a.quota)[2])
     if a.over is not None:
         p.cset("Over", None if cleared(a.over) else parse_over(a.over))
-        tidy_hook(conf, a.dir)
+    again = (a.quota is not None or a.over is not None) and p.cget("Held") == "throttle"
+    if again:
+        # It is being held to a rate under the rule that has just been changed: it is let go, and
+        # judged anew below by the rule as it now is (a higher quota, another rate, suspension).
+        p.cset("Held", None)
     if a.limit is not None:
         p.cset("Limit", None if cleared(a.limit) else parse_limit(a.limit)[2])
-        tidy_hook(conf, a.dir)
+    if (a.limit is not None and not cleared(a.limit)) or \
+            ((a.quota is not None or a.over is not None) and quota_of(p) and over_of(p) is not None):
+        need_tc()
+    tidy_hook(conf, a.dir)
     if not save(a.dir, a.iface, conf, keep=not (a.new_psk or a.no_psk)):
         emit("%s: nothing to change" % a.peer)
         return 0
     if not p.suspended:
         apply(a.dir, a.iface, conf, old)
     emit("%s on %s updated" % (p.name or a.peer, a.iface))
+    if again and not DRY:
+        account(a.dir)
     if a.expires is not None and p.suspended:
         emit("it is still suspended: 'wgtraf resume %s %s' brings it back" % (a.iface, p.name or a.peer))
     if a.quota is not None and p.cget("Held") == "quota":
@@ -4792,6 +5274,8 @@ def cmd_peer_list(a):
 
 def cmd_feed(a):
     """What 'wgtraf --host' runs on each host: a sample a line, as JSON, with no secret in it."""
+    if not a.interval >= 0.2:
+        raise Fail("--interval must be at least 0.2 seconds")
     cache, sent = ConfCache(a.dir), 0
     mon = Monitor()
     mon.set_ping(a.ping)
@@ -4846,7 +5330,7 @@ def cmd_link(a):
         if not where:
             raise Fail("%s: say at what name or address the other end reaches this machine" % option)
         where = check_host(where)
-        if HOST_RE.match(where).group(1):
+        if host_port(where):
             raise Fail("%s takes a host; the port is --port" % option)
         reach.append(where)
     behind = [parse_nets(a.routes_a, "--routes-a") if a.routes_a else [],
@@ -4883,7 +5367,8 @@ def cmd_link(a):
                       + (["--port", str(ports[i])] if ports[i] else []), "making the tunnel")
             made.append(i)
             key = [x.split(": ", 1)[1].strip() for x in said if x.startswith("public key: ")]
-            port = [re.search(r"\d+", x).group(0) for x in said if x.startswith("listening on UDP port ")]
+            port = [m.group(0) for m in (re.search(r"[0-9]+", x) for x in said
+                                        if x.startswith("listening on UDP port ")) if m]
             if not key or not port:
                 raise Fail("%s: the wgtraf there did not say its public key and port: is it this version?" % hosts[i])
             keys[i], ports[i] = check_key(key[0]), check_int(port[0], "its port", 1, 65535)
@@ -4905,10 +5390,19 @@ def cmd_link(a):
         for what, wanted, doing in (("enable", a.boot, "having it start at boot"), ("up", a.up, "bringing it up")):
             for i in (0, 1) if wanted else ():
                 on(i, [what, names[i]], doing)
-    except Fail as e:
-        for i in made:      # leave nothing half made
-            runner.run(None if hosts[i] == "local" else hosts[i], ["remove", names[i], "--purge"])
-        raise Fail("%s. What had been made was removed again" % e)
+    except BaseException as e:      # a failure, or Ctrl-C: leave nothing half made, and say what was done
+        left = []
+        for i in made:
+            try:
+                if not runner.run(None if hosts[i] == "local" else hosts[i], ["remove", names[i], "--purge"])[0]:
+                    left.append(i)
+            except Exception:
+                left.append(i)
+        if not isinstance(e, Fail):
+            raise
+        raise Fail("%s.%s" % (e, "" if not made else " What had been made was removed again" if not left else
+                              " What had been made could not be removed: %s"
+                              % "; ".join("on %s, 'wgtraf remove %s --purge'" % (hosts[i], names[i]) for i in left)))
     finally:
         runner.close()
     for i in (0, 1):
@@ -5058,13 +5552,24 @@ def doctor(d, iface, ident=None):
             "'wgtraf apply %s' brings the tunnel in line with its file" % iface)
         return out
     nets = p.values("AllowedIPs")
-    if sorted(split_list(row["allowed"])) != sorted(str(ipaddress.ip_network(n, strict=False)) for n in nets):
+    def tidy(n):
+        try:
+            return str(ipaddress.ip_network(n, strict=False))
+        except ValueError:
+            return n
+
+    if sorted(split_list(row["allowed"])) != sorted(tidy(n) for n in nets):
         say("warn", "the running tunnel routes %s to %s, the file says %s" % (row["allowed"] or "nothing", who,
                                                                             ", ".join(nets) or "nothing"),
             "'wgtraf apply %s' brings it in line" % iface)
     own = public_of(it.get("PrivateKey") or "")
     reach = it.cget("Endpoint")
-    reach = with_port(reach, live["port"]) if reach and live["port"] else reach
+    try:
+        reach = with_port(reach, live["port"]) if reach and live["port"] else reach
+    except Fail:
+        say("warn", "the note in the file of where peers reach this tunnel is not HOST or HOST:PORT: %s"
+            % clean(reach)[:60], "'wgtraf peer add ... --server-endpoint HOST' puts it right")
+        reach = None
     hints = ["on the peer's side: Endpoint must be %s" % (reach or "this host's public address and port %s" % live["port"]),
              "on the peer's side: PublicKey (of this side) must be %s" % own,
              "PresharedKey must be the same on both sides: this side has %s" % ("one" if row["psk"] else "none"),
@@ -5142,8 +5647,8 @@ def check_conf(d, name, conf, ports):
     for s in conf.sections:
         for line in s.lines[1 if s.kind else 0:]:
             bare = line.split("#", 1)[0].strip()
-            m = KV.match(bare)
-            if bare and not (m and s.kind and re.sub(r"\s+", "", m.group(1)).lower() in KNOWN_KEYS[s.kind]):
+            m = kv(bare)
+            if bare and not (m and s.kind and re.sub(r"\s+", "", m[0]).lower() in KNOWN_KEYS[s.kind]):
                 out.append(("warning", "a line wgtraf does not understand, which wg or wg-quick may: %s"
                             % clean(bare)[:60]))
     own = None
@@ -5249,7 +5754,7 @@ def cmd_check(a):
 
 def build_parser():
     common = argparse.ArgumentParser(add_help=False)
-    common.add_argument("--dir", metavar="DIR", default=os.environ.get("WGTRAF_DIR", DEFAULT_DIR),
+    common.add_argument("--dir", metavar="DIR", default=os.environ.get("WGTRAF_DIR") or DEFAULT_DIR,
                         help="where the tunnel files are (default %s, or $WGTRAF_DIR)" % DEFAULT_DIR)
     common.add_argument("-n", "--dry-run", action="store_true",
                         help="show the commands and the change to the file, do nothing")
@@ -5262,7 +5767,9 @@ def build_parser():
     sub = p.add_subparsers(dest="cmd", metavar="COMMAND")
 
     def cmd(parent, name, fn, text, lock=True):
-        sp = parent.add_parser(name, parents=[common], help=text, description=text[0].upper() + text[1:] + ".")
+        # No abbreviations: '--s' must not come to mean --suspend, nor '--p' --purge.
+        sp = parent.add_parser(name, parents=[common], help=text, description=text[0].upper() + text[1:] + ".",
+                               allow_abbrev=False)
         sp.set_defaults(fn=fn, lock=lock)
         return sp
 
@@ -5293,8 +5800,7 @@ def build_parser():
         sp.add_argument("--host", action="append", metavar="HOSTS",
                         help="show the tunnels of these machines, reached over SSH, instead of this one's: "
                              "a comma list; 'local' in it is this machine. Each needs wgtraf installed")
-        sp.add_argument("--ssh", metavar="CMD", help="the SSH command (default: ssh -o BatchMode=yes "
-                                                     "-o ConnectTimeout=10)")
+        sp.add_argument("--ssh", metavar="CMD", help="the SSH command (default: %s)" % SSH_DEFAULT)
         sp.add_argument("--remote-wgtraf", metavar="CMD", help="how wgtraf is run on the other machines "
                                                                "(default: wgtraf)")
 
@@ -5371,9 +5877,11 @@ def build_parser():
     sp.add_argument("iface", metavar="TUNNEL")
     sp.add_argument("peer", nargs="?", metavar="PEER", help="a peer's name or public key")
 
+    # No lock for the whole of it: each step takes this machine's lock when it runs here, and a step
+    # that reaches this machine over SSH (its own name given as a host) would wait for ours for ever.
     sp = cmd(sub, "link", cmd_link, "join two machines by a tunnel: it is made at both ends, each with the "
                                     "other as its peer; 'local' is this machine, any other is reached over SSH "
-                                    "and needs wgtraf installed")
+                                    "and needs wgtraf installed", lock=False)
     sp.add_argument("a", metavar="HOST-A")
     sp.add_argument("b", metavar="HOST-B")
     sp.add_argument("--network", required=True, metavar="NET", help="the link's own network, e.g. 10.90.0.0/30: "
@@ -5395,8 +5903,7 @@ def build_parser():
     sp.add_argument("--boot", action="store_true", help="start both ends at boot")
     sp.add_argument("--psk", action="store_true", help="a preshared key as well: HOST-A makes it and HOST-B is "
                     "handed it over the SSH connection, never on a command line")
-    sp.add_argument("--ssh", metavar="CMD", help="the SSH command (default: ssh -o BatchMode=yes "
-                                                 "-o ConnectTimeout=10)")
+    sp.add_argument("--ssh", metavar="CMD", help="the SSH command (default: %s)" % SSH_DEFAULT)
     sp.add_argument("--remote-wgtraf", metavar="CMD", help="how wgtraf is run on the other machine (default: wgtraf)")
 
     sp = cmd(sub, "undo", cmd_undo, "put a tunnel's file back as it was before the last change, and the running "
@@ -5591,7 +6098,22 @@ def main(argv=None):
     except Fail as e:
         print("wgtraf: %s" % e, file=sys.stderr)
         return 1
-    except OSError as e:
+    except BrokenPipeError:         # 'wgtraf ... | head': whoever was reading has enough
+        try:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        except (OSError, ValueError):
+            pass
+        return 0
+    except Stop:
+        return 0
+    except Exception as e:
+        if isinstance(e, OSError) or os.environ.get("WGTRAF_DEBUG"):
+            raise
+        # A fault in wgtraf, or a file stranger than it foresaw: one line, not a page of traceback.
+        print("wgtraf: that went wrong inside wgtraf (%s: %s). Run it again with WGTRAF_DEBUG=1 in the "
+              "environment to see where, and please report it" % (type(e).__name__, clean(str(e))[:200]),
+              file=sys.stderr)
+        return 2
         root = hasattr(os, "geteuid") and os.geteuid() != 0
         print("wgtraf: %s%s%s" % (e.strerror or e, ": %s" % e.filename if e.filename else "",
                                    " (wgtraf needs root)" if root else ""), file=sys.stderr)

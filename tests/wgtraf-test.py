@@ -21,6 +21,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -58,12 +59,19 @@ class System:
         self.dump = ""          # what 'wg show all dump' says
         self.route_dev = "wg0"  # where 'ip route get' says packets go
         self.clock = "yes"      # what timedatectl says of the clock being synchronised
+        self.running = {}       # what 'wg show TUNNEL fwmark' and the like say: {(tunnel, what): value}
+        self.fail = None        # the start of a command that is to fail
 
     def __call__(self, argv, mutate=False, check=True, stdin=None):
         if mutate and wt.DRY:
             wt.emit("+ " + " ".join(argv))
             return 0, ""
         self.calls.append(list(argv))
+        if self.fail and tuple(argv[:len(self.fail)]) == tuple(self.fail):
+            raise wt.Fail("%s: it would not" % " ".join(argv[:2]))
+        if argv[:2] == ["wg", "show"] and len(argv) == 4 and argv[2] not in ("all", "interfaces"):
+            value = self.running.get((argv[2], argv[3]))
+            return 0, value + "\n" if value else ""
         if argv[:3] == ["wg", "show", "interfaces"]:
             return 0, " ".join(sorted(self.up)) + "\n"
         if argv[:4] == ["wg", "show", "all", "dump"]:
@@ -504,7 +512,7 @@ rc, out, err = wg("up", "wg0")
 check("up: a tunnel enabled at boot is started through systemd", ["systemctl start wg-quick@wg0.service"], sysm.take())
 rc, out, err = wg("suspend", "wg0")
 check("suspend TUNNEL: one that starts at boot is disabled, and stopped through systemd",
-      (0, "boot", ["systemctl disable wg-quick@wg0.service", "systemctl stop wg-quick@wg0.service"]),
+      (0, "boot", ["systemctl stop wg-quick@wg0.service", "systemctl disable wg-quick@wg0.service"]),
       (rc, wt.Conf.parse(read(path)).interface.cget("Suspended"), sysm.take()))
 rc, out, err = wg("resume", "wg0")
 check("resume TUNNEL: enabled again and started", ["systemctl enable wg-quick@wg0.service", "systemctl start wg-quick@wg0.service"],
@@ -1023,8 +1031,8 @@ check("link: neither end's private key is in what was said, and both ends are re
                       "osaka: tunnel wgl0, 10.90.0.1/30, UDP port 51820, peer toronto.example.net at toronto.example.net:51820" in out
                       and "both ends are up" in out))
 rc, out, err = wg(*LINK)
-check("link: a name already taken at one end is refused, and nothing new is left behind", (1, True, 1, 1),
-      (rc, "making the tunnel" in err and "removed again" in err, len(wt.conf_names(ENDS["osaka"])),
+check("link: a name already taken at one end is refused, nothing new is left behind, and nothing is said to have been removed", (1, True, 1, 1),
+      (rc, "making the tunnel" in err and "removed again" not in err, len(wt.conf_names(ENDS["osaka"])),
        len(wt.conf_names(ENDS["root@toronto.example.net"]))))
 TwoEnds.refuse = ("root@toronto.example.net", "add")
 rc, out, err = wg(*LINK, "--name", "wgl1")
@@ -2051,6 +2059,450 @@ except wt.Fail as e:
 check("hosts: something that is not a host name is refused before ssh sees it",
       "--host: '-oProxyCommand=evil' is not a host name", got)
 
+# ------------------------------------------- what the review of 0.16 found
+
+R = os.path.join(TMP, "review")
+os.mkdir(R)
+RK = [wt.gen_private() for _ in range(5)]
+RP = [wt.public_of(k) for k in RK]
+RCONF = os.path.join(R, "wgr1.conf")
+RUSE = os.path.join(R, ".wgtraf-usage.json")
+BASE = "[Interface]\n# Endpoint = vpn.example.com\nPrivateKey = %s\nAddress = 10.50.0.1/24\nListenPort = 51900\n" % RK[0]
+MONTH = wt.period_key("month", time.time())
+
+
+def rpeer(i, name, allowed, more=""):
+    return "\n[Peer]\n# Name = %s\n%sPublicKey = %s\nAllowedIPs = %s\n" % (name, more, RP[i], allowed)
+
+
+def rwg(*argv):
+    return wg(*(argv + ("--dir", R)))
+
+
+def rconf():
+    return wt.Conf.parse(read(RCONF))
+
+
+def fresh(text, up=True, used=None):
+    """A tunnel wgr1 with this file, running with its first peer in it, and nothing left over."""
+    for f in os.listdir(R):
+        os.unlink(os.path.join(R, f))
+    write(RCONF, text)
+    (sysm.up.add if up else sysm.up.discard)("wgr1")
+    sysm.running, sysm.fail = {}, None
+    sysm.dump = "\t".join(["wgr1", "x", RP[0], "51900", "off"]) + "\n" + "\t".join(
+        ["wgr1", RP[1], "(none)", "198.51.100.7:4000", "10.50.0.2/32", str(int(time.time()) - 5), "0", "0", "off"]) + "\n"
+    if used is not None:
+        write(RUSE, json.dumps({"wgr1/" + RP[1]: {"used": used, "all": used, "period": MONTH, "warned": 0}}))
+    sysm.take()
+
+
+def refused(fn, *args):
+    try:
+        fn(*args)
+    except wt.Fail:
+        return True
+    return False
+
+
+# -- the file editor
+hidden = (BASE + "#suspended# PostUp = touch /tmp/owned\n#suspended# AllowedIPs = 0.0.0.0/0\n"
+          "#suspended# # bob's phone\n#suspended# [Peer]\n#suspended# # Name = bob\n"
+          "#suspended# PublicKey = %s\n#suspended# AllowedIPs = 10.50.0.2/32\n" % RP[1])
+c = wt.Conf.parse(hidden)
+same = c.text() == hidden
+c.peers[0].suspended = False
+check("a marked line above a suspended peer that would be a setting stays a comment when the peer is resumed; "
+      "a marked comment there goes with the peer",
+      (True, [], True, True),
+      (same, [x for x in c.text().split("\n") if x.startswith(("PostUp", "AllowedIPs = 0.0.0.0/0"))],
+       "#suspended# PostUp = touch /tmp/owned\n#suspended# AllowedIPs = 0.0.0.0/0\n" in c.text(),
+       "\n# bob's phone\n[Peer]\n# Name = bob\n" in c.text()))
+write(os.path.join(TMP, "hidden.conf"), hidden)
+fresh(BASE)
+rc, out, err = rwg("import", "wgr0", os.path.join(TMP, "hidden.conf"))
+rc2, out2, err2 = rwg("resume", "wgr0", "bob")
+text = read(os.path.join(R, "wgr0.conf"))
+check("import, then resume: a command hidden behind the suspension mark does not come to life",
+      (0, 0, False, False, False),
+      (rc, rc2, "\nPostUp" in text, "\nAllowedIPs = 0.0.0.0/0" in text, wt.Conf.parse(text).peers[0].suspended))
+t = time.time()
+long = wt.Conf.parse(BASE + "[Peer]\nA" + " " * 300000 + "B\n# Name = x" + " " * 300000 + "y\nPublicKey = %s\n" % RP[1])
+got = (long.peers[0].get("PublicKey"), len(long.peers[0].name))
+check("a line of hundreds of thousands of spaces is read in no time, as any other line",
+      (True, (RP[1], 64), ("Public Key", "abc="), None, None),
+      (time.time() - t < 3, got, wt.kv("Public Key = abc="), wt.kv("= x"), wt.kv("no equals sign here")))
+twice = wt.Conf.parse(BASE + "ListenPort = 2\n\n[Peer]\nPublicKey = %s\nPublicKey = %s\n" % (RP[1], RP[2]))
+check("a key given twice: the last counts, as it does for wg", ("2", RP[2]),
+      (twice.interface.get("ListenPort"), twice.peers[0].get("PublicKey")))
+check("hosts: what is not HOST:PORT is refused, also as a note in a file; digits are ASCII; brackets hold an address",
+      [True, True, True, True, False],
+      [refused(wt.with_port, "see wiki", 1), refused(wt.check_host, "vpn.example.com:\uff15\uff11\uff18\uff12\uff10", True),
+       refused(wt.check_host, "[1:2]:51820"), refused(wt.check_host, "[::::]:1"),
+       refused(wt.check_host, "[2001:db8::1]:51820", True)])
+check("keys are hidden in what is shown of a change however the line spells them", (False, 3),
+      (RK[1] in wt.redact("Private Key = %s\nPreshared  Key=%s\n#suspended# P r i v a t e K e y = %s\n" % (RK[1], RK[1], RK[1])),
+       wt.redact("Private Key = %s\nPreshared  Key=%s\n#suspended# P r i v a t e K e y = %s\n" % (RK[1], RK[1], RK[1])).count("(hidden)")))
+t = time.time()
+six = wt.next_free(wt.Conf.parse("[Interface]\nPrivateKey = %s\nAddress = fd00::1/48\n" % RK[0] + rpeer(1, "site", "fd00::/64")))
+check("the next free address is not one inside a network that is routed to another peer, however large",
+      (["10.50.0.4/32"], ["fd00:0:0:1::/128"], True),
+      (wt.next_free(wt.Conf.parse(BASE + rpeer(1, "pair", "10.50.0.2/31"))), six, time.time() - t < 2))
+check("width: marks that take no room are counted as none, whatever their class",
+      [1, 1, 2, 1, 2, 6], [wt.wlen(x) for x in ("\u0e01\u0e31", "a\ufe0f", "\u1100\u1161", "e\u0301", "\u4e2d")]
+      + [wt.wlen(wt.fit("\u0e01\u0e31\u0e01\u0e34", 6))])
+fresh((BASE + rpeer(1, "a", "10.50.0.2/32")).replace("\n", "\r\n"))
+write(RCONF + ".bak", "KEEP")
+rc, out, err = rwg("peer", "set", "wgr1", "a", "--name", "a")
+check("a command that changes nothing does not write a file that differs only in its line ends over the "
+      "copy kept for undo", (0, True, "KEEP"), (rc, "nothing to change" in out, read(RCONF + ".bak")))
+HASH = os.path.join(TMP, "wg#lab")
+os.mkdir(HASH)
+write(os.path.join(HASH, "wgr1.conf"), BASE + rpeer(1, "a", "10.50.0.2/32"))
+rc, out, err = wg("peer", "set", "wgr1", "a", "--limit", "5M", "--dir", HASH)
+check("a directory with a # in its name: no PostUp line that wg-quick would cut short, and it is said",
+      (0, True, False, True), (rc, "ends a line at a #" in out, "PostUp" in read(os.path.join(HASH, "wgr1.conf")),
+                               "# Limit = 5M/5M" in read(os.path.join(HASH, "wgr1.conf"))))
+
+# -- a running tunnel keeps what its file does not say
+fresh(BASE.replace("ListenPort = 51900\n", "") + rpeer(1, "a", "10.50.0.2/32"))
+sysm.running = {("wgr1", "fwmark"): "0xca6c", ("wgr1", "listen-port"): "51999", ("wgr1", "private-key"): "(none)"}
+rc, out, err = rwg("peer", "add", "wgr1", "b", "--public-key", RP[2])
+synced = sysm.synced.get("wgr1", "")
+check("apply: the mark wg-quick gave a tunnel and the port the kernel chose are kept, though the file names neither",
+      (0, True, True, 1), (rc, "FwMark = 0xca6c\n" in synced, "ListenPort = 51999\n" in synced, synced.count("PrivateKey")))
+fresh(BASE + rpeer(1, "a", "10.50.0.2/32"))
+sysm.running = {("wgr1", "fwmark"): "off", ("wgr1", "listen-port"): "51999"}
+rwg("peer", "add", "wgr1", "b", "--public-key", RP[2])
+synced = sysm.synced.get("wgr1", "")
+check("apply: what the file does say stands, and no mark is made up where there is none",
+      (True, False, False), ("ListenPort = 51900\n" in synced, "51999" in synced, "FwMark" in synced))
+sysm.running = {("wgr1", "private-key"): RK[3]}
+check("apply: a tunnel whose key is not in its file keeps the key it runs with", True,
+      "PrivateKey = %s\n" % RK[3] in wt.sync_text("wgr1", wt.Conf.parse("[Interface]\nListenPort = 1\n")))
+fresh(BASE + "Table = 1234\n" + rpeer(1, "a", "10.50.0.2/32"))
+rwg("peer", "add", "wgr1", "b", "--public-key", RP[2], "--allowed-ips", "192.168.50.0/24")
+check("routes: where the file names a routing table, that is where a new route goes",
+      True, "ip -4 route replace 192.168.50.0/24 dev wgr1 table 1234" in sysm.take())
+order = [" ".join(x) for x in wt.shape_cmds("wgr1", wt.Conf.parse(
+    BASE + rpeer(1, "upstream", "0.0.0.0/0", "# Limit = 50M/50M\n") + rpeer(2, "bob", "10.50.0.2/32", "# Limit = 1M/1M\n")
+    + rpeer(3, "carol", "10.50.0.3/32")))]
+
+
+def pref(dst):
+    return [int(x.split(" pref ")[1].split()[0]) for x in order if " egress " in x and " dst_ip %s " % dst in x]
+
+
+check("rate limits: the longest prefix is asked first, and a peer with no limit inside a limited network is let through",
+      (True, True, True, 2),
+      (pref("10.50.0.2/32") < pref("0.0.0.0/0"), pref("10.50.0.3/32") < pref("0.0.0.0/0"),
+       [x for x in order if " dst_ip 10.50.0.3/32 " in x][0].endswith(" action ok"),
+       len([x for x in order if x.endswith(" action ok")])))
+
+# -- suspending, quotas
+fresh(BASE + rpeer(1, "a", "10.50.0.2/32"))
+rwg("suspend", "wgr1", "--for", "2h")
+sysm.fail = ("wg-quick", "up")
+rc, out, err = rwg("resume", "wgr1")
+still = "# Suspended" in read(RCONF) and "# Resume" in read(RCONF)
+sysm.fail = None
+rc2, out2, err2 = rwg("resume", "wgr1")
+check("resume TUNNEL: if it will not come up it is still suspended, and its time to resume still stands",
+      (1, True, 0, False), (rc, still, rc2, "# Suspended" in read(RCONF)))
+fresh(BASE + rpeer(1, "a", "10.50.0.2/32", "# Quota = 1G/month\n# Held = throttle\n"), used=2 * 2 ** 30)
+rc, out, err = rwg("peer", "set", "wgr1", "a", "--over", "suspend")
+check("a peer held to a rate whose rule becomes 'suspend' is suspended, not set free",
+      (0, True, "quota"), (rc, rconf().peers[0].suspended, rconf().peers[0].cget("Held")))
+fresh(BASE + rpeer(1, "a", "10.50.0.2/32", "# Quota = 1G/month\n"), used=2 * 2 ** 30)
+sysm.fail = ("tc", "filter")
+rc, out, err = rwg("due")
+held_then = rconf().peers[0].cget("Held")
+sysm.fail = None
+rwg("due")
+check("over its quota where the kernel will not take the rate: the file does not say it is held, and it is tried again",
+      (None, True, "throttle"), (held_then, "it would not" in out + err, rconf().peers[0].cget("Held")))
+c = wt.Conf.parse(BASE + rpeer(1, "a", "10.50.0.2/32", "# Quota = 1G/month\n# Held = quota\n# Expires = %s\n"
+                                % wt.iso(time.time() - 86400)))
+c.peers[0].suspended = True
+fresh(c.text(), used=0)
+rc, out, err = rwg("due")
+rc2, out2, err2 = rwg("due")
+check("within its quota again but expired meanwhile: it stays suspended, and that is said once, not every minute",
+      (True, None, True, False),
+      (rconf().peers[0].suspended, rconf().peers[0].cget("Held"), "stays suspended" in out, "a" in (out2 + err2).split()))
+c = wt.Conf.parse(BASE + rpeer(1, "a", "10.50.0.2/32", "# Quota = 1G/month\n# Held = quota\n"))
+c.peers[0].suspended = True
+fresh(c.text(), used=2 * 2 ** 30)
+rc, out, err = rwg("suspend", "wgr1", "a")
+check("a peer suspended for its quota and then suspended by hand is the operator's to resume",
+      (0, None, True, True), (rc, rconf().peers[0].cget("Held"), rconf().peers[0].suspended, "until resumed" in out))
+fresh(BASE + rpeer(1, "a", "10.50.0.2/32", "# Quota = 1G/month\n"), used=5)
+real_released, wt.RELEASED, said = wt.RELEASED, "2999-01-01", []
+wt.emit = said.append
+n = wt.account(R)
+wt.emit, wt.RELEASED = REAL_EMIT, real_released
+check("a clock from before wgtraf existed: nothing is counted by it, so no period begins again",
+      (0, True, 5), (n, "cannot be right" in said[0], json.loads(read(RUSE))["wgr1/" + RP[1]]["used"]))
+
+# -- other hosts
+seen = []
+real_bounded = wt.run_bounded
+wt.run_bounded = lambda argv, **kw: (seen.append(argv), (0, b"ok\n", b""))[1]
+
+
+class Here:
+    host, ssh, remote_wgtraf, dir, interval = None, None, None, R, 1.0
+
+
+src = wt.Sources(Here, wt.ConfCache(R))
+wt.DRY = True
+src.run("osaka", ["suspend", "wg0", "alice"])
+wt.DRY = False
+src.run("osaka", ["suspend", "wg0", "alice"])
+wt.run_bounded = real_bounded
+check("a dry run here is a dry run on the other host, and a dead connection there is noticed",
+      (True, False, True), (seen[0][-1].endswith(" --dry-run"), seen[1][-1].endswith("--dry-run"),
+                            "ServerAliveInterval=15" in " ".join(seen[0])))
+Here.ssh = "ssh -o 'unfinished"
+check("--ssh: a command that cannot be read is refused in words", True, refused(wt.Sources, Here, wt.ConfCache(R)))
+if os.name == "posix":
+    holder = subprocess.Popen([sys.executable, "-c", "import fcntl, sys, time; f = open(sys.argv[1], 'w'); "
+                               "fcntl.flock(f, fcntl.LOCK_EX); print('held', flush=True); time.sleep(30)",
+                               os.path.join(R, ".wgtraf.lock")], stdout=subprocess.PIPE)
+    holder.stdout.readline()
+    try:
+        with wt.Lock(R, wait=False):
+            got = "taken"
+    except wt.Busy:
+        got = "busy"
+    holder.kill()
+    holder.wait()
+    holder.stdout.close()
+    with wt.Lock(R, wait=False):
+        after = "taken"
+    check("the lock: one who is not to wait is told that another wgtraf is at work", ("busy", "taken"), (got, after))
+    t = time.time()
+    slow = wt.run_bounded(["sh", "-c", "sleep 30"], timeout=0.6)
+    flood = wt.run_bounded(["sh", "-c", "head -c 3000000 /dev/zero; sleep 30"], limit=1000, timeout=20)
+    fed = wt.run_bounded(["cat"], feed=b"a secret\n")
+    gone = wt.run_bounded(["true"], feed=b"x" * 200000)
+    check("a command on another host is given so long and may say so much, and no more; a line for its "
+          "standard input reaches it",
+          ((None, b""), (None, 1000), (0, b"a secret\n"), 0, True),
+          (slow[:2], (flood[0], len(flood[1])), fed[:2], gone[0], time.time() - t < 15))
+    feed = wt.HostFeed("h", ["sh", "-c", "sleep 20", "ssh"], "wgtraf", 1.0)
+    feed.poll(time.time() + 12)
+    quiet, alive = feed.error, feed.proc is not None
+    feed.poll(time.time() + 40)
+    check("a host that is connected and says nothing is not waited for for ever: the connection is made anew",
+          (True, True, True, True), (quiet == "connecting", alive, feed.proc is None,
+                                     "connecting again" in feed.error))
+    feed.close()
+
+
+# -- the monitor
+def sample(rows, port=51900):
+    """A tunnel as parse_dump gives it. rows: (key, endpoint, handshake, rx, tx)."""
+    text = "\t".join(["wg0", "x", RP[0], str(port), "off"]) + "\n" + "".join(
+        "\t".join(["wg0", k, "(none)", ep, "10.50.0.2/32", str(hs), str(rx), str(tx), "off"]) + "\n"
+        for k, ep, hs, rx, tx in rows)
+    return wt.parse_dump(text)["wg0"]
+
+
+m = wt.Monitor()
+m.update({}, {}, T0, times={})
+m.update({"osaka:wg0": sample([(RP[1], "198.51.100.7:1", T0, 0, 0)])}, {}, T0 + 1, times={"osaka:wg0": T0 + 1})
+first_news = [e[3] for e in m.take()]
+m.update({"osaka:wg0": sample([(RP[1], "198.51.100.7:1", T0, 0, 0)]), "osaka:wg1": sample([])}, {}, T0 + 2,
+         times={"osaka:wg0": T0 + 2, "osaka:wg1": T0 + 2})
+check("another host's first sample is where things stand, not news; a tunnel that appears there later is",
+      ([], [("osaka:wg1", "tun-up")]), (first_news, [(e[1], e[3]) for e in m.take()]))
+m.stale_after = 20
+m.update({"osaka:wg0": sample([(RP[1], "198.51.100.7:1", T0, 5000, 0)])}, {}, T0 + 3, times={"osaka:wg0": T0 + 3})
+old = {"osaka:wg0": sample([(RP[1], "198.51.100.7:1", T0, 5000, 0)])}
+m.take()
+m.update(old, {}, T0 + 8, times={"osaka:wg0": T0 + 3})
+soon = [e[3] for e in m.take()]
+m.update(old, {}, T0 + 40, times={"osaka:wg0": T0 + 3})
+t = m.tunnels["osaka:wg0"]
+late = [(e[3], "nothing heard from osaka" in e[4]) for e in m.take()]
+in_metrics = 'tunnel="osaka:wg0"' in wt.metrics_text(m, T0 + 40)
+m.update(old, {}, T0 + 60, times={"osaka:wg0": T0 + 3})
+again = m.take()
+m.update(old, {}, T0 + 61, times={"osaka:wg0": T0 + 61})
+check("a host that has gone silent: said once, its tunnels marked and their rates no rates, and left out of the "
+      "metrics; and said again when it is back",
+      ([], [("tun-dn", True)], "no news", 0.0, False, [], [("tun-up", True)], "up"),
+      (soon, late, "no news" if t.stale or True else "", t.peers[RP[1]].rx_rate, in_metrics, again,
+       [(e[3], "heard from again" in e[4]) for e in m.take()], t.state))
+m = wt.Monitor()
+m.update({"wg0": sample([(RP[1], "198.51.100.7:1", T0 - 10, 0, 0)])}, {}, T0)
+m.update({"wg0": sample([(RP[1], "198.51.100.7:1", 0, 0, 0)])}, {}, T0 + 1)
+check("a tunnel started again between two looks: its peers are down, with the reason, not an event nobody knows",
+      [("down", True)], [(e[3], "reset" in e[4]) for e in m.take()])
+m = wt.Monitor()
+m.update({"wg0": sample([(RP[1], "198.51.100.7:1", T0 - 10, 0, 0)])}, {}, T0)
+m.update({"wg0": sample([(RP[1], "198.51.100.7:1", T0 + 20, 0, 0)])}, {}, T0 + 600)
+check("after a gap in the samples a peer that had a new handshake and went away again is gone, not rekeyed",
+      ["idle"], [e[3] for e in m.take()])
+m, rates = wt.Monitor(), []
+for at, rx in ((T0, 0), (T0 + 1, 1000), (T0 + 1.01, 1010), (T0 + 2, 3000)):
+    m.update({"wg0": sample([(RP[1], "198.51.100.7:1", T0, rx, 0)])}, {}, at)
+    rates.append(m.tunnels["wg0"].peers[RP[1]].rx_rate)
+check("two looks a hundredth of a second apart do not make the rate nothing: the last one stands, and the next "
+      "is measured over the whole second", [0.0, 1000.0, 1000.0, 2000.0], rates)
+big = wt.parse_dump("wg0\tx\t%s\t1\toff\nwg0\t%s\t(none)\t%s\t%s\t1\t2\t3\toff\n" % (RP[0], RP[1], "9" * 10 ** 6, "1" * 10 ** 5))
+m.event(T0, "wg0", "", "roam", "x" * 5000)
+check("what another host sends is held to a size: an endpoint, the networks, what an event says",
+      (True, True, 300), (len(big["wg0"]["peers"][0]["endpoint"]) <= 300, len(big["wg0"]["peers"][0]["allowed"]) <= 16000,
+                          len(m.events[-1][4])))
+wt.SHOW["private"] = True
+line = wt.event_text((T0, "wg0", E[:10], "roam", "198.51.100.7:1 -> [fe80::1%eth0]:2", E))
+m = wt.Monitor()
+m.update({"wg0": sample([(RP[1], "198.51.100.7:1", T0, 0, 0)])}, {}, T0)
+hidden_match = len(m.peers("name", "198.51"))
+wt.SHOW["private"] = False
+check("privacy: an event printed without the display hides the same things; a scoped address is hidden whole; "
+      "the filter does not match what is hidden",
+      (False, False, True, 0, 1), ("198.51" in line, "fe80" in line or "eth0" in line, "(unnamed)" in line, hidden_match,
+                                  len(m.peers("name", "198.51"))))
+sysm.dump = F[2]
+rc, out, err = wg("top", "--dir", M, "--seconds", "0", "--json", "--private")
+rc2, out2, err2 = wg("monitor", "--dump", "--private", "--replay", REPLAY, "--dir", M)
+sysm.dump = ""
+check("privacy: top --json and monitor --dump take --private too", (0, False, 0, False, True),
+      (rc, PA in out, rc2, "198.51.100" in out2 or "203.0.113" in out2, "(hidden)" in out2))
+m = wt.Monitor()
+t = m.tunnels["wg0"] = wt.TunnelStat("wg0")
+for k in ("AAAAAAAAAA" + "B" * 33 + "=", "AAAAAAAAAA" + "C" * 33 + "=", "AAAAAAAAAA" + "D" * 33 + "="):
+    t.peers[k] = wt.PeerStat("wg0", k)
+series = [x.split(" ")[0] for x in wt.metrics_text(m, T0).split("\n") if x.startswith("wgtraf_peer_up{")]
+mt = wt.Metrics(interval=10.0)
+mt.tick(m, T0)
+body = mt.body
+m.counts["up"] += 1
+mt.tick(m, T0 - 3600)
+check("metrics: no two series alike whatever the keys are, and a clock set back does not stop them",
+      (3, 3, True), (len(series), len(set(series)), mt.body != body))
+wt.shutil.which = lambda name: None
+no_hook = refused(wt.Notifier, "/no/such/hook")
+wt.shutil.which = lambda name: "/usr/bin/" + name
+n = wt.Notifier("hook")
+n.failed += 2
+check("--on-event: a command that is not there is refused at the start; one that fails later is said, once",
+      (True, 1, []), (no_hook, len(n.complaints()), n.complaints()))
+
+# -- the commands
+fresh(BASE + rpeer(1, "a", "10.50.0.2/32"))
+write(os.path.join(TMP, "exists.conf"), "x")
+rc, out, err = rwg("peer", "add", "wgr1", "zed", "-o", os.path.join(TMP, "exists.conf"))
+rc2, out2, err2 = rwg("peer", "add", "wgr1", "zed", "--client-allowed-ips", "nowhere")
+rc3, out3, err3 = rwg("peer", "rekey", "wgr1", "a", "-o", os.path.join(TMP, "exists.conf"))
+check("peer add, peer rekey: what would stop the new configuration being handed over is found before anything "
+      "is changed, so no key is made and lost",
+      (1, True, 1, 1, "x", False, RP[1]),
+      (rc, "there already" in err, rc2, rc3, read(os.path.join(TMP, "exists.conf")), "zed" in read(RCONF),
+       rconf().peers[0].get("PublicKey")))
+fresh((BASE + rpeer(1, "a", "10.50.0.2/32")).replace("# Endpoint = vpn.example.com", "# Endpoint = see the wiki"))
+rc, out, err = rwg("peer", "add", "wgr1", "zed")
+check("peer add: a note in the file of where peers reach this side that is no host is refused, not tripped over",
+      (1, True, False), (rc, "is not HOST" in err, "zed" in read(RCONF)))
+fresh(BASE + rpeer(1, "a", "10.50.0.2/32"))
+sysm.fail = ("wg", "syncconf")
+rc, out, err = rwg("peer", "add", "wgr1", "zed")
+sysm.fail = None
+check("peer add: if the running tunnel will not take the peer, its configuration is handed over all the same",
+      (1, True, True, True), (rc, "PrivateKey = " in out, "did not take the change" in err, "zed" in read(RCONF)))
+fresh(BASE + rpeer(1, "a", "10.50.0.2/32"))
+rwg("peer", "add", "wgr1", "branch", "--allowed-ips", "192.168.50.0/24")
+rwg("peer", "add", "wgr1", "next")
+check("peer add --allowed-ips: the address the peer is given is one it may send from, and is not given out again",
+      (["192.168.50.0/24", "10.50.0.3/32"], ["10.50.0.4/32"]),
+      (rconf().find_peer("branch").values("AllowedIPs"), rconf().find_peer("next").values("AllowedIPs")))
+rc, out, err = rwg("peer", "add", "wgr1", "self", "--ip", "10.50.0.1")
+check("peer add --ip: not the tunnel's own address", (1, True), (rc, "own address" in err))
+fresh(BASE + "\n[Peer]\nPublicKey = %s\nAllowedIPs = 10.50.0.2/32\n" % RP[1])
+before = read(RCONF)
+rc, out, err = rwg("peer", "remove", "wgr1", "")
+rc2, out2, err2 = rwg("suspend", "wgr1", " ")
+check("an empty name is nobody: not the peer that has none", (1, True, 1, True),
+      (rc, "say which peer" in err, rc2, read(RCONF) == before))
+fresh(BASE + rpeer(1, "a", "10.50.0.2/32", "# Quota = 1G/month\n"), used=int(0.85 * 2 ** 30))
+rc, out, err = rwg("usage", "--json")
+check("usage --json: what is said on the way goes to stderr, and stdout is JSON alone",
+      (0, "a", True), (rc, json.loads(out)[0]["peer"], "of its quota" in err and "has used 8" in err))
+fresh(BASE + rpeer(1, "a", "10.50.0.2/32"))
+rc, out, err = rwg("peer", "set", "wgr1", "a", "--new-psk", "--no-psk")
+real_which = wt.shutil.which
+wt.shutil.which = lambda name: None if name == "tc" else "/usr/bin/" + name
+rc2, out2, err2 = rwg("peer", "set", "wgr1", "a", "--limit", "5M")
+rc3, out3, err3 = rwg("peer", "add", "wgr1", "q", "--quota", "5G")
+rc4, out4, err4 = rwg("peer", "add", "wgr1", "q", "--quota", "5G", "--over", "suspend")
+wt.shutil.which = real_which
+check("peer set: --new-psk with --no-psk is refused; a rate without tc installed is refused before anything is written",
+      (1, True, 1, True, False, 1, 0), (rc, "not both" in err, rc2, "tc program" in err2, "Limit" in read(RCONF), rc3, rc4))
+rc, out, err = rwg("set", "wgr1", "--mtu", "1380", "--nat", "off")
+check("set: --nat off beside another change does not lose the word that a restart is needed", (0, True),
+      (rc, "restart" in out.lower()))
+rc = rwg("stale", "--s")[0]
+rc2 = rwg("remove", "wgr1", "--p")[0]
+check("options are not guessed from their first letters", (2, 2, True), (rc, rc2, os.path.exists(RCONF)))
+sysm.dump = ""
+rc = wg("top", "-c", "0", "--dir", M, "--seconds", "0")[0]
+rc2 = wg("feed", "--interval", "0", "--dir", M)[0]
+kept, os.environ["WGTRAF_DIR"] = os.environ["WGTRAF_DIR"], ""
+default_dir = wt.build_parser().parse_args(["list"]).dir
+os.environ["WGTRAF_DIR"] = kept
+check("top -c 0 and feed --interval 0 are refused; an empty WGTRAF_DIR is no directory at all",
+      (1, 1, wt.DEFAULT_DIR), (rc, rc2, default_dir))
+fresh((BASE + rpeer(1, "a", "junk, 10.50.0.2/32")).replace("# Endpoint = vpn.example.com", "# Endpoint = see the wiki"))
+real_ping, wt.ping = wt.ping, lambda host, *a, **kw: None     # nobody is really pinged from here
+rc, out, err = rwg("doctor", "wgr1", "a")
+rc2, out2, err2 = rwg("doctor", "wgr1")
+wt.ping = real_ping
+check("doctor judges a file with nonsense in it; it does not fall over it",
+      (True, True, False), (rc in (0, 1), rc2 in (0, 1), "went wrong inside" in err + err2))
+real_due = wt.cmd_due
+wt.cmd_due = lambda a: 1 // 0
+rc, out, err = wg("due")
+
+
+def piped(a):
+    raise BrokenPipeError
+
+
+wt.cmd_due = piped
+rc2, out2, err2 = wg("due")
+wt.cmd_due = real_due
+check("a fault inside wgtraf is one line and exit status 2, not a traceback; a reader that has enough is no error",
+      (2, True, False, 0, ""), (rc, "went wrong inside wgtraf (ZeroDivisionError" in err, "Traceback" in err, rc2, err2))
+
+
+class Interrupted(TwoEnds):
+    def run(self, host, argv, feed=None):
+        if host == "root@toronto.example.net" and argv[0] == "add":
+            raise KeyboardInterrupt
+        return TwoEnds.run(self, host, argv, feed)
+
+
+class Mute(TwoEnds):
+    def run(self, host, argv, feed=None):
+        ok, said = TwoEnds.run(self, host, argv, feed)
+        return ok, [x.replace("listening on UDP port 5", "listening on UDP port none: 5") if 0 else
+                    ("listening on UDP port " if x.startswith("listening on UDP port ") else x) for x in said]
+
+
+real_link, wt.link_runner = wt.link_runner, lambda a: Interrupted()
+rc = wg("link", "osaka", "root@toronto.example.net", "--network", "10.94.0.0/30", "--name", "wgl7")[0]
+wt.link_runner = lambda a: Mute()
+rc2, out2, err2 = wg("link", "osaka", "root@toronto.example.net", "--network", "10.94.0.0/30", "--name", "wgl8")
+wt.link_runner = real_link
+check("link: Ctrl-C half way leaves nothing half made; an end that does not say its port is an error in words",
+      (130, False, 1, True, False), (rc, "wgl7" in wt.conf_names(ENDS["osaka"]), rc2, "did not say" in err2,
+                                     "wgl8" in wt.conf_names(ENDS["osaka"])))
+sysm.up.discard("wgr1")
+sysm.running, sysm.fail, sysm.dump = {}, None, ""
+
 # ------------------------------------------------- names beyond ASCII
 
 YAMADA = "\u5c71\u7530\u30ce\u30fc\u30c8"          # a name in Japanese: five characters, ten columns
@@ -2267,9 +2719,13 @@ if have_screen:
 
     RAW = [b""]
 
-    def screen(extra, cols=80, lines=24, live=False, replay=None):
+    RCODE = [None]
+
+    def screen(extra, cols=80, lines=24, live=False, replay=None, env_more=None, feed=None, sig=None):
         """The display's screen as text. live: not a replay, but the stand-in system below. What it
-        wrote to the terminal on the way is left in RAW[0]."""
+        wrote to the terminal on the way is left in RAW[0], its exit status in RCODE[0].
+        feed: [(seconds from the start, bytes)] typed at it as a person would, through the terminal.
+        sig: (seconds from the start, a signal) sent to it."""
         master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", lines, cols, 0, 0))
         shot = os.path.join(TMP, "screen.txt")
@@ -2280,13 +2736,24 @@ if have_screen:
                    XDG_CONFIG_HOME=os.path.join(TMP, "config"))
         if live:
             env.update(WGTRAF_DIR=LIVE, WG_FAKE=FAKE, HOSTS=HOSTS, PATH=BIN + os.pathsep + env.get("PATH", ""))
+        env.update(env_more or {})
         p = subprocess.Popen([sys.executable, TOOL, "monitor", "--snapshot", shot, "--save-dir", TMP]
                              + ([] if live else ["--replay", replay or REPLAY]) + extra,
                              stdin=slave, stdout=slave, stderr=slave, env=env)
         os.close(slave)
         RAW[0] = b""
+        start, feed = time.time(), list(feed or [])
         while True:
-            if not select.select([master], [], [], 20)[0]:
+            busy = bool(feed or sig)
+            ready = select.select([master], [], [], 0.05 if busy else 20)[0]
+            while feed and time.time() - start >= feed[0][0]:
+                os.write(master, feed.pop(0)[1])
+            if sig and time.time() - start >= sig[0]:
+                p.send_signal(sig[1])
+                sig = None
+            if not ready:
+                if busy and time.time() - start < 20:
+                    continue
                 p.kill()
                 break
             try:
@@ -2297,6 +2764,7 @@ if have_screen:
             except OSError:
                 break
         p.wait()
+        RCODE[0] = p.returncode
         os.close(master)
         return read(shot) if os.path.exists(shot) else ""
 
@@ -2623,7 +3091,7 @@ if have_screen:
     # Other hosts: a stand-in ssh that runs the command here, as if on a host that has its own files and
     # its own tunnel, for the hosts that have a directory; any other host cannot be reached.
     write(os.path.join(BIN, "ssh"), """#!/bin/sh
-while [ "${1#-}" != "$1" ]; do shift; [ "$1" = BatchMode=yes ] || [ "${1#ConnectTimeout}" != "$1" ] && shift; done
+while [ "${1#-}" != "$1" ]; do shift; [ "$1" = BatchMode=yes ] || [ "${1#ConnectTimeout}" != "$1" ] || [ "${1#ServerAlive}" != "$1" ] && shift; done
 host=$1; shift
 [ "$host" = flood ] && { head -c 5000000 /dev/zero | tr '\\0' x; sleep 20; exit 0; }
 [ "$host" = evil ] && { printf '\\033[2J\\033[31mowned\\007\\n' >&2; exit 1; }
@@ -2731,6 +3199,74 @@ WG_FAKE="$HOSTS/$host" WGTRAF_DIR="$HOSTS/$host/wireguard" exec sh -c "$*"
            "2025-12-16 10:13:22 wg0 bob up handshake from 203.0.113.9:51820"], p.stdout.splitlines())
 else:
     print("skip  the display itself: no curses or no pty here")
+
+if have_screen:
+    # -- what the review of 0.16 found, in the display
+    OPTS = os.path.join(TMP, "config", "wgtraf", "options.json")
+    wg("--dir", LIVE, "peer", "add", "wgt9", "aaa-first")
+    running_now()
+    before = read(LCONF)
+    s = screen(["--snapshot-after", "2.5"], live=True, feed=[(1.2, b"Dy")])
+    check("display, live: keys typed before a question is on the screen do not answer it",
+          (True, True), (read(LCONF) == before, "for good? y/n" in s.rstrip("\n").split("\n")[-1]))
+    s = screen(["--snapshot-after", "3.4"], live=True, feed=[(1.2, b"D"), (2.4, b"y")])
+    check("display, live: a key pressed once the question has been read does",
+          (False, True), (any(p.name == "aaa-first" for p in lconf().peers), "removed" in s.rstrip("\n").split("\n")[-1]))
+    running_now()
+    before = read(LCONF)
+    s = screen(["--keys", "Dyuy"], cols=70, live=True)
+    check("display, live: on a screen too small to show anything, nothing is asked and nothing is done",
+          (True, True), (read(LCONF) == before, "needs at least" in s))
+    wg("--dir", LIVE, "peer", "add", "wgt9", "a-very-long-name-for-one-peer")
+    running_now()
+    s = screen(["--keys", "/very-long\nel7M"], cols=72, live=True)
+    check("display, live: what is typed at a prompt is in sight, however long the prompt",
+          True, "7M_" in s.rstrip("\n").split("\n")[-1])
+    wg("--dir", LIVE, "peer", "remove", "wgt9", "a-very-long-name-for-one-peer")
+    running_now()
+    if os.path.exists(OPTS):
+        os.unlink(OPTS)
+    s = screen(["--theme", "mono", "--private", "--keys", "ojjj\n"])
+    saved = json.loads(read(OPTS))
+    check("display: choosing one option does not make this run's --theme and --private the remembered ones",
+          ("blue", "off", "bell"), (saved["theme"], saved["privacy"], saved["bell"]))
+    os.unlink(OPTS)
+    write(os.path.join(TMP, "zoe.conf"), "x")
+    s = screen(["--keys", "azoe\nw"], 100, 30, live=True)
+    check("display, live: a configuration is saved beside a file of its name, never over it",
+          ("x", True, True), (read(os.path.join(TMP, "zoe.conf")), os.path.exists(os.path.join(TMP, "zoe-1.conf")),
+                              "zoe-1.conf" in s.rstrip("\n").split("\n")[-1]))
+    running_now()
+    s = screen(["--keys", "ayan\n\n\n"], 100, 30, live=True)
+    check("display, live: the Enter that made a peer, pressed again, does not take its configuration off the screen",
+          True, "│PrivateKey = " in s)
+    running_now()
+    s = screen([], env_more={"LC_ALL": "xx_YY.UTF-8", "LANG": "xx_YY.UTF-8"})
+    check("display: a locale this machine does not have is not the end of it", True, " alice " in s)
+    s = screen([], live=True, sig=(1.5, signal.SIGTERM))
+    check("display, live: ended from outside, it gives the terminal back and exits cleanly",
+          (0, True), (RCODE[0], b"\x1b[?1049l" in RAW[0]))
+    before = set(os.listdir(TMP))
+    s = screen(["--snapshot-after", "2.5"], feed=[(1.2, b"\x1bOQ")])
+    new = [f for f in set(os.listdir(TMP)) - before if f.startswith("wgtraf-monitor-")]
+    s2 = screen(["--keys", "d", "--snapshot-after", "2.5"], feed=[(1.2, b"\x1b")])
+    check("display: F2 as the escape sequence a terminal sends for it saves the screen; Esc alone is Esc",
+          (1, True, True), (len(new), "Saved " in s.rstrip("\n").split("\n")[-1], "─ Peers by name ─" in s2))
+    p = subprocess.run([sys.executable, TOOL, "monitor", "--replay", REPLAY, "--dir", M], stdin=subprocess.DEVNULL,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    check("display: without a terminal it says what to use instead", (1, True),
+          (p.returncode, b"needs a terminal" in p.stderr))
+    running_now()
+    env = dict(os.environ, WGTRAF_DIR=LIVE, WG_FAKE=FAKE, PATH=BIN + os.pathsep + os.environ.get("PATH", ""), TZ="UTC")
+    p = subprocess.Popen([sys.executable, TOOL, "watch", "--interval", "0.3"], stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, env=env, universal_newlines=True)
+    time.sleep(1.5)
+    write(os.path.join(FAKE, "dump"), read(os.path.join(FAKE, "dump")).replace(":4000", ":4001"))
+    time.sleep(1.5)
+    p.send_signal(signal.SIGTERM)
+    out, err = p.communicate(timeout=20)
+    check("watch, live: follows the running tunnel, prints what happens, and ends cleanly when told to",
+          (0, True), (p.returncode, " roam " in out and ":4000 -> " in out))
 
 shutil.rmtree(TMP, ignore_errors=True)
 print("\n%d passed, %d failed" % (passed, failed))

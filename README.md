@@ -13,7 +13,7 @@ Python 3 standard library only.
   tunnel.
 
 ```
- wgtraf 0.16.1  WireGuard tunnels                                                   replay  10:14:50
+ wgtraf 0.17.0  WireGuard tunnels                                                   replay  10:14:50
 ┌─ Overall flow ───────────────────────────────────────────────────────────────────────────────────┐
 │Rx now               31.9 Mb/s   Rx history, full scale 44.2 Mb/s                                 │
 │Tx now               14.0 Mb/s      ## ###   ##       #     # #   #  #  #     ####      #    #  # │
@@ -245,7 +245,9 @@ all of them together.
 - Rates and handshake ages are worked out against each host's own clock, so
   hosts whose clocks disagree are still shown correctly.
 - `--ssh CMD` replaces the SSH command (default `ssh -o BatchMode=yes -o
-  ConnectTimeout=10`), and `--remote-wgtraf CMD` says how wgtraf is run there
+  ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3`, so
+  that a connection that has died is noticed and made anew), and
+  `--remote-wgtraf CMD` says how wgtraf is run there
   (default `wgtraf`; for example `sudo wgtraf`).
 
 Each host keeps doing its own timed work (`wgtraf due` from its timer or its

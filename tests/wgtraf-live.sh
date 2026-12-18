@@ -64,6 +64,7 @@ cleanup() {
     ufw delete allow in on $T >/dev/null 2>&1
     ufw route delete allow in on $T >/dev/null 2>&1
   fi
+  if [ -e "$TMP/k8" ]; then ip link del wgt8 2>/dev/null; rm -f /etc/wireguard/wgt8.conf /etc/wireguard/wgt8.conf.bak; fi
   "$W" remove wgl0 --purge >/dev/null 2>&1
   WGTRAF_DIR="$TMP/b" ip netns exec $NS "$W" remove wgl0 --purge >/dev/null 2>&1
   ip link del wgl0 2>/dev/null
@@ -225,7 +226,7 @@ fi
 # ---------------------------------------------------------------- a link between two machines
 # The far machine is the namespace: "ssh" to it is a script that runs the command there, and its
 # tunnels' files are in a directory of its own.
-printf '%s\n' '#!/bin/sh' 'while [ "${1#-}" != "$1" ]; do shift; [ "$1" = BatchMode=yes ] || [ "${1#ConnectTimeout}" != "$1" ] && shift; done' \
+printf '%s\n' '#!/bin/sh' 'while [ "${1#-}" != "$1" ]; do shift; [ "$1" = BatchMode=yes ] || [ "${1#ConnectTimeout}" != "$1" ] || [ "${1#ServerAlive}" != "$1" ] && shift; done' \
   'shift' "exec ip netns exec $NS sh -c \"\$*\"" > "$TMP/nsssh"
 mkdir -p "$TMP/b"
 if [ $UFW = 1 ]; then ufw allow in on wgtv0 to any port 51878 proto udp >/dev/null; ufw allow in on wgl0 >/dev/null; fi
@@ -242,6 +243,27 @@ check "and the first is untouched by that" sh -c "ping -c 1 -W 2 10.90.0.2 >/dev
 check "doctor is content with this end's side of it" "$W" doctor wgl0
 "$W" remove wgl0 --purge >/dev/null 2>&1
 WGTRAF_DIR="$TMP/b" ip netns exec $NS "$W" remove wgl0 --purge >/dev/null 2>&1
+
+# ---------------------------------------------------------------- what the file does not say
+# A tunnel made by hand: its port chosen on the command line, and a mark on its own packets as wg-quick
+# gives a tunnel that routes everything. Neither is in its file, and its key need not be. 'wg syncconf'
+# would set all three to nothing; a change made through wgtraf must leave them as they are.
+if [ ! -e /etc/wireguard/wgt8.conf ] && ! ip link show wgt8 >/dev/null 2>&1; then
+  (umask 077; wg genkey > "$TMP/k8")
+  printf '[Interface]\nPrivateKey = %s\nAddress = 10.98.0.1/24\n' "$(cat "$TMP/k8")" > /etc/wireguard/wgt8.conf
+  chmod 600 /etc/wireguard/wgt8.conf
+  ip link add wgt8 type wireguard && wg set wgt8 private-key "$TMP/k8" listen-port 51991 fwmark 51820 \
+    && ip addr add 10.98.0.1/24 dev wgt8 && ip link set wgt8 up
+  check "a peer is added to a tunnel whose port and mark are not in its file" sh -c "'$W' peer add wgt8 far --public-key \"\$(wg genkey | wg pubkey)\" >/dev/null && [ \"\$(wg show wgt8 peers | wc -l)\" = 1 ]"
+  check "the port it listens on is as it was" sh -c "[ \"\$(wg show wgt8 listen-port)\" = 51991 ]"
+  check "and the mark on its own packets" sh -c "[ \"\$(wg show wgt8 fwmark)\" = 0xca6c ]"
+  check "and its key" sh -c "[ \"\$(wg show wgt8 public-key)\" = \"\$(wg pubkey < '$TMP/k8')\" ]"
+  check "a limit on a peer that routes everything is put in place" sh -c "'$W' peer add wgt8 all --public-key \"\$(wg genkey | wg pubkey)\" --allowed-ips 0.0.0.0/0 --limit 5M >/dev/null && tc filter show dev wgt8 egress | grep -q police"
+  check "and the kernel lets the peer beside it through, asked before the one that routes everything" sh -c "tc filter show dev wgt8 egress | awk '/pref/ {p=\$5} /gact action pass/ {a=p} /police/ {b=p} END {exit !(a != \"\" && b != \"\" && a < b)}'"
+  check "the mark and the port are still as they were after that" sh -c "[ \"\$(wg show wgt8 fwmark)\" = 0xca6c ] && [ \"\$(wg show wgt8 listen-port)\" = 51991 ]"
+  ip link del wgt8 2>/dev/null
+  rm -f /etc/wireguard/wgt8.conf /etc/wireguard/wgt8.conf.bak
+fi
 
 # ---------------------------------------------------------------- the end of it
 check "remove --purge: the interface, the unit and the file are gone" sh -c "'$W' remove $T --purge >/dev/null && ! ip link show $T >/dev/null 2>&1 && ! systemctl is-enabled --quiet wg-quick@$T.service && [ ! -e /etc/wireguard/$T.conf ]"

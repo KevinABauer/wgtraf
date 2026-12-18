@@ -463,6 +463,49 @@ written alongside the code had not. Worth keeping in mind:
   word's position in the command and by nothing else, and the prober pings
   only what this machine's own tunnels list.
 
+## What the review of 0.16 taught
+
+Five readers, each given one part of the file and told to find what breaks,
+found some fifty things; two were confirmed on a real system before anything
+was changed. The lessons that are more than their fixes:
+
+- **`wg syncconf` is not "only the differences".** For peers it is. For the
+  interface it sets port, mark and key from the file, and what the file
+  lacks becomes nothing. wg-quick marks a tunnel with a `/0` peer at `up`
+  and writes that nowhere, so the natural way to apply a change (the file,
+  stripped) quietly cut such tunnels off. `sync_text` asks the running
+  tunnel for what the file does not say. The live test did not see it
+  because its tunnel had a port and no default route: a test tunnel that is
+  too tidy proves little, and there is now an untidy one beside it.
+- **A mark that means "this is commented out" must only ever uncomment
+  comments.** The `#suspended#` prefix was taken off whatever stood above a
+  suspended header. Anything that turns text back into settings has to
+  check that what it turns back is what it would have put there itself.
+- **Do everything that can fail before the step that cannot be undone.** A
+  generated private key exists in memory only; `-o` to an existing file was
+  discovered after the peer was saved. Now `client_plan` runs first, and
+  what can still fail afterwards (the running tunnel, the disk) no longer
+  stops the configuration being handed over.
+- **The file must not say what has not happened.** A tunnel marked resumed
+  that did not come up, a peer marked held that the kernel did not hold:
+  each made the next automatic step skip it. The order is now: do it, then
+  write that it is done; or write, and take it back when doing fails.
+- **A question on a screen is answered by whoever types next, including
+  nobody.** Typed-ahead and pasted keys reach a confirmation before it is
+  drawn. The display throws input away when a question first appears and
+  takes no answer for 0.4 s (`Display.GUARD`).
+- **"First sample" is per source.** A global first-sample flag made every
+  other host's tunnels news when its feed answered a second later.
+- **Old data must look old.** A host that stops talking is the most
+  interesting thing on the screen, and it was the one thing not shown.
+- **Linear time needs saying.** Two optional-space groups in one pattern
+  take quadratic time on a line of spaces; `kv()` splits by hand.
+
+Coverage of the offline suite is measured with coverage.py, with the
+display's own processes included through a `.pth` file that starts it in
+every Python process (`COVERAGE_PROCESS_START`); the list of uncovered lines
+by function is what the tests added in 0.17.0 were written from.
+
 ## What the real kernel taught
 
 Stand-ins for `wg` and `tc` check that wgtraf asks for the right thing; only
