@@ -42,7 +42,9 @@ with podman and about 2 GB free for images; they are not kept.
   anywhere but in `test-build.sh`.
 - Put the release tarball's checksum (`dist/SHA256SUMS`) into the PKGBUILD's
   `sha256sums` in a commit after the tag, since a tarball cannot contain its
-  own checksum.
+  own checksum. Until then it holds zeros, never `SKIP`: zeros match no
+  tarball, so a PKGBUILD without its checksum refuses to build from a
+  download. `test-build.sh` leaves the check out for that case only.
 - `debian/` is left out of the tarball (`export-ignore`), as Debian takes it
   from the repository.
 

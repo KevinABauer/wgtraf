@@ -108,7 +108,10 @@ pacman -Syu --noconfirm --needed base-devel namcap python >/dev/null 2>&1 ||
 useradd -m b && mkdir /home/b/p
 cp /w/packaging/arch/PKGBUILD /w/wgtraf-$V.tar.gz /home/b/p/ && chown -R b /home/b/p
 cd /home/b/p
-su b -c "makepkg -f --noconfirm --nodeps" > /out/arch-build.log 2>&1 || { tail -30 /out/arch-build.log; exit 1; }
+# Before a release the PKGBUILD has zeros for a checksum, which no download can match. The tarball
+# here is the one this script was handed, so for that case alone the check is left out.
+skip=""; grep -q "^sha256sums=(.0000000000000000" PKGBUILD && skip=--skipchecksums && echo "checksum: not released yet, not checked"
+su b -c "makepkg -f --noconfirm --nodeps $skip" > /out/arch-build.log 2>&1 || { tail -30 /out/arch-build.log; exit 1; }
 grep -E "passed, [0-9]+ failed" /out/arch-build.log | tail -1
 cp *.pkg.tar.zst /out/
 echo "--- namcap"; { namcap PKGBUILD; namcap *.pkg.tar.zst; } 2>&1 | tee /out/arch-lint.txt | tail -12
