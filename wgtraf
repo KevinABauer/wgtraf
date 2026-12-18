@@ -27,6 +27,7 @@ Commands (wgtraf COMMAND --help for each):
   apply                        bring a running tunnel in line with its file
   add, remove, set, import     a tunnel (add --nat lets its peers out to the Internet)
   undo                         put a tunnel's file back as it was before the last change
+  link                         join two machines by a tunnel, made at both ends in one go
   rekey, peer rekey            a new key for a tunnel, or for one peer
   stale                        the peers that have not connected for a long time
   up, down, restart            a tunnel now
@@ -52,6 +53,7 @@ import datetime
 import difflib
 import io
 import ipaddress
+import itertools
 import json
 import math
 import os
@@ -74,7 +76,7 @@ try:
 except ImportError:          # not a Unix: no locking, and no tunnels to manage either
     fcntl = None
 
-VERSION = "0.11.0"
+VERSION = "0.12.0"
 RELEASED = "2026-12-18"
 
 DEFAULT_DIR = "/etc/wireguard"
@@ -3832,6 +3834,8 @@ def cmd_add(a):
     if a.nat:
         emit("its peers go out to the Internet through this host (forwarding and masquerading at up)")
     emit("public key: %s" % public_of(private))
+    if port:
+        emit("listening on UDP port %d" % port)
     if a.boot:
         run(["systemctl", "enable", unit(iface)], mutate=True)
         emit("%s starts at boot" % iface)
@@ -4398,6 +4402,102 @@ def cmd_feed(a):
         return 0
 
 
+def link_runner(a):
+    """What runs a wgtraf command on either end of a link: this machine in place, another over SSH."""
+    class Here:
+        host, ssh, remote_wgtraf, dir, interval = None, a.ssh, a.remote_wgtraf, a.dir, 1.0
+    return Sources(Here, ConfCache(a.dir))
+
+
+def cmd_link(a):
+    """Join two machines by a tunnel: make it at both ends, each with the other as its only peer.
+    Each end makes its own key, which never leaves it; only the public keys are exchanged."""
+    hosts = [a.a, a.b]
+    for h in hosts:
+        if h != "local" and not SSH_HOST_RE.match(h):
+            raise Fail("%r is not a host name ('local' is this machine)" % h)
+    if a.a == a.b:
+        raise Fail("the two ends are the same machine")
+    names = [check_iface(a.name), check_iface(a.name_b or a.name)]
+    try:
+        if not ADDRESS_RE.match(a.network):
+            raise ValueError(a.network)
+        net = ipaddress.ip_network(a.network, strict=True)
+    except ValueError:
+        raise Fail("--network: %r is not a network like 10.90.0.0/30" % a.network)
+    ends = list(itertools.islice(net.hosts(), 2))
+    if len(ends) < 2:
+        raise Fail("--network: %s has no two addresses to give the two ends" % net)
+    reach = []
+    for h, given, option in ((a.a, a.endpoint_a, "--endpoint-a"), (a.b, a.endpoint_b, "--endpoint-b")):
+        where = given or (None if h == "local" else h.rpartition("@")[2])
+        if not where:
+            raise Fail("%s: say at what name or address the other end reaches this machine" % option)
+        where = check_host(where)
+        if HOST_RE.match(where).group(1):
+            raise Fail("%s takes a host; the port is --port" % option)
+        reach.append(where)
+    behind = [parse_nets(a.routes_a, "--routes-a") if a.routes_a else [],
+              parse_nets(a.routes_b, "--routes-b") if a.routes_b else []]
+    ports = [check_int(p, "--port", 1, 65535) if p else None for p in (a.port, a.port_b or a.port)]
+    keep = check_int(a.keepalive, "--keepalive", 0, 65535)
+    labels = [check_name(re.sub(r"[^\w.@+-]", "-", (socket.gethostname() if h == "local" else h.rpartition("@")[2]))[:32])
+              for h in (a.b, a.a)]       # each end calls its peer after the other machine
+    if DRY:
+        for i in (0, 1):
+            emit("on %s: wgtraf add %s --address %s/%d%s" % (hosts[i], names[i], ends[i], net.prefixlen,
+                                                             " --port %d" % ports[i] if ports[i] else ""))
+        for i in (0, 1):
+            emit("on %s: wgtraf peer add %s %s --public-key <%s's> --allowed-ips %s --endpoint %s:<its port>%s"
+                 % (hosts[i], names[i], labels[i], hosts[1 - i],
+                    ",".join(["%s/%d" % (ends[1 - i], ends[1 - i].max_prefixlen)] + behind[1 - i]), reach[1 - i],
+                    " --keepalive %d" % keep if keep else ""))
+        for what, wanted in (("enable", a.boot), ("up", a.up)):
+            for i in (0, 1) if wanted else ():
+                emit("on %s: wgtraf %s %s" % (hosts[i], what, names[i]))
+        return 0
+    runner, made, keys = link_runner(a), [], [None, None]
+
+    def on(i, argv, doing):
+        ok, said = runner.run(None if hosts[i] == "local" else hosts[i], argv)
+        if not ok:
+            raise Fail("%s: %s: %s" % (hosts[i], doing, said[-1] if said else "it failed"))
+        return said
+
+    try:
+        for i in (0, 1):
+            said = on(i, ["add", names[i], "--address", "%s/%d" % (ends[i], net.prefixlen)]
+                      + (["--port", str(ports[i])] if ports[i] else []), "making the tunnel")
+            made.append(i)
+            key = [x.split(": ", 1)[1].strip() for x in said if x.startswith("public key: ")]
+            port = [re.search(r"\d+", x).group(0) for x in said if x.startswith("listening on UDP port ")]
+            if not key or not port:
+                raise Fail("%s: the wgtraf there did not say its public key and port: is it this version?" % hosts[i])
+            keys[i], ports[i] = check_key(key[0]), check_int(port[0], "its port", 1, 65535)
+        for i in (0, 1):
+            j = 1 - i
+            on(i, ["peer", "add", names[i], labels[i], "--public-key", keys[j], "--allowed-ips",
+                   ",".join(["%s/%d" % (ends[j], ends[j].max_prefixlen)] + behind[j]),
+                   "--endpoint", with_port(reach[j], ports[j])] + (["--keepalive", str(keep)] if keep else []),
+               "adding the other end as its peer")
+        for what, wanted, doing in (("enable", a.boot, "having it start at boot"), ("up", a.up, "bringing it up")):
+            for i in (0, 1) if wanted else ():
+                on(i, [what, names[i]], doing)
+    except Fail as e:
+        for i in made:      # leave nothing half made
+            runner.run(None if hosts[i] == "local" else hosts[i], ["remove", names[i], "--purge"])
+        raise Fail("%s. What had been made was removed again" % e)
+    finally:
+        runner.close()
+    for i in (0, 1):
+        emit("%s: tunnel %s, %s/%d, UDP port %d, peer %s at %s" % (
+            hosts[i], names[i], ends[i], net.prefixlen, ports[i], labels[i], with_port(reach[1 - i], ports[1 - i])))
+    emit("%s" % ("both ends are up: 'ping %s' from %s tries the link" % (ends[1], hosts[0]) if a.up else
+                 "made but not up: 'wgtraf up %s' at each end, or link again with --up" % names[0]))
+    emit("each end's firewall must let UDP port %s in from the other" % " and ".join(sorted({str(p) for p in ports})))
+    return 0
+
+
 def cmd_undo(a):
     """Put the tunnel's file back as it was before the last change, and the running tunnel with it.
     The file that is replaced becomes the one kept, so that undoing twice is doing again."""
@@ -4825,6 +4925,32 @@ def build_parser():
     sp = cmd(sub, "doctor", cmd_doctor, "look for why a tunnel, or one peer of it, is not working", lock=False)
     sp.add_argument("iface", metavar="TUNNEL")
     sp.add_argument("peer", nargs="?", metavar="PEER", help="a peer's name or public key")
+
+    sp = cmd(sub, "link", cmd_link, "join two machines by a tunnel: it is made at both ends, each with the "
+                                    "other as its peer; 'local' is this machine, any other is reached over SSH "
+                                    "and needs wgtraf installed")
+    sp.add_argument("a", metavar="HOST-A")
+    sp.add_argument("b", metavar="HOST-B")
+    sp.add_argument("--network", required=True, metavar="NET", help="the link's own network, e.g. 10.90.0.0/30: "
+                    "the first address goes to HOST-A, the second to HOST-B")
+    sp.add_argument("--name", default="wgl0", metavar="TUNNEL", help="what the tunnel is called at both ends "
+                    "(default wgl0)")
+    sp.add_argument("--name-b", metavar="TUNNEL", help="at HOST-B, if not the same")
+    sp.add_argument("--port", help="UDP port at both ends (default: each end's first free one)")
+    sp.add_argument("--port-b", help="at HOST-B, if not the same")
+    sp.add_argument("--endpoint-a", metavar="HOST", help="the name or address at which HOST-B reaches HOST-A "
+                    "(default: what you called it; needed for 'local')")
+    sp.add_argument("--endpoint-b", metavar="HOST", help="and HOST-A reaches HOST-B")
+    sp.add_argument("--routes-a", action="append", metavar="NET", help="networks behind HOST-A, routed to it "
+                    "through the link by HOST-B")
+    sp.add_argument("--routes-b", action="append", metavar="NET", help="and behind HOST-B")
+    sp.add_argument("--keepalive", default="25", metavar="SECONDS", help="each end keeps the link open with a "
+                    "packet this often (default 25; 0 = none)")
+    sp.add_argument("--up", action="store_true", help="bring both ends up now")
+    sp.add_argument("--boot", action="store_true", help="start both ends at boot")
+    sp.add_argument("--ssh", metavar="CMD", help="the SSH command (default: ssh -o BatchMode=yes "
+                                                 "-o ConnectTimeout=10)")
+    sp.add_argument("--remote-wgtraf", metavar="CMD", help="how wgtraf is run on the other machine (default: wgtraf)")
 
     sp = cmd(sub, "undo", cmd_undo, "put a tunnel's file back as it was before the last change, and the running "
                                     "tunnel with it; undo again to put the change back")

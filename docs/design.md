@@ -202,6 +202,22 @@ every host, which also keeps the two ends agreeing about the format.
   prober of its own and sends how each peer answered (`FarHealth` on the
   receiving side). Toggling `g` restarts the feeds with or without it.
 
+## Links
+
+`link` is not a third way of making tunnels: it runs `add`, `peer add`,
+`enable` and `up` at each end through the same runner the display uses for
+other hosts, and reads each end's public key and port from what `add` says.
+So a link is two ordinary tunnels, each of which every other command works
+on, and there is nothing to keep in step. Each end generates its own key:
+passing a private or preshared key to the other end would put it on a
+command line, which is why `link` offers no preshared key.
+
+What `add` says is not trusted for more than it is: the key it reports is
+checked to be a key, the port to be a port, before either goes into the
+other end's command. If any step fails, `remove --purge` is run at the ends
+already made, since a tunnel with no peer at one end and nothing at the
+other is worse than none.
+
 ## NAT
 
 `--nat` writes three lines into `[Interface]`, each ending in the comment

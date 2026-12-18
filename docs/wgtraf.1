@@ -1,4 +1,4 @@
-.TH WGTRAF 1 "2026-12-18" "wgtraf 0.11.0" "User Commands"
+.TH WGTRAF 1 "2026-12-18" "wgtraf 0.12.0" "User Commands"
 .SH NAME
 wgtraf \- WireGuard tunnel manager and live monitor
 .SH SYNOPSIS
@@ -35,6 +35,12 @@ wgtraf \- WireGuard tunnel manager and live monitor
 .br
 .B wgtraf
 .BR list | check | doctor | usage | stale | due | limits | feed
+.br
+.B wgtraf link
+.I host\-a host\-b
+.B \-\-network
+.I net
+.RI [ option ...]
 .RI [ argument ...]
 .SH DESCRIPTION
 .B wgtraf
@@ -133,6 +139,23 @@ cannot be undone.
 .TP
 .BI apply " tunnel"
 Bring a running tunnel in line with its file, after editing it by hand.
+.TP
+.BI link " host\-a host\-b " \-\-network " net"
+Join two machines by a tunnel, made at both ends, each with the other as its
+peer.
+.B local
+is this machine; any other is reached over
+.BR ssh (1)
+and needs wgtraf installed. Each end makes its own key.
+.BR \-\-name ,
+.BR \-\-port ,
+.BR \-\-endpoint\-a ,
+.BR \-\-endpoint\-b ,
+.BR \-\-routes\-a ,
+.B \-\-routes\-b
+(networks behind each end),
+.BR \-\-up ,
+.BR \-\-boot .
 .TP
 .BI rekey " tunnel"
 Give the tunnel a new key of its own. Every peer must then be given the new

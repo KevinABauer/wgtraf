@@ -937,6 +937,70 @@ check("peer add -o: not into the tunnels' own directory, where it would be a tun
 wg("peer", "remove", "wg0", "zoe")
 sysm.take()
 
+# -------------------------------------------------------------------- link
+
+ENDS = {"osaka": os.path.join(TMP, "end-osaka"), "root@toronto.example.net": os.path.join(TMP, "end-toronto")}
+
+
+class TwoEnds:
+    """Stands in for SSH: each host is a directory here, and the command is run in place."""
+    refuse = None
+
+    def run(self, host, argv):
+        if self.refuse and host == self.refuse[0] and argv[0] == self.refuse[1]:
+            return False, ["the far end says no"]
+        return wt.run_command(ENDS[host], argv)
+
+    def close(self):
+        pass
+
+
+real_runner, wt.link_runner = wt.link_runner, lambda a: TwoEnds()
+LINK = ("link", "osaka", "root@toronto.example.net", "--network", "10.90.0.0/30")
+rc, out, err = wg(*LINK, "--routes-b", "192.168.60.0/24", "--up")
+ea, eb = (wt.Conf.parse(read(os.path.join(d, "wgl0.conf"))) for d in ENDS.values())
+check("link: a tunnel at each end, with the first and second address of the network",
+      (0, ["10.90.0.1/30"], ["10.90.0.2/30"]), (rc, ea.interface.values("Address"), eb.interface.values("Address")))
+check("link: each end's only peer is the other: its public key, its address, its endpoint, a keepalive",
+      ([wt.public_of(eb.interface.get("PrivateKey"))], [wt.public_of(ea.interface.get("PrivateKey"))],
+       "toronto.example.net:51820", "osaka:51820", ["25", "25"], ["toronto.example.net", "osaka"]),
+      ([p.get("PublicKey") for p in ea.peers], [p.get("PublicKey") for p in eb.peers], ea.peers[0].get("Endpoint"),
+       eb.peers[0].get("Endpoint"), [x.peers[0].get("PersistentKeepalive") for x in (ea, eb)],
+       [x.peers[0].name for x in (ea, eb)]))
+check("link: networks behind one end are routed to it by the other, and only by the other",
+      (["10.90.0.2/32", "192.168.60.0/24"], ["10.90.0.1/32"]),
+      (ea.peers[0].values("AllowedIPs"), eb.peers[0].values("AllowedIPs")))
+check("link: neither end's private key is in what was said, and both ends are reported",
+      (False, True), (ea.interface.get("PrivateKey") in out or eb.interface.get("PrivateKey") in out,
+                      "osaka: tunnel wgl0, 10.90.0.1/30, UDP port 51820, peer toronto.example.net at toronto.example.net:51820" in out
+                      and "both ends are up" in out))
+rc, out, err = wg(*LINK)
+check("link: a name already taken at one end is refused, and nothing new is left behind", (1, True, 1, 1),
+      (rc, "making the tunnel" in err and "removed again" in err, len(wt.conf_names(ENDS["osaka"])),
+       len(wt.conf_names(ENDS["root@toronto.example.net"]))))
+TwoEnds.refuse = ("root@toronto.example.net", "add")
+rc, out, err = wg(*LINK, "--name", "wgl1")
+TwoEnds.refuse = None
+check("link: when the second end fails, the first end's tunnel is removed again", (1, True, ["wgl0"]),
+      (rc, "the far end says no" in err, wt.conf_names(ENDS["osaka"])))
+rc, out, err = wg("link", "local", "osaka", "--network", "10.91.0.0/30")
+check("link: 'local' needs to be told where the other end reaches it", (1, True), (rc, "--endpoint-a" in err))
+for bad, why in ((("link", "osaka", "osaka", "--network", "10.91.0.0/30"), "same machine"),
+                 (("link", "osaka", "bad host!", "--network", "10.91.0.0/30"), "is not a host name"),
+                 (("link", "osaka", "tokyo", "--network", "10.91.0.1/30"), "is not a network"),
+                 (("link", "osaka", "tokyo", "--network", "10.91.0.0/32"), "no two addresses")):
+    rc, out, err = wg(*bad)
+    check("link: %s is refused" % why, (True, True), (rc in (1, 2), why in err))
+rc, out, err = wg("link", "osaka", "-oProxyCommand=x", "--network", "10.91.0.0/30")
+check("link: a host that looks like an option never gets as far as ssh", (2, 1), (rc, len(wt.conf_names(ENDS["osaka"]))))
+rc, out, err = wg("link", "osaka", "tokyo", "--network", "fd90::/126", "--port", "51999", "--boot", "--dry-run")
+check("link --dry-run: the commands for each end, and nothing done",
+      (0, True, True, 1), (rc, "on osaka: wgtraf add wgl0 --address fd90::1/126 --port 51999" in out,
+                           "on tokyo: wgtraf enable wgl0" in out, len(wt.conf_names(ENDS["osaka"]))))
+wt.link_runner = real_runner
+sysm.up.discard("wgl0")
+sysm.take()
+
 # -------------------------------------------------------------------- undo
 
 wg("peer", "set", "wg0", "bob", "--keepalive", "none")

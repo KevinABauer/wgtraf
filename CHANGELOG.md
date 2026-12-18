@@ -6,6 +6,22 @@ All notable changes to wgtraf. The format follows
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-18
+
+### Added
+- **`wgtraf link HOST-A HOST-B --network NET`** joins two machines by a
+  tunnel made at both ends in one go: addresses from the network, each end
+  the other's peer with its endpoint and a keepalive, optionally networks
+  behind each end (`--routes-a`, `--routes-b`), `--up` and `--boot`. Hosts
+  are reached over SSH as for `--host`; `local` is this machine. Each end
+  makes its own key and only public keys cross. A failure part-way removes
+  what had been made.
+- `wgtraf add` says which UDP port the new tunnel listens on.
+
+### Verified on the real system
+- A link between the host and a second network namespace: both ends up, a
+  handshake at each, ping across, and the far end's network routed in.
+
 ## [0.11.0] - 2026-12-18
 
 ### Added

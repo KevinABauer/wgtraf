@@ -64,6 +64,13 @@ cleanup() {
     ufw delete allow in on $T >/dev/null 2>&1
     ufw route delete allow in on $T >/dev/null 2>&1
   fi
+  "$W" remove wgl0 --purge >/dev/null 2>&1
+  WGTRAF_DIR="$TMP/b" ip netns exec $NS "$W" remove wgl0 --purge >/dev/null 2>&1
+  ip link del wgl0 2>/dev/null
+  if [ $UFW = 1 ]; then
+    ufw delete allow in on wgtv0 to any port 51878 proto udp >/dev/null 2>&1
+    ufw delete allow in on wgl0 >/dev/null 2>&1
+  fi
   rm -rf "$TMP"
 }
 trap cleanup EXIT
@@ -209,6 +216,26 @@ if [ -z "${SKIP_NAT:-}" ]; then
   check "set --nat off takes the table away at once, with no restart" sh -c "'$W' set $T --nat off >/dev/null && ! nft list table inet wgtraf_$T >/dev/null 2>&1"
   check "and it stays away over a restart" sh -c "'$W' restart $T >/dev/null && ! nft list table inet wgtraf_$T >/dev/null 2>&1"
 fi
+
+# ---------------------------------------------------------------- a link between two machines
+# The far machine is the namespace: "ssh" to it is a script that runs the command there, and its
+# tunnels' files are in a directory of its own.
+printf '%s\n' '#!/bin/sh' 'while [ "${1#-}" != "$1" ]; do shift; [ "$1" = BatchMode=yes ] || [ "${1#ConnectTimeout}" != "$1" ] && shift; done' \
+  'shift' "exec ip netns exec $NS sh -c \"\$*\"" > "$TMP/nsssh"
+mkdir -p "$TMP/b"
+if [ $UFW = 1 ]; then ufw allow in on wgtv0 to any port 51878 proto udp >/dev/null; ufw allow in on wgl0 >/dev/null; fi
+FAR="--ssh 'sh $TMP/nsssh' --remote-wgtraf 'WGTRAF_DIR=$TMP/b $W'"
+check "link: a tunnel is made at both ends and brought up" sh -c "'$W' link local wgtc $FAR --network 10.90.0.0/30 --port 51878 --endpoint-a $LINK.1 --endpoint-b $LINK.2 --routes-b 10.123.0.0/24 --up"
+check "this end has the interface, with the far end as its peer" sh -c "[ \"\$(wg show wgl0 peers | wc -l)\" = 1 ]"
+check "the far end has it too" sh -c "[ \"\$(ip netns exec $NS wg show wgl0 peers | wc -l)\" = 1 ]"
+check "the two ends reach each other through the link" sh -c "for i in 1 2 3 4 5 6 7 8; do ping -c 1 -W 1 10.90.0.2 >/dev/null 2>&1 && exit 0; sleep 0.5; done; exit 1"
+check "and both have had a handshake" sh -c "[ \"\$(wg show wgl0 latest-handshakes | awk '{print \$2}')\" -gt 0 ] && [ \"\$(ip netns exec $NS wg show wgl0 latest-handshakes | awk '{print \$2}')\" -gt 0 ]"
+check "what is behind the far end is routed into the link" sh -c "ip route get 10.123.0.5 | grep -q 'dev wgl0'"
+refuse "a second link of the same name is refused" sh -c "'$W' link local wgtc $FAR --network 10.92.0.0/30 --port 51879 --endpoint-a $LINK.1 --endpoint-b $LINK.2"
+check "and the first is untouched by that" sh -c "ping -c 1 -W 2 10.90.0.2 >/dev/null && [ -e /etc/wireguard/wgl0.conf ] && [ -e '$TMP/b/wgl0.conf' ]"
+check "doctor is content with this end's side of it" "$W" doctor wgl0
+"$W" remove wgl0 --purge >/dev/null 2>&1
+WGTRAF_DIR="$TMP/b" ip netns exec $NS "$W" remove wgl0 --purge >/dev/null 2>&1
 
 # ---------------------------------------------------------------- the end of it
 check "remove --purge: the interface, the unit and the file are gone" sh -c "'$W' remove $T --purge >/dev/null && ! ip link show $T >/dev/null 2>&1 && ! systemctl is-enabled --quiet wg-quick@$T.service && [ ! -e /etc/wireguard/$T.conf ]"

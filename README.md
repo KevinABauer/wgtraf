@@ -13,7 +13,7 @@ Python 3 standard library only.
   tunnel.
 
 ```
- wgtraf 0.11.0  WireGuard tunnels                                                   replay  10:14:50
+ wgtraf 0.12.0  WireGuard tunnels                                                   replay  10:14:50
 ┌─ Overall flow ───────────────────────────────────────────────────────────────────────────────────┐
 │Rx now               31.9 Mb/s   Rx history, full scale 44.2 Mb/s                                 │
 │Tx now               14.0 Mb/s      ## ###   ##       #     # #   #  #  #     ####      #    #  # │
@@ -119,6 +119,7 @@ when the peer is removed or suspended, as wg-quick would do at start.
 | `wgtraf add TUNNEL --address A/P` | A new tunnel with a new key. `--port`, `--client`, `--endpoint`, `--dns`, `--mtu`, `--up`, `--boot`. |
 | `wgtraf import TUNNEL FILE` | Install a configuration you were given as a tunnel. |
 | `wgtraf set TUNNEL ...` | Change address, port, MTU, DNS, NAT. `none` clears a setting. |
+| `wgtraf link A B --network NET` | Join two machines by a tunnel, made at both ends in one go. |
 | `wgtraf undo TUNNEL` | Put the tunnel's file, and the running tunnel, back as before the last change. Again redoes it. |
 | `wgtraf rekey TUNNEL` | A new key for the tunnel itself; prints the public key every peer must then be given. |
 | `wgtraf stale [TUNNEL]` | Peers that have not connected for `--days` (default 90), or never. `--suspend` suspends them. |
@@ -224,6 +225,26 @@ Each host keeps doing its own timed work (`wgtraf due` from its timer or its
 own `watch`): expiry, quotas and timed suspensions are not driven from the
 screen you happen to have open. With `--ping` or `g`, each host pings its own
 peers and reports how they answer.
+
+## Joining two machines
+
+```sh
+wgtraf link osaka toronto --network 10.90.0.0/30 --up --boot
+wgtraf link local toronto --network 10.90.0.0/30 --endpoint-a osaka.example.net \
+       --routes-a 192.168.40.0/24 --routes-b 192.168.60.0/24 --up
+```
+
+`link` makes a tunnel (`wgl0` unless `--name` says otherwise) at both ends,
+gives the first address of the network to the first machine and the second
+to the second, and makes each the other's only peer, with a keepalive. A
+machine is reached over SSH as with `--host`, and needs wgtraf installed;
+`local` is the one you are on. Each end makes its own key, and only the
+public keys are passed between them. `--routes-a` and `--routes-b` name the
+networks behind each end, which the other then routes into the link. If
+anything fails on the way, what had been made is removed again.
+
+Each end's firewall has to let the link's UDP port in from the other, and
+`wgtraf --host osaka,toronto` then shows both ends of it.
 
 ## When something does not work
 
