@@ -39,15 +39,19 @@ with podman and about 2 GB free for images; they are not kept.
 - The spec and the PKGBUILD fetch the tarball from the GitHub release, so the
   release must be published, and the repository public, before they build
   anywhere but in `test-build.sh`.
-- The PKGBUILD's `sha256sums` is `SKIP` until there is a release: put the
-  tarball's checksum (`dist/SHA256SUMS`) there in a commit after the tag,
-  since a tarball cannot contain its own checksum.
+- Put the release tarball's checksum (`dist/SHA256SUMS`) into the PKGBUILD's
+  `sha256sums` in a commit after the tag, since a tarball cannot contain its
+  own checksum.
 - `debian/` is left out of the tarball (`export-ignore`), as Debian takes it
   from the repository.
 
 ## Status
 
-Built and install-tested at 0.9.3 with `test-build.sh` on Debian 13 with
+Released as v0.13.1 (tag, tarball, single file and checksums on GitHub). The
+repository is private, so the spec and the PKGBUILD cannot fetch the tarball
+by themselves yet: `test-build.sh` is given it directly.
+
+Built and install-tested at 0.13.1, from the released tarball, with `test-build.sh` on Debian 13 with
 podman 5.4: Fedora 45 (rpmlint: only spelling complaints about names), Debian
 stable (lintian: `initial-upload-closes-no-bugs`, which is right for a package
 not in Debian), and Arch (namcap: the usual notes about dependencies it

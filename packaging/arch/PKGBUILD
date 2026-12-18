@@ -10,7 +10,7 @@ depends=('python' 'wireguard-tools' 'iproute2')
 optdepends=('qrencode: QR codes for new peers'
             'openssh: several servers in one screen')
 source=("$url/releases/download/v$pkgver/$pkgname-$pkgver.tar.gz")
-sha256sums=('SKIP')     # set to the release tarball's checksum once v$pkgver is published
+sha256sums=('56d604efcdf3077e0a37e9c2beaa8eeab6d330230e5aa11590df0f4e2f0aaadf')
 
 check() {
   cd "$pkgname-$pkgver"
