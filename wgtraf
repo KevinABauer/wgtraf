@@ -13,7 +13,7 @@ display:
   * a detail page (d or Enter) for the selected peer
 
 Keys: q quit, ? all the keys, m monitor, t traffic, d or Enter detail, Tab
-tunnels/peers, arrows select, o options (colour theme), x suspend or resume the selected peer or tunnel,
+tunnels/peers, arrows select, o options (theme, units, privacy, bell), x suspend or resume the selected peer or tunnel,
 X the selected peer's whole tunnel, a add a peer, e change one, D remove one,
 u tunnel up or down, R restart it, s sort, / filter, p or space pause, r reset
 the session counters, F2 (or w) save the screen to a text file.
@@ -76,7 +76,7 @@ try:
 except ImportError:          # not a Unix: no locking, and no tunnels to manage either
     fcntl = None
 
-VERSION = "0.14.0"
+VERSION = "0.15.0"
 RELEASED = "2026-12-18"
 
 DEFAULT_DIR = "/etc/wireguard"
@@ -157,7 +157,25 @@ THEMES = {
         "sel": (None, None, "r"), "qr": (None, None, "")}),
 }
 # What the options page offers: (key, title, the choices, a line about each choice).
-OPTIONS = [("theme", "Theme", list(THEMES), {name: THEMES[name][0] for name in THEMES})]
+OPTIONS = [
+    ("theme", "Theme", list(THEMES), {name: THEMES[name][0] for name in THEMES}),
+    ("rates", "Rates", ["bits", "bytes"], {
+        "bits": "in bits a second, as networks are sold: 1.2 Mb/s",
+        "bytes": "in bytes a second, as files are measured: 150.0 kB/s"}),
+    ("privacy", "Privacy", ["off", "on"], {
+        "off": "endpoints, addresses and keys are shown",
+        "on": "endpoints, addresses and keys are hidden: for a screenshot or a shared screen"}),
+    ("bell", "Bell", ["off", "bell", "flash"], {
+        "off": "trouble is only shown",
+        "bell": "ring when a tunnel goes down, a peer stops answering, or one goes over its quota",
+        "flash": "flash the screen for the same, without a sound"}),
+]
+# How things are shown, set from the options (or from --rates and --private): read by the functions
+# that turn figures into text, so that every screen and table follows without being told.
+SHOW = {"rates": "bits", "private": False}
+ADDRESS_IN_TEXT = re.compile(
+    r"\[[0-9A-Fa-f:.]+\](?::\d+)?|\b\d{1,3}(?:\.\d{1,3}){3}(?:/\d+)?(?::\d+)?"
+    r"|\b[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{0,4}){2,7}(?:/\d+)?")
 
 DRY = False
 
@@ -184,22 +202,34 @@ def fmt_bytes(n):
         n /= 1024
 
 
-def _rate(bytes_per_sec, units):
-    bits = float(bytes_per_sec) * 8
+def _rate(value, units):
+    value = float(value)
     for i, unit in enumerate(units):
-        if bits < 999.95 or i == len(units) - 1:
-            return ("%d%s" if i == 0 else "%.1f%s") % (bits, unit)
-        bits /= 1000
+        if value < 999.95 or i == len(units) - 1:
+            return ("%d%s" if i == 0 else "%.1f%s") % (value, unit)
+        value /= 1000
 
 
 def fmt_rate(bytes_per_sec):
-    """A byte rate as bits per second: 1.2 Mb/s."""
-    return _rate(bytes_per_sec, (" b/s", " kb/s", " Mb/s", " Gb/s"))
+    """A rate as the options say: in bits a second (1.2 Mb/s), or in bytes a second (150.0 kB/s)."""
+    if SHOW["rates"] == "bytes":
+        return _rate(bytes_per_sec, (" B/s", " kB/s", " MB/s", " GB/s"))
+    return _rate(float(bytes_per_sec) * 8, (" b/s", " kb/s", " Mb/s", " Gb/s"))
 
 
 def fmt_rate_short(bytes_per_sec):
-    """The same for a narrow table column headed 'b/s': 1.2M."""
-    return _rate(bytes_per_sec, ("", "k", "M", "G"))
+    """The same for a narrow table column headed 'b/s' or 'B/s': 1.2M."""
+    return _rate(float(bytes_per_sec) * (1 if SHOW["rates"] == "bytes" else 8), ("", "k", "M", "G"))
+
+
+def private(text):
+    """An endpoint, an address or a key as it may be shown: itself, or hidden in privacy mode."""
+    return "(hidden)" if SHOW["private"] and text and text != "-" else text
+
+
+def hide_addresses(text):
+    """A line of text with any address in it hidden, in privacy mode."""
+    return ADDRESS_IN_TEXT.sub("(hidden)", text) if SHOW["private"] else text
 
 
 def fmt_age(sec):
@@ -412,7 +442,8 @@ def render(spec, values, width):
 
 
 def header(spec, width):
-    return render(spec, {t: t for t, _, _ in spec}, width)
+    line = render(spec, {t: t for t, _, _ in spec}, width)
+    return line.replace(" b/s", " B/s") if SHOW["rates"] == "bytes" else line
 
 
 def text_table(head, rows):
@@ -2121,6 +2152,11 @@ class PeerStat:
         return self.name or self.key[:10]
 
     @property
+    def shown(self):
+        """What to call it on a screen: its name, or the start of its key unless keys are hidden."""
+        return self.name or ("(unnamed)" if SHOW["private"] else self.key[:10])
+
+    @property
     def host(self):
         """Its own address inside the tunnel: the first single address among its AllowedIPs."""
         for a in split_list(self.allowed):
@@ -2180,6 +2216,7 @@ class Monitor:
         self.fresh = collections.deque(maxlen=2000)     # events nobody has taken yet
         self.burst, self.held = collections.Counter(), collections.Counter()
         self.counts = collections.Counter()     # events of each kind since the start, for the metrics
+        self.trouble = 0                        # how many of them were trouble
         self.metrics = None                     # a Metrics to keep up to date, if any
         self.hist = collections.deque(maxlen=HIST)
         self.started = self.last = None
@@ -2204,6 +2241,8 @@ class Monitor:
         """Record an event. who: a peer, or "" for the tunnel itself."""
         ev = (ts, iface, getattr(who, "label", who), kind, text, getattr(who, "key", ""))
         self.counts[kind] += 1
+        if kind in ("tun-dn", "down", "loss") or (kind == "quota" and text.endswith(": over it")):
+            self.trouble += 1           # what the bell is for
         if kind not in URGENT and kind not in ("tun-up", "more"):
             # One tunnel, or one host, with a great many things to say in one sample must not push
             # everybody else's events out of the lists: beyond a few, they are counted, not kept.
@@ -2446,11 +2485,11 @@ class Monitor:
         return {
             "time": self.last, "rx_rate": self.rx_rate, "tx_rate": self.tx_rate,
             "tunnels": [{
-                "name": t.name, "state": t.state, "port": t.port, "public_key": t.pub,
+                "name": t.name, "state": t.state, "port": t.port, "public_key": private(t.pub),
                 "rx_rate": t.rx_rate, "tx_rate": t.tx_rate,
                 "peers": [{
-                    "name": p.name, "public_key": p.key, "state": p.state, "endpoint": p.endpoint,
-                    "allowed_ips": p.allowed, "latest_handshake": p.handshake, "keepalive": p.keepalive,
+                    "name": p.name, "public_key": private(p.key), "state": p.state, "endpoint": private(p.endpoint),
+                    "allowed_ips": private(p.allowed), "latest_handshake": p.handshake, "keepalive": p.keepalive,
                     "preshared_key": p.psk, "rx": p.rx, "tx": p.tx, "rx_rate": p.rx_rate,
                     "tx_rate": p.tx_rate, "ping": p.health.rtt if p.health else None,
                     "ping_loss": p.health.loss if p.health else None}
@@ -2522,10 +2561,10 @@ def peer_table(peers, now, width, ping=False, namew=7):
     for p in peers:
         dash = None if p.live else "-"
         rows.append((render(spec, {
-            "Tunnel": p.iface, "Peer": p.label, "Endpoint": p.endpoint or "-",
+            "Tunnel": p.iface, "Peer": p.shown, "Endpoint": private(p.endpoint or "-"),
             "Handshk": dash or (fmt_age((p.at or now) - p.handshake) if p.handshake else "never"),
             "Rx b/s": dash or fmt_rate_short(p.rx_rate), "Tx b/s": dash or fmt_rate_short(p.tx_rate),
-            "State": p.state, "Allowed IPs": p.allowed or "-", "Ping": fmt_ping(p.health),
+            "State": p.state, "Allowed IPs": private(p.allowed or "-"), "Ping": fmt_ping(p.health),
             "Loss": "%d%%" % p.health.loss if p.health and p.health.loss is not None else "-",
             "Rx total": dash or fmt_bytes(p.rx), "Tx total": dash or fmt_bytes(p.tx)}, width),
             STATE_TAG.get(p.state, "body")))
@@ -2543,7 +2582,7 @@ def user_table(peers, width, sort="session", namew=7):
     for i, p in enumerate(peers, 1):
         share = what(p) / whole if whole else 0.0
         rows.append((render(spec, {
-            "#": i, "User": p.label, "Tunnel": p.iface,
+            "#": i, "User": p.shown, "Tunnel": p.iface,
             "Rx b/s": fmt_rate_short(p.rx_rate) if p.live else "-",
             "Tx b/s": fmt_rate_short(p.tx_rate) if p.live else "-",
             "Session": fmt_bytes(p.srx + p.stx), "Share": "%.0f%%" % (share * 100), "State": p.state,
@@ -2612,8 +2651,8 @@ def detail_lines(p, now, width, height):
     if p.handshake:
         hs = "%s ago (%s)" % (fmt_age((p.at or now) - p.handshake),
                               local(p.handshake, "%Y-%m-%d %H:%M:%S"))
-    top = [("Peer", p.name or "(no name)"), ("Tunnel", p.iface), ("Public key", p.key), ("State", p.state),
-           ("Endpoint", p.endpoint or "-"), ("Allowed IPs", p.allowed or "-"), ("Latest handshake", hs),
+    top = [("Peer", p.name or "(no name)"), ("Tunnel", p.iface), ("Public key", private(p.key)), ("State", p.state),
+           ("Endpoint", private(p.endpoint or "-")), ("Allowed IPs", private(p.allowed or "-")), ("Latest handshake", hs),
            ("Keepalive", "every %d s" % p.keepalive if p.keepalive else "off"),
            ("Preshared key", "yes" if p.psk else "no")]
     if p.health is not None:
@@ -2651,9 +2690,11 @@ def detail_lines(p, now, width, height):
 
 def event_lines(events, width):
     out = []
-    for ts, iface, who, kind, text, _ in events:
+    for ts, iface, who, kind, text, key in events:
+        if SHOW["private"] and key and who == key[:10]:
+            who = "(unnamed)"           # a peer with no name is called by the start of its key
         line = "%s  %s %s %-7s %s" % (time.strftime("%H:%M:%S", time.localtime(ts)), cell(iface, 8),
-                                      cell(who or "-", 14), kind, text)
+                                      cell(who or "-", 14), kind, hide_addresses(text))
         out.append((fit(line, width), EVENT_TAG.get(kind, "body")))
     return out
 
@@ -3056,10 +3097,27 @@ class Display:
         self.colour = curses.has_colors()
         if self.colour:
             curses.start_color()
-        self.options, self.opt_cur = load_options(), 0
-        if getattr(args, "theme", None):
-            self.options["theme"] = args.theme      # for this run; what is saved stays as it is
+        self.options, self.opt_cur, self.rung = load_options(), 0, mon.trouble
+        for key, given in (("theme", getattr(args, "theme", None)), ("rates", getattr(args, "rates", None)),
+                           ("privacy", "on" if getattr(args, "private", False) else None),
+                           ("bell", getattr(args, "bell", None))):
+            if given:
+                self.options[key] = given       # for this run; what is saved stays as it is
+        self.apply_options()
+
+    def apply_options(self):
+        """Take the options into use."""
+        SHOW["rates"], SHOW["private"] = self.options["rates"], self.options["privacy"] == "on"
         self.apply_theme(self.options["theme"])
+
+    def ring(self):
+        """Ring or flash for trouble that is new since the last look, if the options say to."""
+        new, self.rung = self.mon.trouble > self.rung, self.mon.trouble
+        if new and self.options["bell"] != "off":
+            try:
+                (self.c.flash if self.options["bell"] == "flash" else self.c.beep)()
+            except self.c.error:
+                pass
 
     def apply_theme(self, name):
         """Take a theme into use: a colour pair and its attributes for each part of the screen."""
@@ -3130,6 +3188,7 @@ class Display:
             self.pin[which] = self.cur[which] > 0
 
     def say(self, text, error=False, seconds=5):
+        text = hide_addresses(text)
         attr = self.a["err"] | self.c.A_REVERSE if error else self.a["status"] | self.c.A_BOLD
         self.message = (text, attr, time.time() + seconds)
 
@@ -3284,7 +3343,7 @@ class Display:
         if p is None:
             self.box(y, x, h, w, "Peer", None, [("No peer selected.".ljust(w - 2), "body")])
             return
-        self.box(y, x, h, w, "Peer %s on %s" % (p.label, p.iface), None,
+        self.box(y, x, h, w, "Peer %s on %s" % (p.shown, p.iface), None,
                  [(line, "body") for line in detail_lines(p, self.now(), w - 2, h - 2)])
 
     def draw_options(self, y, x, h, w):
@@ -3317,8 +3376,7 @@ class Display:
             step = -1
         if step:
             self.options[key] = choices[(choices.index(self.options[key]) + step) % len(choices)]
-            if key == "theme":
-                self.apply_theme(self.options[key])
+            self.apply_options()
             try:
                 save_options(self.options)
             except OSError as e:
@@ -3419,10 +3477,10 @@ class Display:
         if p is None:
             return
         if p.suspended:
-            self.confirm = ("Resume %s on %s? y/n" % (p.label, p.iface),
+            self.confirm = ("Resume %s on %s? y/n" % (p.shown, p.iface),
                             {"y": lambda: self.do(["resume", p.iface, p.key])})
         else:
-            self.confirm = ("Suspend %s on %s? %s" % (p.label, p.iface, how), timed("suspend", p.iface, p.key))
+            self.confirm = ("Suspend %s on %s? %s" % (p.shown, p.iface, how), timed("suspend", p.iface, p.key))
 
     def add_peer(self):
         t = self.own_tunnel()
@@ -3466,7 +3524,7 @@ class Display:
     def remove_peer(self):
         p = self.selected(self.plist())
         if p is not None and self.which() != "tunnels":
-            self.confirm = ("Remove %s from %s for good? y/n" % (p.label, p.iface),
+            self.confirm = ("Remove %s from %s for good? y/n" % (p.shown, p.iface),
                             {"y": lambda: self.do(["peer", "remove", p.iface, p.key])})
 
     def edit_peer(self):
@@ -3476,14 +3534,14 @@ class Display:
             return
 
         def change(option, prompt):
-            return lambda: self.ask(prompt % p.label, lambda text: self.do(["peer", "set", p.iface, p.key, option, text]))
+            return lambda: self.ask(prompt % p.shown, lambda text: self.do(["peer", "set", p.iface, p.key, option, text]))
 
         def new_key():
-            self.confirm = ("Give %s a new key? Its present configuration stops working. y/n" % p.label,
+            self.confirm = ("Give %s a new key? Its present configuration stops working. y/n" % p.shown,
                             {"y": lambda: self.do(["peer", "rekey", p.iface, p.key],
-                                                  lambda lines: self.show_config(p.label, lines, "New key for %s"))})
+                                                  lambda lines: self.show_config(p.shown, lines, "New key for %s"))})
 
-        self.confirm = ("Change %s: n name, l rate limit, q quota, e expiry, k new key" % p.label, {
+        self.confirm = ("Change %s: n name, l rate limit, q quota, e expiry, k new key" % p.shown, {
             "k": new_key,
             "n": change("--name", "New name for %s:"),
             "l": change("--limit", "Rate limit for %s (10M, 20M/5M down/up, none):"),
@@ -3772,8 +3830,9 @@ Tunnels
   U          undo the last change to the tunnel's file (U again puts it back)
 
 Other
-  o          options: the colour theme (Enter for the next, Esc to leave);
-             what is chosen is remembered
+  o          options: the colour theme, rates in bits or bytes, privacy (hide
+             endpoints, addresses and keys), and a bell for trouble. Enter for
+             the next choice, Esc to leave; what is chosen is remembered
   F2, w      save the screen to a text file
   q          quit
 
@@ -3829,6 +3888,7 @@ def run_ui(scr, args, mon, cache, frames, notifier=None, sources=None):
             mon.update(parse_dump(text), confs, ts, cache.usage())
         if notifier:
             notifier.handle(mon.take())
+        disp.ring()
     scr.timeout(100)
     started, next_poll, next_draw, next_due = time.time(), 0.0, 0.0, 0.0
     typed = list(args.keys or "")
@@ -3846,6 +3906,7 @@ def run_ui(scr, args, mon, cache, frames, notifier=None, sources=None):
             disp.want_poll, disp.dirty, next_poll = False, True, now + args.interval
             if notifier:
                 notifier.handle(mon.take())
+            disp.ring()
         if frames is None and sources.local and now >= next_due:
             next_due = now + DUE_EVERY
             with Lock(args.dir):
@@ -3991,6 +4052,7 @@ def cmd_watch(a):
 
 def sample(a):
     mon, cache = Monitor(a.interface), ConfCache(a.dir)
+    SHOW["rates"], SHOW["private"] = getattr(a, "rates", None) or "bits", bool(getattr(a, "private", False))
     # With ping on, three samples over the time asked for: the first echo goes out with the first
     # sample, and its answer is not timed (see Prober.WARM), so the third is the first with a time.
     steps = (3 if getattr(a, "ping", False) else 1) if a.seconds > 0 else 0
@@ -5154,8 +5216,15 @@ def build_parser():
         sp.add_argument("--remote-wgtraf", metavar="CMD", help="how wgtraf is run on the other machines "
                                                                "(default: wgtraf)")
 
+    def showing(sp):
+        sp.add_argument("--rates", choices=("bits", "bytes"), help="show rates in bits a second (the default) "
+                        "or in bytes a second")
+        sp.add_argument("--private", action="store_true", help="hide endpoints, addresses and keys: for a "
+                        "screenshot or a shared screen")
+
     def sampling(sp, seconds):
         hosting(sp)
+        showing(sp)
         sp.add_argument("-i", "--interface", metavar="TUNNEL", help="only this tunnel")
         sp.add_argument("-s", "--seconds", type=float, default=seconds,
                         help="measure the rates over this long (default %g; 0 = no rates)" % seconds)
@@ -5164,6 +5233,9 @@ def build_parser():
     sp = cmd(sub, "monitor", cmd_monitor, "the full-screen display (the default command)", lock=False)
     sp.add_argument("-i", "--interface", metavar="TUNNEL", help="only this tunnel")
     sp.add_argument("--page", choices=("monitor", "traffic"), default="monitor", help="start on this page")
+    showing(sp)
+    sp.add_argument("--bell", choices=("off", "bell", "flash"), help="ring, or flash, when a tunnel goes down, a "
+                    "peer stops answering or one goes over its quota")
     sp.add_argument("--theme", choices=list(THEMES), help="the colours of the display for this run (o in the "
                     "display chooses one and remembers it): %s" % ", ".join(THEMES))
     sp.add_argument("--sort", choices=SORTS, help="order of the peers and of the top users")

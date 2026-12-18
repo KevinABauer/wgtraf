@@ -6,6 +6,22 @@ All notable changes to wgtraf. The format follows
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-18
+
+### Added
+Three more options on the options page (`o`), each also settable for one
+run from the command line:
+- **Rates in bits or bytes** a second (`--rates bits|bytes`), in every table
+  and figure, with the column headings to match.
+- **Privacy** (`--private`): endpoints, addresses and public keys are hidden
+  on every page, in events and in saved screens, and a peer with no name is
+  shown as `(unnamed)`. For a screenshot or a shared screen.
+- **Bell** (`--bell off|bell|flash`): the terminal rings, or flashes, when a
+  tunnel goes down, a peer stops answering, or one goes over its quota.
+
+`--rates` and `--private` also work with `status` and `top`, where
+`--private` hides the same things in `--json` output.
+
 ## [0.14.0] - 2026-12-18
 
 ### Added

@@ -286,6 +286,16 @@ acting on the value where it matters. What is chosen is kept per user
 a person's eyes, not about the server. A saved value that is no longer one
 of the choices is ignored rather than trusted.
 
+Units and privacy are not passed down to every table: `SHOW` is read by the
+few functions that turn a figure, an address or a key into text (`fmt_rate`,
+`private`, `hide_addresses`, `PeerStat.shown`), so every screen follows and a
+new one cannot forget to. Privacy hides at the point of showing, never in
+the data: commands still act on the real key. Events are stored whole and
+masked when drawn, since what an event says is free text with addresses in
+it. The bell does not look at events either, which may have been capped or
+taken by the notifier: the monitor counts trouble as it happens
+(`Monitor.trouble`) and the display rings when the count has grown.
+
 ## Metrics
 
 `metrics_text()` is a view of the same `Monitor` the screens are built from,

@@ -1,4 +1,4 @@
-.TH WGTRAF 1 "2026-12-18" "wgtraf 0.14.0" "User Commands"
+.TH WGTRAF 1 "2026-12-18" "wgtraf 0.15.0" "User Commands"
 .SH NAME
 wgtraf \- WireGuard tunnel manager and live monitor
 .SH SYNOPSIS
@@ -372,11 +372,25 @@ Options: the colour theme
 .BR dark ,
 .BR light ,
 .BR green ,
-.BR mono ).
+.BR mono ),
+rates in bits or bytes a second, privacy (endpoints, addresses and keys
+hidden, for a screenshot or a shared screen), and a bell or a flash when a
+tunnel goes down, a peer stops answering or one goes over its quota.
 What is chosen is remembered in
 .IR ~/.config/wgtraf/options.json .
-.BI \-\-theme " name"
-sets it for one run.
+.BI \-\-theme " name\fR,\fP"
+.BR \-\-rates " " bits | bytes ,
+.B \-\-private
+and
+.BR \-\-bell " " off | bell | flash
+set them for one run;
+.B \-\-rates
+and
+.B \-\-private
+also work with
+.B status
+and
+.BR top .
 .TP
 .BR F2 ", " w
 Save the screen to a text file in

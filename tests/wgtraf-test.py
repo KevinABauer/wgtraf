@@ -2042,15 +2042,76 @@ check("themes: within one, what is up, what is down and what is a warning never 
       True, all(len({roles[r] for r in ("ok", "err", "warn")}) == 3 for name, (_, roles) in wt.THEMES.items()
                 if name != "mono") and len({wt.THEMES["mono"][1][r] for r in ("body", "err", "warn")}) == 3)
 os.environ["XDG_CONFIG_HOME"] = os.path.join(TMP, "config")
-check("options: with nothing saved, the first choice of each", {"theme": "blue"}, wt.load_options())
-wt.save_options({"theme": "green"})
-check("options: what is chosen is remembered, in a file of the user's own", ({"theme": "green"}, True),
+FIRST = {"theme": "blue", "rates": "bits", "privacy": "off", "bell": "off"}
+check("options: with nothing saved, the first choice of each", FIRST, wt.load_options())
+wt.save_options(dict(FIRST, theme="green", bell="flash"))
+check("options: what is chosen is remembered, in a file of the user's own",
+      (dict(FIRST, theme="green", bell="flash"), True),
       (wt.load_options(), wt.options_path().startswith(os.path.join(TMP, "config", "wgtraf"))))
-write(wt.options_path(), '{"theme": "pink", "other": 1}')
-check("options: a saved value that is not one of the choices is not taken", {"theme": "blue"}, wt.load_options())
+write(wt.options_path(), '{"theme": "pink", "rates": "bytes", "bell": 7, "other": 1}')
+check("options: a saved value that is not one of the choices is not taken, the others are",
+      dict(FIRST, rates="bytes"), wt.load_options())
 write(wt.options_path(), "not json")
-check("options: nor is a file that cannot be read", {"theme": "blue"}, wt.load_options())
+check("options: nor is a file that cannot be read", FIRST, wt.load_options())
 os.unlink(wt.options_path())
+
+shown_m = wt.Monitor()
+for i, f in enumerate(F):
+    shown_m.update(wt.parse_dump(f), cache.load(), T0 + i)
+alice_s = shown_m.tunnels["wg0"].peers[PA]
+alice_s.rx_rate = 125000.0
+
+
+def screens_of(m):
+    lines = []
+    for head, rows in (wt.tunnel_table(m.tunnel_list(), 98), wt.peer_table(m.peers(), T0 + 2, 98),
+                       wt.user_table(m.peers("session"), 98), wt.flow_table(m.tunnel_list(), 98)):
+        lines += [head] + [r for r, _ in rows]
+    return lines + wt.flow_lines(m, 98, 6) + [r for r, _ in wt.event_lines(m.events, 98)] + wt.detail_lines(alice_s, T0 + 2, 98, 20)
+
+
+plain = screens_of(shown_m)
+wt.SHOW["rates"] = "bytes"
+bytes_now = screens_of(shown_m)
+check("rates: in bytes a second where the options say so, in every table and with the heading to match",
+      (["125.0 kB/s", "125.0k", "999 B/s", "1.0 kB/s"], True, True, True, {98}),
+      ([wt.fmt_rate(125000), wt.fmt_rate_short(125000), wt.fmt_rate(999), wt.fmt_rate(1000)],
+       any("Rx B/s" in x for x in bytes_now) and not any("Rx b/s" in x for x in bytes_now),
+       any("Rx b/s" in x for x in plain) and not any("B/s" in x for x in plain),
+       any("125.0 kB/s" in x for x in bytes_now) and any("1.0 Mb/s" in x for x in plain),
+       {len(x) for x in bytes_now}))
+wt.SHOW["rates"] = "bits"
+check("rates: and in bits a second otherwise", ["1.0 Mb/s", "1.0M"], [wt.fmt_rate(125000), wt.fmt_rate_short(125000)])
+wt.SHOW["private"] = True
+hidden_now = "\n".join(screens_of(shown_m))
+as_json = json.dumps(shown_m.as_dict())
+wt.SHOW["private"] = False
+seen_now = "\n".join(plain)
+check("privacy: endpoints, addresses and keys are on the screens as they are, by default",
+      [True] * 4, [x in seen_now for x in ("198.51.100.99:41000", "10.8.0.2/32", PA, E[:10])])
+check("privacy: and on none of them in privacy mode, nor in what an event says, nor in JSON; names stay",
+      ([False] * 6, True, True, False, {98}),
+      ([x in hidden_now for x in ("198.51.100", "203.0.113", "10.8.0.", PA, PB[:10], E[:10])],
+       "(hidden)" in hidden_now and "(unnamed)" in hidden_now, "alice" in hidden_now and "bob" in hidden_now,
+       "198.51.100" in as_json or PA in as_json, {len(x) for x in hidden_now.split("\n")}))
+check("privacy: addresses of both families are found in a line of text, and nothing else is touched",
+      ["(hidden) -> (hidden)", "handshake from (hidden)", "no handshake for 3m 20s", "has used 83% of its quota (850 MiB of 1.00 GiB)"],
+      [(wt.SHOW.update(private=True), wt.hide_addresses(x), wt.SHOW.update(private=False))[1]
+       for x in ("198.51.100.7:40000 -> [2001:db8::7]:41000", "handshake from 2001:db8:1::5",
+                 "no handshake for 3m 20s", "has used 83% of its quota (850 MiB of 1.00 GiB)")])
+bell_m = wt.Monitor()
+for i, d in enumerate((F[0], F[1], "", F[1])):
+    bell_m.update(wt.parse_dump(d), cache.load(), T0 + i)
+check("bell: a tunnel going down is trouble; a rekey, a roam and a tunnel coming up are not", (1, True),
+      (bell_m.trouble, sum(bell_m.counts.values()) > 1))
+sysm.dump = F[2]
+rc, out, err = wg("status", "--dir", M, "--seconds", "0", "--private", "--rates", "bytes")
+rc2, out2, err2 = wg("status", "--dir", M, "--seconds", "0")
+sysm.dump = ""
+check("status --private --rates bytes: the same on the command line, for that run only",
+      (0, True, False, True, True, True),
+      (rc, "(hidden)" in out and "Rx B/s" in out, "198.51.100" in out, "alice" in out,
+       "198.51.100.99:41000" in out2 and "Rx b/s" in out2, wt.SHOW == {"rates": "bits", "private": False}))
 
 # ---------------------------------------------------------- screens, as text
 
@@ -2117,8 +2178,11 @@ if have_screen:
     import struct
     import termios
 
-    def screen(extra, cols=80, lines=24, live=False):
-        """The display's screen as text. live: not a replay, but the stand-in system below."""
+    RAW = [b""]
+
+    def screen(extra, cols=80, lines=24, live=False, replay=None):
+        """The display's screen as text. live: not a replay, but the stand-in system below. What it
+        wrote to the terminal on the way is left in RAW[0]."""
         master, slave = pty.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", lines, cols, 0, 0))
         shot = os.path.join(TMP, "screen.txt")
@@ -2130,16 +2194,19 @@ if have_screen:
         if live:
             env.update(WGTRAF_DIR=LIVE, WG_FAKE=FAKE, HOSTS=HOSTS, PATH=BIN + os.pathsep + env.get("PATH", ""))
         p = subprocess.Popen([sys.executable, TOOL, "monitor", "--snapshot", shot, "--save-dir", TMP]
-                             + ([] if live else ["--replay", REPLAY]) + extra,
+                             + ([] if live else ["--replay", replay or REPLAY]) + extra,
                              stdin=slave, stdout=slave, stderr=slave, env=env)
         os.close(slave)
+        RAW[0] = b""
         while True:
             if not select.select([master], [], [], 20)[0]:
                 p.kill()
                 break
             try:
-                if not os.read(master, 65536):
+                more = os.read(master, 65536)
+                if not more:
                     break
+                RAW[0] += more
             except OSError:
                 break
         p.wait()
@@ -2223,7 +2290,7 @@ if have_screen:
                                         "Remembered in ", "Enter next choice")])
     s = screen(["--keys", "o\n"])
     saved = json.loads(read(os.path.join(TMP, "config", "wgtraf", "options.json")))
-    check("display: Enter takes the next theme, at once, and it is remembered", (True, {"theme": "dark"}),
+    check("display: Enter takes the next theme, at once, and it is remembered", (True, dict(FIRST, theme="dark")),
           ("Theme      < dark >   light on black" in s, saved))
     s = screen(["--keys", "o"])
     check("display: the next time, that theme is the one in use", True, "Theme      < dark >" in s)
@@ -2235,6 +2302,43 @@ if have_screen:
     s = screen(["--keys", "oo"])
     check("display: o again, or Esc, leaves the options", True, "─ Tunnels ─" in s)
     os.unlink(os.path.join(TMP, "config", "wgtraf", "options.json"))
+    s = screen(["--keys", "o"])
+    check("display: the options page has the theme, the rates, privacy and the bell",
+          [True] * 4, [x in s for x in ("Theme      < blue >", "Rates      < bits >   in bits a second",
+                                        "Privacy    < off >   endpoints, addresses and keys are shown",
+                                        "Bell       < off >   trouble is only shown")])
+    s = screen(["--keys", "oj\n\x1b"])
+    check("display: rates in bytes, chosen there, are what the tables then show",
+          (True, False, "bytes"), ("Rx B/s" in s, "Rx b/s" in s,
+                                   json.loads(read(os.path.join(TMP, "config", "wgtraf", "options.json")))["rates"]))
+    s = screen(["--keys", "ojj\n\x1b"])
+    check("display: privacy, chosen there, hides endpoints and addresses on the pages, and is remembered too",
+          (True, False, True, True), ("(hidden)" in s, "198.51.100" in s or "203.0.113" in s, " alice " in s, "Rx B/s" in s))
+    s = screen(["--keys", "d"])
+    check("display: in privacy mode a peer's detail shows no key", (True, False), ("Public key        (hidden)" in s, PA in s))
+    before = set(os.listdir(TMP))
+    s = screen(["--keys", "w"])
+    kept = [f for f in set(os.listdir(TMP)) - before if f.startswith("wgtraf-monitor-")]
+    text = read(os.path.join(TMP, kept[0])) if kept else ""
+    check("display: and a screen saved then has none of it either", (1, True, False),
+          (len(kept), "(hidden)" in text, "198.51.100" in text or "203.0.113" in text))
+    os.unlink(os.path.join(TMP, "config", "wgtraf", "options.json"))
+    s = screen(["--private", "--rates", "bytes"])
+    check("display: --private and --rates are for one run, and save nothing", (True, True, False),
+          ("(hidden)" in s, "Rx B/s" in s, os.path.exists(os.path.join(TMP, "config", "wgtraf", "options.json"))))
+    DOWN = os.path.join(TMP, "replay-down.txt")
+    write(DOWN, "@ %d\n%s@ %d\n%s@ %d\n" % (T0, F[0], T0 + 1, F[1], T0 + 2))
+    s = screen([], replay=DOWN)
+    quiet = RAW[0]
+    s = screen(["--bell", "bell"], replay=DOWN)
+    rang = RAW[0]
+    s = screen(["--bell", "flash"], replay=DOWN)
+    flashed = RAW[0]
+    s = screen(["--bell", "bell"])
+    calm = RAW[0]
+    check("display: with the bell on, a tunnel going down rings the terminal; off, or with no trouble, it does not",
+          (False, True, False), (b"\x07" in quiet, b"\x07" in rang, b"\x07" in calm))
+    check("display: flash is the same without the sound", (True, False), (b"\x1b[?5h" in flashed, b"\x07" in flashed))
     s = screen(["--keys", "?"])
     check("display: ? lists the keys", [True] * 3, [x in s for x in ("─ Keys ─", "the traffic page", "Esc back")])
     s = screen(["--keys", "??"])

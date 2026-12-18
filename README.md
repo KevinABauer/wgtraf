@@ -13,7 +13,7 @@ Python 3 standard library only.
   tunnel.
 
 ```
- wgtraf 0.14.0  WireGuard tunnels                                                   replay  10:14:50
+ wgtraf 0.15.0  WireGuard tunnels                                                   replay  10:14:50
 ┌─ Overall flow ───────────────────────────────────────────────────────────────────────────────────┐
 │Rx now               31.9 Mb/s   Rx history, full scale 44.2 Mb/s                                 │
 │Tx now               14.0 Mb/s      ## ###   ##       #     # #   #  #  #     ####      #    #  # │
@@ -160,7 +160,7 @@ for characters that are two columns wide.
 | `R` | Restart the selected tunnel |
 | `U` | Undo the last change to the selected tunnel's file (again puts it back) |
 | `g` | Ping the peers that are up, or stop |
-| `o` | Options: the colour theme |
+| `o` | Options: theme, rates in bits or bytes, privacy, bell |
 | `s` | Change the order: name, current rate, traffic this session, total traffic, latest handshake |
 | `/` | Filter by tunnel, name, endpoint, address, state or key; Esc clears |
 | `p` or space | Pause |
@@ -182,8 +182,25 @@ shows at once how each draws what is up, down, suspended and selected:
 `blue` (white on blue, as iptraf-ng), `dark` (light on black), `light` (dark
 on white, for a bright room or a projector), `green` (green on black) and
 `mono` (no colours, only bold and reverse, for any terminal and for eyes that
-do not tell colours apart). The choice is remembered in
-`~/.config/wgtraf/options.json`; `--theme NAME` sets one for a single run.
+do not tell colours apart).
+
+**Other options**, on the same page:
+
+- **Rates** in bits a second (`1.2 Mb/s`, the default) or bytes a second
+  (`150.0 kB/s`), in every table and figure. Rate limits and the alert rate
+  are still given in bits.
+- **Privacy** hides endpoints, tunnel addresses and public keys everywhere
+  on the screen, in events, and in a screen saved with F2, and calls a peer
+  with no name `(unnamed)` instead of by the start of its key. Names, tunnel
+  names, ports and figures stay, and a configuration or QR code you ask for
+  is still shown. For a screenshot or a shared screen.
+- **Bell** rings the terminal, or flashes it, when a tunnel goes down, a
+  peer stops answering although it should, or one goes over its quota.
+
+What is chosen is remembered in `~/.config/wgtraf/options.json`. For a single
+run, `--theme NAME`, `--rates bits|bytes`, `--private` and
+`--bell off|bell|flash` set them without changing what is saved; `--rates`
+and `--private` also work with `status` and `top`.
 
 Rx is what this host receives from a peer, Tx what it sends, as in `wg show`.
 "Session" counts from when wgtraf started (or `r` was pressed); "total" is the
