@@ -148,6 +148,9 @@ DOWN=$(mbit down); UP=$(mbit up)
 check "what the client downloads is held near 20 Mb/s (measured $DOWN)" between "$DOWN" 12 23
 check "what it uploads is held near 5 Mb/s (measured $UP)" between "$UP" 2 6
 check "the tunnel's file has a PostUp line so the limits survive a restart" grep -q "^PostUp = .* limits %i || true" /etc/wireguard/$T.conf
+chmod 777 /etc/wireguard
+refuse "nothing is changed while others can write to the tunnels' directory" "$W" peer set $T client1 --limit 30M/5M
+chmod 700 /etc/wireguard
 check "restart: the tunnel comes back with the limits in place" sh -c "'$W' restart $T >/dev/null && [ \"\$(tc filter show dev $T egress | grep -c police)\" -ge 1 ]"
 reach_again $NET.1; pkill -f "iperf3 -s -B $NET.1"; iperf3 -s -B $NET.1 -p 5277 -D >/dev/null 2>&1; sleep 0.5
 AGAIN=$(mbit down)

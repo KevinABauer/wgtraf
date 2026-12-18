@@ -6,6 +6,19 @@ All notable changes to wgtraf. The format follows
 
 ## [Unreleased]
 
+## [0.13.1] - 2026-12-18
+
+### Security
+The three things left open by the review:
+- wgtraf changes nothing in a tunnels' directory that does not belong to
+  root or that others can write to (it only warned, in `check`), and says
+  how to put that right.
+- The `PostUp` line for rate limits now names the directory when it is not
+  `/etc/wireguard`, so that limits on tunnels kept elsewhere also survive a
+  restart.
+- A new peer's configuration, with its private key, is cleared from the
+  display after five minutes if the page is still open.
+
 ## [0.13.0] - 2026-12-18
 
 ### Added

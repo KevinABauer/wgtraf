@@ -13,7 +13,7 @@ Python 3 standard library only.
   tunnel.
 
 ```
- wgtraf 0.13.0  WireGuard tunnels                                                   replay  10:14:50
+ wgtraf 0.13.1  WireGuard tunnels                                                   replay  10:14:50
 ┌─ Overall flow ───────────────────────────────────────────────────────────────────────────────────┐
 │Rx now               31.9 Mb/s   Rx history, full scale 44.2 Mb/s                                 │
 │Tx now               14.0 Mb/s      ## ###   ##       #     # #   #  #  #     ####      #    #  # │
@@ -444,8 +444,9 @@ when the tunnel goes down, which drops the names and the suspended peers.
 - **wgtraf is root.** Whoever may run it can run anything: a tunnel's file
   holds commands (`PostUp` and the like) that wg-quick runs as root. Do not
   grant it through a restricted `sudo` rule to someone you would not give
-  root to, and keep `/etc/wireguard` owned by root and closed to others
-  (`wgtraf check` says if it is not).
+  root to. For the same reason wgtraf changes nothing in a directory that
+  does not belong to root or that others can write to, and says how to put
+  that right.
 - **A configuration from someone else can carry commands.** `wgtraf import`
   refuses a file with `PreUp`, `PostUp`, `PreDown` or `PostDown` lines and
   shows them; `--allow-hooks` accepts it once you have read them. It also
@@ -454,7 +455,8 @@ when the tunnel goes down, which drops the names and the suspended peers.
 - **Private keys.** A tunnel's key is only ever in its file (mode 600), its
   `.bak`, and briefly a `.tmp` beside them while a change is applied. A
   peer's key made by `peer add` or `peer rekey` is shown or written once and
-  kept nowhere. `--dry-run` hides key values, also in commented-out lines.
+  kept nowhere; in the display it is cleared from the screen after five
+  minutes if nobody has left the page. `--dry-run` hides key values, also in commented-out lines.
 - **`--host`.** The other machines are not trusted with your terminal: what
   they send is checked for shape, bounded in size, and stripped of control
   characters. What a server sends is only what a screen needs: names, public

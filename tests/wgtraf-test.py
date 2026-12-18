@@ -755,7 +755,9 @@ rc, out, err = wg("peer", "set", "wg0", "alice", "--limit", "20M/5M")
 text = read(path)
 calls = sysm.take()
 check("peer set --limit: kept in the file, with a PostUp line so wg-quick puts the limits in place too",
-      (0, True, 1), (rc, "# Limit = 20M/5M" in text, text.count("PostUp = /usr/bin/wgtraf limits %i || true")))
+      (0, True, 1), (rc, "# Limit = 20M/5M" in text,
+                     len([x for x in text.splitlines() if x.startswith("PostUp = /usr/bin/wgtraf limits %i ")
+                          and x.endswith(" || true")])))
 check("limit: the tunnel's limits are set up from nothing: the hook, then two policers a peer",
       ["wg syncconf wg0", "tc qdisc del dev wg0 clsact", "tc qdisc add dev wg0 clsact"] + ["tc filter add dev wg0"] * 4,
       [c if c.startswith("tc qdisc") else " ".join(c.split()[:5 if c.startswith("tc") else 3]) for c in calls])
@@ -802,7 +804,7 @@ wt.self_path = lambda: "/opt/my tools/wgtraf; reboot"
 wg("peer", "set", "wg0", "alice", "--limit", "3M")
 wt.self_path = real_path
 check("limit: the program's path is quoted in the line bash will read", True,
-      "PostUp = '/opt/my tools/wgtraf; reboot' limits %i || true" in read(path))
+      "PostUp = '/opt/my tools/wgtraf; reboot' limits %i --dir " in read(path))
 wg("peer", "set", "wg0", "alice", "--limit", "none")
 sysm.take()
 rc, out, err = wg("peer", "add", "wg0", "capped", "--public-key", wt.public_of(wt.gen_private()), "--limit", "2M",
@@ -935,6 +937,33 @@ rc, out, err = wg("peer", "add", "wg0", "zoe", "-o", os.path.join(D, "zoe.conf")
 check("peer add -o: not into the tunnels' own directory, where it would be a tunnel", (1, True, False),
       (rc, "would be taken for a tunnel" in err, os.path.exists(os.path.join(D, "zoe.conf"))))
 wg("peer", "remove", "wg0", "zoe")
+sysm.take()
+
+# ----------------------------------------------------- who owns the directory
+
+if os.name == "posix" and os.geteuid() == 0:
+    before = read(path)
+    os.chmod(D, 0o777)
+    rc, out, err = wg("peer", "add", "wg0", "mallory", "--public-key", wt.public_of(wt.gen_private()))
+    rc2, out2, err2 = wg("list")
+    ok3, said3 = wt.run_command(D, ["suspend", "wg0", "alice"])
+    os.chmod(D, 0o700)
+    check("directory: nothing is changed in one that others than root can write to, by a command or the display",
+          (1, True, True, 0, (False, True)),
+          (rc, "can be written to by others than root" in err, before == read(path), rc2,
+           (ok3, "changes nothing there" in said3[-1])))
+else:
+    print("skip  who owns the directory: needs root on a Unix")
+rc, out, err = wg("peer", "set", "wg0", "alice", "--limit", "3M")
+check("limit: for tunnels kept somewhere else, the PostUp line says where", True,
+      "PostUp = /usr/bin/wgtraf limits %%i --dir %s || true" % shlex.quote(os.path.abspath(D)) in read(path))
+wt.DEFAULT_DIR = D
+wg("peer", "set", "wg0", "alice", "--limit", "none")
+wg("peer", "set", "wg0", "alice", "--limit", "3M")
+check("limit: and nothing more than before for the usual place", True,
+      "PostUp = /usr/bin/wgtraf limits %i || true" in read(path))
+wt.DEFAULT_DIR = "/etc/wireguard"
+wg("peer", "set", "wg0", "alice", "--limit", "none")
 sysm.take()
 
 # -------------------------------------------------------------------- link
@@ -2277,6 +2306,10 @@ if have_screen:
                              "│Endpoint = vpn.example.com:51820", "w save to a file")]))
     shown = [x for x in s.split("\n") if x.startswith("│PrivateKey = ")][0].split()[2].rstrip("│")
     check("display, live: the key on the screen is the new peer's own", carol.get("PublicKey"), wt.public_of(shown))
+    s = screen(["--keys", "agone\n", "--secret-seconds", "1", "--snapshot-after", "3"], 100, 30, live=True)
+    check("display, live: a new configuration is not left on the screen for ever", (True, False, True),
+          ("has been cleared from it" in s, "PrivateKey" in s, any(p.name == "gone" for p in lconf().peers)))
+    wg("--dir", LIVE, "peer", "remove", "wgt9", "gone")
     s = screen(["--keys", "adave\nw"], 100, 30, live=True)
     saved = os.path.join(TMP, "dave.conf")
     check("display, live: w saves that configuration to a file only its owner can read",
