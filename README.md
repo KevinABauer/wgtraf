@@ -13,7 +13,7 @@ Python 3 standard library only.
   tunnel.
 
 ```
- wgtraf 0.9.0  WireGuard tunnels                                                   replay  10:14:50
+ wgtraf 0.9.1  WireGuard tunnels                                                   replay  10:14:50
 ┌─ Overall flow ───────────────────────────────────────────────────────────────────────────────────┐
 │Rx now               31.9 Mb/s   Rx history, full scale 44.2 Mb/s                                 │
 │Tx now               14.0 Mb/s      ## ###   ##       #     # #   #  #  #     ####      #    #  # │
@@ -379,6 +379,34 @@ kept as `TUNNEL.conf.bak`. Files are written with mode 600, in one step.
 `SaveConfig = true` does not go with this: wg-quick then rewrites the file
 when the tunnel goes down, which drops the names and the suspended peers.
 `wgtraf check` warns about it.
+
+## Security
+
+- **wgtraf is root.** Whoever may run it can run anything: a tunnel's file
+  holds commands (`PostUp` and the like) that wg-quick runs as root. Do not
+  grant it through a restricted `sudo` rule to someone you would not give
+  root to, and keep `/etc/wireguard` owned by root and closed to others
+  (`wgtraf check` says if it is not).
+- **A configuration from someone else can carry commands.** `wgtraf import`
+  refuses a file with `PreUp`, `PostUp`, `PreDown` or `PostDown` lines and
+  shows them; `--allow-hooks` accepts it once you have read them.
+- **Private keys.** A tunnel's key is only ever in its file (mode 600), its
+  `.bak`, and briefly a `.tmp` beside them while a change is applied. A
+  peer's key made by `peer add` or `peer rekey` is shown or written once and
+  kept nowhere. `--dry-run` hides key values, also in commented-out lines.
+- **`--host`.** The other machines are not trusted with your terminal: what
+  they send is checked for shape, bounded in size, and stripped of control
+  characters. What a server sends is only what a screen needs: names, public
+  keys, addresses, wgtraf's own notes. No key, no `PostUp` line and no other
+  comment leaves it. The machine you watch from, on the other hand, can run
+  wgtraf as root on every host in the list: that is what the SSH access is.
+- **Rate-limit hook.** The `PostUp = wgtraf limits %i` line is only written
+  when wgtraf itself is installed where nobody but root can change it;
+  running it from a checkout in a home directory sets the limits now but
+  writes no line that would run that copy as root at boot.
+- **`--on-event`** runs your command without a shell, with the details in
+  environment variables. Names and endpoints in them come from peers and
+  files: quote them in your script as you would any input.
 
 ## Trying it without WireGuard
 

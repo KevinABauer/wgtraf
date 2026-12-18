@@ -309,6 +309,30 @@ is not printed. Its `ping()` is a `Prober` used synchronously.
   The test tunnel is not called `wg0`, so that a stand-in that failed to
   shadow the real command could not touch a real tunnel.
 
+## What is trusted
+
+- **The operator and the files in the directory are trusted**, because they
+  are root: a tunnel's file can run anything through `PostUp`. So the checks
+  on local input are about mistakes and about not being the weak point:
+  names are validated before they reach a command line, a tunnel name cannot
+  begin with a dash, the directory's ownership is checked by `check`.
+- **A file from elsewhere is not** (`import`): its hook lines are shown and
+  refused unless asked for.
+- **Lines wgtraf writes for bash** (`PostUp` for limits and NAT) are built
+  from a quoted path, a tunnel name that has passed `IFACE_RE`, and a table
+  name reduced to `[A-Za-z0-9_]`. The limits line is not written at all when
+  the program it would run as root is somewhere others can write
+  (`trusted_path`): a checkout in a home directory must not become a boot-time
+  root command.
+- **Another host is not trusted** (see Several hosts), and gets from this one
+  only `public_view()` of each file: a whitelist of keys and notes, built
+  line by line, so that nothing unexpected in a hand-edited file can ride
+  along. Hiding values in the whole file, which is what the first version
+  did, sends everything nobody thought of.
+- **Secrets on disk** stay in the tunnels' directory: the file, its `.bak`,
+  and the `.tmp` handed to `wg syncconf`, whose name does not end in `.conf`
+  so that it is never taken for a tunnel.
+
 ## Tests
 
 `tests/wgtraf-test.py` loads the single file as a module, replaces `run()`

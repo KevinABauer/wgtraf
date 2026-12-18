@@ -43,4 +43,4 @@ with podman and about 2 GB free for images; they are not kept.
 
 ## Status
 
-Written for 0.8.0, at 0.9.0 now, and not yet built: `test-build.sh` has not been run.
+Written for 0.8.0, at 0.9.1 now, and not yet built: `test-build.sh` has not been run.

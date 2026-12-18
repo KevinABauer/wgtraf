@@ -1,4 +1,4 @@
-.TH WGTRAF 1 "2026-12-18" "wgtraf 0.9.0" "User Commands"
+.TH WGTRAF 1 "2026-12-18" "wgtraf 0.9.1" "User Commands"
 .SH NAME
 wgtraf \- WireGuard tunnel manager and live monitor
 .SH SYNOPSIS
@@ -100,7 +100,15 @@ A new tunnel with a new key.
 .BR \-\-boot .
 .TP
 .BI import " tunnel file"
-Install a configuration you were given as a tunnel.
+Install a configuration you were given as a tunnel. A file with
+.BR PreUp ,
+.BR PostUp ,
+.B PreDown
+or
+.B PostDown
+lines, which run as root, is refused unless
+.B \-\-allow\-hooks
+is given.
 .TP
 .BI set " tunnel"
 Change address, port, MTU, DNS, endpoint or NAT.

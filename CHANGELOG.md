@@ -6,6 +6,26 @@ All notable changes to wgtraf. The format follows
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-18
+
+### Security
+From a review of the whole program:
+- `wgtraf import` refuses a file with `PreUp`, `PostUp`, `PreDown` or
+  `PostDown` lines, which wg-quick runs as root, unless `--allow-hooks`.
+- The `PostUp` line for rate limits quotes the program's path, and is only
+  written when that program and its directory can be changed by root alone.
+- A tunnel name may no longer start with `-`, `.`, `=` or `+`, so it cannot be
+  taken for an option by the commands it is passed to.
+- The stripped copy of a tunnel's file given to `wg syncconf`, which holds
+  the private key, is made in the tunnels' own directory, not in `/tmp`.
+- `wgtraf feed` sends only what another machine needs to show a tunnel
+  (names, public keys, addresses, wgtraf's notes), no longer the whole file
+  with its key values hidden: a key left in a commented-out line, or a
+  secret in a `PostUp` line, no longer leaves the host.
+- `--dry-run` hides key values in commented-out lines too.
+- `wgtraf check` warns when the tunnels' directory does not belong to root
+  or can be written to by others.
+
 ## [0.9.0] - 2026-12-18
 
 ### Added

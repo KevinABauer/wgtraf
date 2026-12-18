@@ -72,7 +72,7 @@ try:
 except ImportError:          # not a Unix: no locking, and no tunnels to manage either
     fcntl = None
 
-VERSION = "0.9.0"
+VERSION = "0.9.1"
 RELEASED = "2026-12-18"
 
 DEFAULT_DIR = "/etc/wireguard"
@@ -81,7 +81,7 @@ HIST = 600                # samples of rate history kept (per peer, and overall)
 DUE_EVERY = 30            # seconds between looks at what is due, while the monitor or watch runs
 SUSP = "#suspended#"      # prefix of every line of a suspended [Peer] block
 FIRST_PORT = 51820
-IFACE_RE = re.compile(r"^[A-Za-z0-9_=+.-]{1,15}$")
+IFACE_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_=+.-]{0,14}$")
 NAME_RE = re.compile(r"^\w[\w ._@+-]{0,31}$")
 KEYISH_RE = re.compile(r"^[A-Za-z0-9+/=]{1,88}$")
 CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
@@ -592,7 +592,8 @@ class Conf:
 
 def check_iface(name):
     if not IFACE_RE.match(name or ""):
-        raise Fail("%r is not a tunnel name: 1-15 letters, digits or _=+.-" % name)
+        raise Fail("%r is not a tunnel name: 1-15 letters, digits or _=+.-, starting with a letter, "
+                   "digit or _" % name)
     return name
 
 
@@ -853,8 +854,30 @@ def load_all(d):
 
 
 def redact(text):
-    return re.sub(r"(?im)^((?:%s ?)?\s*(?:PrivateKey|PresharedKey)\s*=\s*).*$" % re.escape(SUSP),
-                  r"\1(hidden)", text)
+    """A file's text with every key value hidden, for showing a change: also in lines that are
+    commented out, where an old key may have been left."""
+    return re.sub(r"(?im)^((?:[#\s]|suspended#)*(?:PrivateKey|PresharedKey)\s*=\s*).*$", r"\1(hidden)", text)
+
+
+FEED_KEYS = {"interface": ("address", "listenport"),
+             "peer": ("publickey", "allowedips", "endpoint", "persistentkeepalive")}
+FEED_NOTES = ("endpoint", "suspended", "resume", "expires", "quota", "limit", "held")
+
+
+def public_view(conf):
+    """What of a tunnel's file another machine needs in order to show it, and nothing else: names,
+    public keys, addresses, and wgtraf's own notes. No key, no PostUp line, no stray comment."""
+    out = [Section("")]
+    for s in conf.sections:
+        if not s.kind:
+            continue
+        lines = ["[Interface]" if s.kind == "interface" else "[Peer]"]
+        if s.name:
+            lines.append("# Name = %s" % s.name)
+        lines += ["# %s = %s" % (k, v) for _, k, v in s._notes() if k in FEED_NOTES]
+        lines += ["%s = %s" % (k, v) for _, k, v in s._keys() if k in FEED_KEYS[s.kind]]
+        out.append(Section(s.kind, lines + [""], s.suspended))
+    return Conf(out).text()
 
 
 def save(d, iface, conf):
@@ -970,13 +993,34 @@ def self_path():
     return shutil.which("wgtraf") or os.path.abspath(sys.argv[0])
 
 
+def trusted_path(path):
+    """Whether only root can change the program at PATH: it and the directory it is in belong to
+    root and nobody else may write to them. A line that runs it as root is only safe then."""
+    if os.name != "posix":
+        return True
+    try:
+        for p in (path, os.path.dirname(path) or "/"):
+            st = os.stat(p)
+            if st.st_uid != 0 or st.st_mode & 0o022:
+                return False
+    except OSError:
+        return False
+    return True
+
+
 def tidy_hook(conf):
     """Keep one 'PostUp = wgtraf limits %i' line in a tunnel that has rate limits, so that they are
     put in place whenever it comes up, by wg-quick or at boot; and none in one that has not."""
     it = conf.interface
     mine = [i for i, k, v in it._keys() if k == "postup" and " limits %i" in v]
     if limits(conf, held=True) and not mine:
-        it.lines.insert(it._end(), "PostUp = %s limits %%i || true" % self_path())
+        path = self_path()
+        if not trusted_path(path):
+            emit("note: wgtraf is running from %s, which others than root can change, so no PostUp line was "
+                 "written for it: the rate limits are in place now, but will not be after the tunnel restarts. "
+                 "Install wgtraf ('make install'), then 'wgtraf peer set' the limit again" % path)
+            return
+        it.lines.insert(it._end(), "PostUp = %s limits %%i || true" % shlex.quote(path))
     elif not limits(conf, held=True):
         for i in reversed(mine):
             del it.lines[i]
@@ -1017,7 +1061,7 @@ def apply(d, iface, conf, old=None):
     if DRY:
         emit("+ wg syncconf %s (the file, without wg-quick's own keys and suspended peers)" % iface)
     else:
-        fd, tmp = tempfile.mkstemp(prefix="wgtraf-", suffix=".conf")
+        fd, tmp = tempfile.mkstemp(prefix=".wgtraf-sync-", suffix=".tmp", dir=d)   # not *.conf: no tunnel
         try:
             with os.fdopen(fd, "w") as f:
                 f.write(conf.stripped())
@@ -3485,6 +3529,12 @@ def cmd_import(a):
     conf = Conf.parse(read_text(a.file))
     if conf.interface is None or key_bytes(conf.interface.get("PrivateKey")) is None:
         raise Fail("%s is not a WireGuard configuration: no [Interface] with a PrivateKey" % a.file)
+    hooks = ["%s = %s" % (k, clean(v)) for s in conf.sections for _, k, v in s._keys()
+             if k in ("preup", "postup", "predown", "postdown")]
+    if hooks and not a.allow_hooks:
+        raise Fail("%s has commands in it that wg-quick would run as root when the tunnel comes up or goes "
+                   "down (%s). Import it with --allow-hooks only if you trust where it came from and have "
+                   "read them" % (a.file, "; ".join(hooks)[:300]))
     if a.boot and not is_default(a.dir):
         raise Fail("--boot uses systemd's wg-quick@ unit, which only reads %s" % DEFAULT_DIR)
     save(a.dir, iface, conf)
@@ -3982,7 +4032,7 @@ def cmd_feed(a):
                 answers = {"%s/%s" % (t.name, p.key): p.health.as_dict() for t in mon.tunnels.values()
                            for p in t.peers.values() if p.health is not None}
             print(json.dumps({"v": 1, "time": now, "dump": hide_dump(text),
-                              "confs": {name: redact(conf.text()) for name, conf in confs.items()},
+                              "confs": {name: public_view(conf) for name, conf in confs.items()},
                               "usage": cache.usage(), "ping": answers}), flush=True)
             sent += 1
             if a.count and sent >= a.count:
@@ -4234,6 +4284,17 @@ def cmd_check(a):
         emit("No tunnels in %s." % a.dir)
         return 0
     ports, errors, warnings = {}, 0, 0
+    if os.name == "posix":
+        try:
+            st = os.stat(a.dir)
+            for bad, text in ((st.st_uid != 0, "does not belong to root"),
+                              (st.st_mode & 0o022, "can be written to by others than its owner")):
+                if bad:
+                    emit("%s: warning: the directory %s: whoever can change these files decides what runs as "
+                         "root when a tunnel comes up" % (a.dir, text))
+                    warnings += 1
+        except OSError:
+            pass
     for name in sorted(confs):
         it = confs[name].interface
         if it is not None and it.get("ListenPort"):
@@ -4380,6 +4441,8 @@ def build_parser():
     sp = cmd(sub, "import", cmd_import, "install an existing WireGuard configuration file as a tunnel")
     sp.add_argument("iface", metavar="TUNNEL")
     sp.add_argument("file", metavar="FILE")
+    sp.add_argument("--allow-hooks", action="store_true",
+                    help="accept a file with PreUp, PostUp, PreDown or PostDown lines: commands that run as root")
     sp.add_argument("--up", action="store_true", help="bring it up now")
     sp.add_argument("--boot", action="store_true", help="start it at boot")
 
