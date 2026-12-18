@@ -1,0 +1,107 @@
+# Releasing and submitting
+
+For the maintainer. What is needed to get from the tree to a signed release
+and a first build in COPR. Every step here needs the maintainer's own key or
+account; nothing in the repository does them by itself.
+
+The version below is 0.16.1; put the one being released in its place.
+
+## 1. Before the tag
+
+- `VERSION` and `RELEASED` in `wgtraf`, the top of `CHANGELOG.md`, the date
+  and version in `docs/wgtraf.1`.
+- `Version` and the `%changelog` entry in `packaging/rpm/wgtraf.spec`,
+  `pkgver` in `packaging/arch/PKGBUILD`, the top of `debian/changelog`.
+- The tests, on Linux as root for the second:
+  ```sh
+  make test
+  sudo tests/wgtraf-live.sh
+  ```
+- The packages, from a tarball of the commit that will be tagged:
+  ```sh
+  git archive --format=tar.gz --prefix=wgtraf-0.16.1/ -o /tmp/wgtraf-0.16.1.tar.gz HEAD
+  packaging/test-build.sh /tmp/wgtraf-0.16.1.tar.gz fedora el9 el10 debian arch
+  ```
+  `el9` and `el10` build the same spec on AlmaLinux, which is what COPR's
+  `epel-9` and `epel-10` chroots will do.
+
+## 2. The signed tag and the release
+
+```sh
+git tag -s v0.16.1 -m "wgtraf 0.16.1"
+git tag -v v0.16.1
+git push origin v0.16.1
+make dist                       # dist/wgtraf-0.16.1.tar.gz, dist/wgtraf, dist/SHA256SUMS
+make notes > dist/notes.md      # this version's section of the CHANGELOG
+gpg --armor --detach-sign dist/wgtraf-0.16.1.tar.gz
+gh release create v0.16.1 dist/wgtraf-0.16.1.tar.gz dist/wgtraf-0.16.1.tar.gz.asc \
+    dist/wgtraf dist/SHA256SUMS --title "wgtraf 0.16.1" --notes-file dist/notes.md
+```
+
+`make dist` takes the tarball from the tag with `git archive`, so anybody
+with the repository can make the same bytes and compare the checksum.
+
+Then, in a commit after the tag (a tarball cannot hold its own checksum), put
+the tarball's line from `dist/SHA256SUMS` into `sha256sums` in
+`packaging/arch/PKGBUILD`.
+
+v0.13.1 was tagged without a signature. It can be left as it is: a tag that
+has been pushed should not be moved.
+
+## 3. COPR
+
+One time:
+
+1. Log in at https://copr.fedorainfracloud.org with the Fedora account, and
+   save the API token from https://copr.fedorainfracloud.org/api/ as
+   `~/.config/copr`. The token expires after 180 days.
+2. Install the client: `dnf install copr-cli`, or `pipx install copr-cli`
+   where there is no package.
+3. Create the project. It is noarch, so one architecture is enough:
+   ```sh
+   copr-cli create wgtraf \
+       --chroot fedora-rawhide-x86_64 --chroot fedora-45-x86_64 --chroot fedora-44-x86_64 \
+       --chroot epel-9-x86_64 --chroot epel-10-x86_64 \
+       --description "WireGuard tunnel manager and live monitor in the style of iptraf-ng" \
+       --instructions "dnf copr enable kevinabauer/wgtraf && dnf install wgtraf"
+   ```
+   `copr-cli list-chroots` shows the Fedora releases current on the day.
+
+For each release, one of the two:
+
+- **While the repository is private**, COPR cannot fetch the tarball, so it
+  is given a source package. `test-build.sh` leaves one in `packaging-out/`,
+  or make it where rpmbuild is installed:
+  ```sh
+  rpmbuild -bs packaging/rpm/wgtraf.spec --define "_sourcedir $PWD/dist" --define "_srcrpmdir $PWD/dist"
+  copr-cli build wgtraf dist/wgtraf-0.16.1-1.*.src.rpm
+  ```
+  Whatever is built in COPR is public, the source package included, and the
+  package's `URL` then points at a repository visitors cannot open.
+- **Once the repository is public** and the release is published (not a
+  draft), COPR fetches the tarball named in the spec by itself:
+  ```sh
+  copr-cli build wgtraf packaging/rpm/wgtraf.spec
+  ```
+
+`copr-cli build` waits and prints the result for each chroot. The packages
+are then at https://copr.fedorainfracloud.org/coprs/kevinabauer/wgtraf/ and
+installed with:
+
+```sh
+dnf copr enable kevinabauer/wgtraf
+dnf install wgtraf
+```
+
+On RHEL, AlmaLinux and Rocky, `qrencode` (QR codes for new peers) comes from
+EPEL; everything else the package needs is in the distribution.
+
+## 4. Later, if wanted
+
+- **Fedora and EPEL proper**: a package review request with the spec and the
+  source package from COPR, and a sponsor for a first package.
+- **AUR**: `packaging/arch/PKGBUILD` with the checksum in place, pushed to
+  `ssh://aur@aur.archlinux.org/wgtraf.git` with a generated `.SRCINFO`
+  (`makepkg --printsrcinfo > .SRCINFO`). It needs the repository public.
+- **Debian**: `debian/` is at the top of the repository and left out of the
+  tarball; an ITP bug, then a sponsor through mentors.debian.net.

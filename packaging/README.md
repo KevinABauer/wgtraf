@@ -21,6 +21,7 @@ not enabled: `wgtraf-due.timer` is the one most installations want
 git archive --format=tar.gz --prefix=wgtraf-X.Y.Z/ -o /tmp/wgtraf-X.Y.Z.tar.gz HEAD
 packaging/test-build.sh /tmp/wgtraf-X.Y.Z.tar.gz            # fedora, debian and arch
 packaging/test-build.sh /tmp/wgtraf-X.Y.Z.tar.gz fedora     # one of them
+packaging/test-build.sh /tmp/wgtraf-X.Y.Z.tar.gz el9 el10   # the same spec on AlmaLinux 9 and 10
 ```
 
 On a host whose firewall does not forward for containers (ufw does not, by
@@ -47,12 +48,17 @@ with podman and about 2 GB free for images; they are not kept.
 
 ## Status
 
-Released as v0.13.1 (tag, tarball, single file and checksums on GitHub). The
-repository is private, so the spec and the PKGBUILD cannot fetch the tarball
-by themselves yet: `test-build.sh` is given it directly.
+Last release: v0.13.1 (tag, tarball, single file and checksums on GitHub).
+The files here are at 0.16.1, which is ready to be tagged: `SUBMIT.md` has
+the steps for the signed tag, the release and COPR. The repository is
+private, so the spec and the PKGBUILD cannot fetch the tarball by themselves
+yet: `test-build.sh` is given it directly, and COPR is given a source
+package.
 
-Built and install-tested at 0.13.1, from the released tarball, with `test-build.sh` on Debian 13 with
-podman 5.4: Fedora 45 (rpmlint: only spelling complaints about names), Debian
-stable (lintian: `initial-upload-closes-no-bugs`, which is right for a package
-not in Debian), and Arch (namcap: the usual notes about dependencies it
-cannot see being used). The whole test suite passes inside each build.
+Built and install-tested at 0.16.1, from a tarball of the commit, with
+`test-build.sh` on Debian 13 with podman 5.4: Fedora 45 (rpmlint: only
+spelling complaints about names), AlmaLinux 9 and 10 for the `epel-9` and
+`epel-10` chroots, Debian stable (lintian: `initial-upload-closes-no-bugs`,
+which is right for a package not in Debian), and Arch (namcap: the usual
+notes about dependencies it cannot see being used). The whole test suite
+passes inside each build.

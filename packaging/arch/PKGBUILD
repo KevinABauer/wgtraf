@@ -1,6 +1,6 @@
 # Maintainer: Kevin Bauer <kevin at bauer dot jp>
 pkgname=wgtraf
-pkgver=0.13.1
+pkgver=0.16.1
 pkgrel=1
 pkgdesc='WireGuard tunnel manager and live monitor in the style of iptraf-ng'
 arch=('any')
@@ -10,7 +10,7 @@ depends=('python' 'wireguard-tools' 'iproute2')
 optdepends=('qrencode: QR codes for new peers'
             'openssh: several servers in one screen')
 source=("$url/releases/download/v$pkgver/$pkgname-$pkgver.tar.gz")
-sha256sums=('56d604efcdf3077e0a37e9c2beaa8eeab6d330230e5aa11590df0f4e2f0aaadf')
+sha256sums=('SKIP')    # the released tarball's, from dist/SHA256SUMS, once v$pkgver is tagged
 
 check() {
   cd "$pkgname-$pkgver"

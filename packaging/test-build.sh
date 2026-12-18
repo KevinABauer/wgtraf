@@ -3,7 +3,7 @@
 # packages in throwaway containers.
 #
 #   git archive --format=tar.gz --prefix=wgtraf-X.Y.Z/ -o /tmp/wgtraf-X.Y.Z.tar.gz HEAD
-#   packaging/test-build.sh /tmp/wgtraf-X.Y.Z.tar.gz [fedora|debian|arch ...]
+#   packaging/test-build.sh /tmp/wgtraf-X.Y.Z.tar.gz [fedora|debian|arch|el9|el10 ...]
 #
 # Needs podman (or docker as PODMAN=docker); PODMAN_OPTS adds options to every
 # run, e.g. PODMAN_OPTS="--network host" on a host whose firewall (ufw) does
@@ -65,6 +65,23 @@ rpm -qlp ~/rpmbuild/RPMS/noarch/*.rpm | grep -q "man1/wgtraf.1"
 dnf -y -q install ~/rpmbuild/RPMS/noarch/*.rpm >/dev/null
 bash -c "$SMOKE"'
 }
+
+# RHEL and its kin, which the same spec is built for in COPR's epel chroots: built and installed on
+# AlmaLinux, without the lint.
+build_el() { # RELEASE
+  run docker.io/library/almalinux:$1 '
+set -e
+dnf -y -q install rpm-build make python3 systemd-rpm-macros procps-ng >/dev/null
+mkdir -p ~/rpmbuild/SOURCES && cp /w/wgtraf-$V.tar.gz ~/rpmbuild/SOURCES/
+rpmbuild -ba /w/packaging/rpm/wgtraf.spec > /out/el-build.log 2>&1 || { tail -30 /out/el-build.log; exit 1; }
+grep -E "passed, [0-9]+ failed" /out/el-build.log | tail -1
+ls ~/rpmbuild/RPMS/noarch/
+rpm -qlp ~/rpmbuild/RPMS/noarch/*.rpm | grep -q "man1/wgtraf.1"
+dnf -y -q install ~/rpmbuild/RPMS/noarch/*.rpm >/dev/null
+bash -c "$SMOKE"'
+}
+build_el9() { build_el 9; }
+build_el10() { build_el 10; }
 
 build_debian() {
   run docker.io/library/debian:stable '
