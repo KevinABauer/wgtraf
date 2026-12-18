@@ -333,6 +333,38 @@ is not printed. Its `ping()` is a `Prober` used synchronously.
   and the `.tmp` handed to `wg syncconf`, whose name does not end in `.conf`
   so that it is never taken for a tunnel.
 
+## What the review of 0.9.0 taught
+
+Two independent readings of the whole file, one of the local privileged
+side and one of everything that comes from outside, found what the tests
+written alongside the code had not. Worth keeping in mind:
+
+- **Read a file exactly as its real reader does.** `str.splitlines()` splits
+  at nine characters bash does not; a mark that means "this block is
+  commented out" must mean nothing anywhere else. Any difference is a way
+  to show the operator one file and give wg-quick another after a save.
+- **A validator is only as good as the library under it.** `ipaddress`
+  accepts any text after `%`. Check the characters first (`ADDRESS_RE`), and
+  keep a backstop where values are written (`Section._put` refuses control
+  characters).
+- **`$` is not the end of the string**: it also matches before a final
+  newline. Every pattern that validates uses `\Z`.
+- **`str.isdigit()` is not `[0-9]`**, `float()` of many digits is `inf`, and
+  `int(inf)` raises. Numbers from outside are matched with an explicit
+  pattern and a length.
+- **Catching the errors you expect is not enough on a loop that must not
+  die.** The display and `watch` now turn any exception from a sample into
+  a message, because the alternative is one host taking down the view of
+  all the others.
+- **Bound everything derived from input, not just the input.** A 4 MiB line
+  is a bound on a line, not on the 86,000 peers in it or the history kept
+  for each.
+- **A shared list is a place where one source can crowd out another.**
+  Events are capped per tunnel and per host before they reach it.
+- **Act only on what was named.** The display routes a change by the tunnel
+  word's position in the command and by nothing else, and the prober pings
+  only what this machine's own tunnels list.
+
 ## Tests
 
 `tests/wgtraf-test.py` loads the single file as a module, replaces `run()`

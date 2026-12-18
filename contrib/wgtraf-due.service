@@ -4,5 +4,7 @@
 Description=wgtraf: expiries and timed suspensions
 
 [Service]
+UMask=0077
+NoNewPrivileges=yes
 Type=oneshot
 ExecStart=/usr/local/bin/wgtraf due --quiet

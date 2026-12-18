@@ -6,6 +6,66 @@ All notable changes to wgtraf. The format follows
 
 ## [Unreleased]
 
+## [0.9.2] - 2026-12-18
+
+### Security
+The rest of the review of the whole program. None of these let another
+machine run a command here; several let a file from elsewhere, or a hostile
+`--host` machine, do harm.
+
+Files and arguments:
+- Rewriting a tunnel's file could turn a comment into a live line: a
+  `#suspended#` mark was honoured outside a suspended block, and a line was
+  split at characters (U+2028 and others) that wg-quick does not split at.
+  A file from elsewhere could carry a `PostUp` that only appeared after
+  wgtraf saved it. Files are now read line for line as wg-quick reads them.
+- `--address`, `--ip`, `--allowed-ips`, `--dns` and `--client-dns` could carry
+  a line break into the file (through an IPv6 scope, or unchecked DNS text)
+  and with it a `PostUp` line. They are now checked, and no setting can be
+  written with a control character in it.
+- `import` leaves out wgtraf's own notes (`Suspended`, `Resume`, `Held`), which
+  could have had the timer bring a tunnel or peer up later, and refuses a
+  file with a line it cannot account for.
+- A section or key spaced the way `wg` accepts (`[ Peer ]`, `Public Key`)
+  is now seen, so no peer can be in a file without being listed.
+- A peer whose `PublicKey` is not a key is not a peer: it could have been
+  taken for an option when acted on from the display.
+- A new peer's configuration is not saved into the tunnels' directory, and
+  `-o` never replaces a file. Saved screens are readable by their owner only.
+- No backup is kept of a file whose key or preshared key was just retired.
+- systemd units are named in full (`wg-quick@NAME.service`); NAT table names
+  of tunnels differing only in punctuation no longer collide; the lock file
+  is not opened through a link; the units run with `UMask=0077` and
+  `NoNewPrivileges`.
+
+Other hosts (`--host`):
+- One crafted note in a served file (`# Quota` with an enormous or zero
+  value, a malformed `# Limit`), an impossible handshake time, or samples
+  timed a nanosecond apart could stop the display, `watch`, `status` and
+  `top`. Such values are now refused or ignored, and the display and `watch`
+  survive data nobody foresaw: it becomes a line in the title bar.
+- Broken characters (lone surrogates) and text-reversing marks are removed
+  along with control characters from everything that is shown or logged.
+- A host could flood the event list and the `--on-event` queue and so hide
+  another host's trouble. Events are now capped per tunnel and per host each
+  sample, with one line saying how many were left out, and trouble takes
+  the place of routine events when the queue is full.
+- Memory and time are bounded: at most 256 tunnels and 5,000 peers are
+  taken from one host, served files are limited in size, parsing no longer
+  slows quadratically, the output of a command run on another host is read
+  with a limit, and only the newest lines of a feed are tried.
+- With `--ping`, this machine pinged any address a host listed for its
+  peers. It now pings only its own tunnels' peers.
+- A ping answer is only counted from the address that was asked.
+- A change is routed to a host by the tunnel's place in the command, and
+  refused if that host is not on the screen; an IPv6 host name is no longer
+  split at its first colon.
+
+### Fixed
+- Operator mistakes that ended in a traceback are now one-line errors: an
+  unbalanced quote in `--on-event`, a `--replay` time that is not a number,
+  a duration or quota with an absurd number of digits.
+
 ## [0.9.1] - 2026-12-18
 
 ### Security

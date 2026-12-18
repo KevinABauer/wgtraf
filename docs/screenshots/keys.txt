@@ -1,4 +1,4 @@
- wgtraf 0.9.1  WireGuard tunnels                                                   replay  10:14:50
+ wgtraf 0.9.2  WireGuard tunnels                                                   replay  10:14:50
 ┌─ Keys ───────────────────────────────────────────────────────────────────────────────────────────┐
 │Pages                                                                                             │
 │  m          the monitor page: tunnels, peers, events                                             │

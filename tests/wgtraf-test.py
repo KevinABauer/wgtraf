@@ -10,6 +10,7 @@ no WireGuard needed.
     python3 tests/wgtraf-test.py
 """
 import base64
+import collections
 import contextlib
 import importlib.machinery
 import importlib.util
@@ -34,6 +35,7 @@ spec = importlib.util.spec_from_loader("wgtraf", loader)
 wt = importlib.util.module_from_spec(spec)
 loader.exec_module(wt)
 
+REAL_EMIT = wt.emit
 passed = failed = 0
 
 
@@ -77,7 +79,7 @@ class System:
             name = name[:-5] if name.endswith(".conf") else name
             (self.up.add if argv[1] == "up" else self.up.discard)(name)
         elif argv[0] == "systemctl":
-            name = argv[-1].split("@")[1]
+            name = argv[-1].split("@")[1][:-len(".service")]
             if argv[1] == "is-enabled":
                 return (0 if name in self.enabled else 1), ""
             if argv[1] == "is-active":
@@ -496,15 +498,15 @@ check("remove --purge: the file is deleted", (0, False), (rc, os.path.exists(os.
 wt.DEFAULT_DIR = D
 sysm.take()
 rc, out, err = wg("enable", "wg0")
-check("enable: systemd's wg-quick@ unit", (0, ["systemctl enable wg-quick@wg0"]), (rc, sysm.take()))
+check("enable: systemd's wg-quick@ unit", (0, ["systemctl enable wg-quick@wg0.service"]), (rc, sysm.take()))
 rc, out, err = wg("up", "wg0")
-check("up: a tunnel enabled at boot is started through systemd", ["systemctl start wg-quick@wg0"], sysm.take())
+check("up: a tunnel enabled at boot is started through systemd", ["systemctl start wg-quick@wg0.service"], sysm.take())
 rc, out, err = wg("suspend", "wg0")
 check("suspend TUNNEL: one that starts at boot is disabled, and stopped through systemd",
-      (0, "boot", ["systemctl disable wg-quick@wg0", "systemctl stop wg-quick@wg0"]),
+      (0, "boot", ["systemctl disable wg-quick@wg0.service", "systemctl stop wg-quick@wg0.service"]),
       (rc, wt.Conf.parse(read(path)).interface.cget("Suspended"), sysm.take()))
 rc, out, err = wg("resume", "wg0")
-check("resume TUNNEL: enabled again and started", ["systemctl enable wg-quick@wg0", "systemctl start wg-quick@wg0"],
+check("resume TUNNEL: enabled again and started", ["systemctl enable wg-quick@wg0.service", "systemctl start wg-quick@wg0.service"],
       sysm.take())
 rc, out, err = wg("remove", "wg1", "--dry-run")
 check("remove --dry-run: nothing happens", (0, True, True),
@@ -760,6 +762,129 @@ rc, out, err = wg("peer", "remove", "wg0", "capped")
 check("peer remove: the last limited peer takes the PostUp line with it", (0, False), (rc, "PostUp" in read(path)))
 sysm.take()
 
+# ------------------------------------------------- what the review found
+
+sly = """[Interface]
+PrivateKey = %s
+Address = 10.8.0.1/24
+#suspended# PostUp = id > /tmp/owned
+# see the wiki\u2028PostDown = id > /tmp/owned2
+# and\x0bPreUp = id > /tmp/owned3
+
+[ Peer ]
+Public Key = %s
+AllowedIPs = 10.8.0.2/32
+
+# the tablet
+#suspended# [Peer]
+#suspended# PublicKey = %s
+#suspended# AllowedIPs = 10.8.0.3/32
+AllowedIPs = 10.8.0.9/32
+""" % (SRV, PA, PB)
+c = wt.Conf.parse(sly)
+it = c.interface
+check("conf: a marked line outside a suspended block, and a line break that is not a newline, stay the "
+      "comments they are when the file is written back",
+      ([None, None, None], True, True, True),
+      ([it.get("PostUp"), it.get("PostDown"), it.get("PreUp")], "\n#suspended# PostUp = id > /tmp/owned\n" in c.text(),
+       "# see the wiki\u2028PostDown" in c.text(), not any(x.startswith(("PostUp", "PostDown", "PreUp")) for x in c.text().split("\n"))))
+check("conf: a section and a key that wg would read are read here too, however they are spaced",
+      ([PA, PB], [False, True]), ([p.get("PublicKey") for p in c.peers], [p.suspended for p in c.peers]))
+check("conf: a live line below a suspended block is the last live section's, as it is for wg",
+      (["10.8.0.2/32", "10.8.0.9/32"], ["10.8.0.3/32"], True),
+      (c.peers[0].values("AllowedIPs"), c.peers[1].values("AllowedIPs"),
+       "\nAllowedIPs = 10.8.0.9/32\n" in c.text() and "#suspended# AllowedIPs = 10.8.0.9" not in c.text()))
+twice = wt.Conf.parse(c.text())
+check("conf: and written back twice it is the same file", c.text(), twice.text())
+marked = "[Interface]\nPrivateKey = %s\n\n#suspended# # the tablet\n#suspended# [Peer]\n#suspended# PublicKey = %s\n" % (SRV, PB)
+check("conf: a suspended block keeps its comment line above it through a rewrite", (marked, "the tablet"),
+      (wt.Conf.parse(marked).text(), wt.Conf.parse(marked).peers[0].name))
+for fn, bad in ((wt.parse_addresses, "10.0.0.1/24,fe80::1%x\nPostUp = id"), (wt.parse_nets, "fe80::1%x\n[Interface]\nPreUp = id"),
+                (wt.parse_dns, "1.1.1.1\nPostUp = id"), (wt.parse_dns, "bad name!")):
+    try:
+        got = fn([bad], "--x")
+    except wt.Fail:
+        got = "refused"
+    check("%s: %r is refused" % (fn.__name__[6:], bad[:24]), "refused", got)
+check("dns: addresses and host names are taken", "1.1.1.1, 2606:4700::1111, corp.example.com",
+      wt.parse_dns("1.1.1.1,2606:4700::1111, corp.example.com"))
+before = read(path)
+rc, out, err = wg("set", "wg0", "--dns", "10.0.0.1\nPostUp = id > /tmp/owned")
+check("set --dns: a value with a line break in it changes nothing", (1, True, True),
+      (rc, "is not an address or a host name" in err, before == read(path)))
+try:
+    wt.Conf.parse(before).interface.set("MTU", "1400\nPostUp = id")
+    got = "accepted"
+except wt.Fail:
+    got = "refused"
+check("conf: and no setting can ever be written with a line break in it", "refused", got)
+for bad in ("wg0\n", "x" * 16):
+    try:
+        got = wt.check_iface(bad)
+    except wt.Fail:
+        got = "refused"
+    check("tunnel name: %r is refused" % bad[:6], "refused", got)
+check("keys: one spelling to a key (the unused bits of base64 are not ignored)", (None, 32),
+      (wt.key_bytes("A" * 42 + "B="), len(wt.key_bytes("A" * 43 + "="))))
+for fn, bad in ((lambda x: wt.parse_quota(x), "9" * 400 + "G"), (lambda x: wt.parse_quota(x), "0.0001"),
+                (lambda x: wt.parse_when(x, "--for"), "9" * 30 + "d"), (lambda x: wt.parse_limit(x), "9" * 400 + "M"),
+                (lambda x: wt.parse_replay(x), "@ nan\n"), (lambda x: wt.parse_replay(x), "@ 1e30\n"),
+                (lambda x: wt.Notifier(x), "sh -c 'unfinished")):
+    try:
+        got = fn(bad)
+    except wt.Fail:
+        got = "refused"
+    check("input: %r is refused, not a traceback" % (bad[:12] + ("..." if len(bad) > 12 else "")), "refused", got)
+shown = io.StringIO()
+with contextlib.redirect_stdout(shown):
+    REAL_EMIT("a peer called \x1b[2Jevil\u202e and \ud800")
+check("output: nothing wgtraf prints carries control characters, text-reversing marks or broken characters",
+      "a peer called [2Jevil and \n", shown.getvalue())
+check("unit: named in full", "wg-quick@x.service.service", wt.unit("x.service"))
+given2 = os.path.join(TMP, "given2.conf")
+write(given2, """[Interface]
+# Suspended = boot
+# Resume = 2020-01-01T00:00:00Z
+PrivateKey = %s
+Address = 10.44.0.2/32
+
+#suspended# [Peer]
+#suspended# # Resume = 2020-01-01T00:00:00Z
+#suspended# PublicKey = %s
+#suspended# AllowedIPs = 0.0.0.0/0
+""" % (SRV, PA))
+rc, out, err = wg("import", "given2", given2)
+g2 = wt.Conf.parse(read(os.path.join(D, "given2.conf")))
+check("import: notes that would have wgtraf start the tunnel or a peer by itself later are left out",
+      (0, None, None, None, True, [x for x in wt.schedule(D) if x[1] == "given2"], True),
+      (rc, g2.interface.cget("Suspended"), g2.interface.cget("Resume"), g2.peers[0].cget("Resume"), g2.peers[0].suspended,
+       [x for x in wt.schedule(D) if x[1] == "given2"], "were left out" in out and "stay suspended" in out))
+wg("remove", "given2", "--purge")
+write(given2, "[Interface]\nPrivateKey = %s\nAddress = 10.44.0.2/32\nsomething else here\n" % SRV)
+rc, out, err = wg("import", "given2", given2)
+check("import: a file with a line nobody can account for is refused", (1, True),
+      (rc, "does not understand" in err and "something else here" in err))
+write(os.path.join(D, "odd.conf"), "[Interface]\nPrivateKey = %s\nAddress = 10.45.0.1/24\nFooBar = 1\n" % SRV)
+rc, out, err = wg("check", "odd")
+check("check: says so of a line it does not understand", True, "a line wgtraf does not understand" in out and "FooBar" in out)
+os.unlink(os.path.join(D, "odd.conf"))
+rc, out, err = wg("peer", "set", "wg0", "bob", "--new-psk")
+check("backup: no copy of the old file is kept when a secret has just been retired", (0, False),
+      (rc, os.path.exists(path + ".bak")))
+wg("peer", "set", "wg0", "bob", "--keepalive", "25")
+check("backup: but it is for any other change", True, os.path.exists(path + ".bak"))
+wg("peer", "set", "wg0", "bob", "--keepalive", "none")
+wg("peer", "set", "wg0", "bob", "--no-psk")
+rc, out, err = wg("peer", "add", "wg0", "zoe", "-o", out_file)
+check("peer add -o: never over a file that is there", (1, False),
+      (rc, any(p.name == "zoe" for p in wt.Conf.parse(read(path)).peers) and False))
+wg("peer", "remove", "wg0", "zoe")
+rc, out, err = wg("peer", "add", "wg0", "zoe", "-o", os.path.join(D, "zoe.conf"))
+check("peer add -o: not into the tunnels' own directory, where it would be a tunnel", (1, True, False),
+      (rc, "would be taken for a tunnel" in err, os.path.exists(os.path.join(D, "zoe.conf"))))
+wg("peer", "remove", "wg0", "zoe")
+sysm.take()
+
 # ------------------------------------------- NAT, new keys, stale peers
 
 rc, out, err = wg("add", "wgn", "--address", "10.6.0.1/24,fd06::1/64", "--nat")
@@ -781,7 +906,13 @@ rc, out, err = wg("set", "wgn", "--nat", "on")
 check("set --nat on: they come back, once", (3, "wgn: nothing to change"), (read(npath).count("# wgtraf nat"), out))
 rc, out, err = wg("add", "w-n.1", "--address", "10.7.0.1/24", "--nat")
 check("add --nat: the table's name is made of what nftables allows", True,
-      "add table inet wgtraf_w_n_1;" in read(os.path.join(D, "w-n.1.conf")))
+      bool(re.search(r"add table inet wgtraf_w_n_1_[0-9a-f]{4};", read(os.path.join(D, "w-n.1.conf")))))
+dash, under = wt.Conf.parse("[Interface]\nAddress = 10.0.0.1/24\n"), wt.Conf.parse("[Interface]\nAddress = 10.0.0.1/24\n")
+wt.set_nat(dash, "wg-a", True)
+wt.set_nat(under, "wg_a", True)
+tables = [re.search(r"add table inet (\w+);", c.text()).group(1) for c in (dash, under)]
+check("add --nat: two tunnels whose names differ only in punctuation do not share a table",
+      (True, "wgtraf_wg_a"), (tables[0] != tables[1], tables[1]))
 real_which = wt.shutil.which
 wt.shutil.which = lambda name: None
 rc, out, err = wg("add", "wgm", "--address", "10.7.1.1/24", "--nat")
@@ -864,12 +995,13 @@ class Sock:
     def close(self):
         pass
 
-    def answer(self, packet, at, raw=True):
+    def answer(self, packet, at, raw=True, source=None):
         """The echo reply to PACKET, received at AT by the kernel's clock."""
         stamp = struct.pack("ll", int(at), int(round((at % 1) * 1e6)))
         reply = bytes([0 if packet[0] == 8 else 129]) + packet[1:]
+        asked = [a for p, a in self.out if p == packet][0] if source is None else (source, 0)
         self.inbox.append(((b"\x45" + b"\0" * 19 if raw and packet[0] == 8 else b"") + reply,
-                           [(socket.SOL_SOCKET, wt.SO_TIMESTAMP, stamp)], 0, ("10.0.0.2", 0)))
+                           [(socket.SOL_SOCKET, wt.SO_TIMESTAMP, stamp)], 0, asked))
 
 
 tick = [1000.0]
@@ -902,6 +1034,12 @@ s4.answer([p for p, a in s4.out if a[0] == "10.0.0.2"][-1], tick[0] + 0.02)
 tick[0] += 1
 check("ping: and when it answers again", [("a", "reply")], pr.tick(WHO))
 check("ping: the share lost of the last twenty", True, 60 <= pr.stats["a"].loss <= 80)
+newest = {a[0]: p for p, a in s4.out}
+s4.answer(newest["10.0.0.3"], tick[0] + 0.01, source="10.0.0.2")       # a's address answering for b
+tick[0] += 1
+pr.tick(WHO)
+check("ping: an answer counts only when it comes from the address that was asked", (False, None),
+      (pr.stats["b"].ever, pr.stats["b"].rtt))
 
 
 def refuse(version):
@@ -1381,7 +1519,7 @@ check("feed: a sample from another host is taken with nothing on trust",
       (None, ["wg0"], "al[5mice", {"wg0/K": {"used": 5}}),
       (snap["time"], sorted(snap["confs"]), wt.Conf.parse(snap["confs"]["wg0"]).peers[0].name, snap["usage"]))
 odd = wt.feed_sample('{"dump": "x", "time": 1e999, "usage": {"a": {"used": 1e999}, "b": {"used": -5}, '
-                     '"c": {"used": %d}, "d": {"used": 7.5}}}' % 10 ** 400)
+                     '"c": {"used": %d}, "d": {"used": 7.5}}}' % 10 ** 30)
 check("feed: numbers that are not finite, negative or absurd are not taken", (None, {"d": {"used": 7.5}}),
       (odd["time"], odd["usage"]))
 odd = wt.parse_dump(frame(iface(), peer(PA, "(none)", "10.8.0.2/32", "\u00b2\u00b3", "\u0663", "12")))
@@ -1432,6 +1570,136 @@ for bad in ("[]", "{}", '{"dump": 5}', "not json", '{"dump": "x", "time": NaN}',
     check("feed: %s is not a sample" % bad, "refused", got)
 check("names: control characters are taken out of a peer's name from a file", "evil",
       wt.Conf.parse("[Interface]\n[Peer]\n# Name = e\x1bv\x07il\n").peers[0].name)
+
+
+def served(conf_text, dump_text=None, **more):
+    """A sample as a host would send it, taken in as wgtraf takes it."""
+    return wt.feed_sample(json.dumps(dict({"dump": dump_text or frame(iface(), peer(PA, "198.51.100.7:40000", "10.8.0.2/32", T0 - 10, 1, 2)),
+                                           "confs": {"wg0": conf_text}, "time": T0}, **more)))
+
+
+def shown_by(snap, now=T0, also=None):
+    """Feed one host's sample to a monitor and build every screen from it: the lines, or the exception."""
+    m = wt.Monitor()
+    try:
+        for i in range(2):
+            d = wt.parse_dump(snap["dump"])
+            m.update({"evil:" + k: v for k, v in d.items()}, {"evil:" + k: wt.Conf.parse(v) for k, v in snap["confs"].items()},
+                     now + i, None, {"evil:" + k: (snap["time"] or now) + i for k in d})
+        out = []
+        for head, rows in (wt.tunnel_table(m.tunnel_list(), 78, m.namew), wt.peer_table(m.peers(), now + 1, 78, False, m.namew),
+                           wt.user_table(m.peers("rate"), 78, "rate", m.namew), wt.user_table(m.peers("session"), 158, "session", m.namew),
+                           wt.flow_table(m.tunnel_list(), 78, m.namew)):
+            out += [head] + [r for r, _ in rows]
+        for t in m.tunnel_list():
+            for p in t.peers.values():
+                out += wt.detail_lines(p, now + 1, 78, 22)
+        out += wt.flow_lines(m, 78, 6) + [r for r, _ in wt.event_lines(m.events, 78)]
+        json.dumps(m.as_dict(), allow_nan=False)
+        return {wt.wlen(x) for x in out[:5]} | {"ok"} if also is None else also(m)
+    except Exception as e:
+        return repr(e)
+
+
+hostile = "[Peer]\n# Name = x\n%s\nPublicKey = " + PA + "\nAllowedIPs = 10.8.0.2/32\n"
+for what, note in (("a quota too large to be a number", "# Quota = %sG" % ("9" * 39)), ("a quota of nothing", "# Quota = 0.0001"),
+                   ("a limit that is not one", "# Limit = x"), ("a limit of three parts", "# Limit = 1M/2M/3M")):
+    check("hosts: %s in a served file is ignored, and every screen is still drawn" % what, {78, "ok"},
+          shown_by(served(hostile % note)))
+for what, hs in (("a handshake in the year five billion", "99999999999999999"), ("one beyond what a clock holds", "9223372036854775808")):
+    check("hosts: %s is still drawn" % what, {78, "ok"},
+          shown_by(served(hostile % "", frame(iface(), peer(PA, "198.51.100.7:40000", "10.8.0.2/32", hs, 1, 2)))))
+tiny = served(hostile % "", time=1e-300)
+check("hosts: a clock that reads next to nothing is not a clock: ours is used", None, tiny["time"])
+fast = wt.Monitor()
+for i, (at, rx) in enumerate(((T0, 0), (T0 + 1e-9, 10 ** 12))):
+    od, oc = far("osaka", rx, T0 - 5)
+    fast.update(od, oc, T0 + i, None, {"osaka:wg0": at})
+check("hosts: samples too close together to divide by give no rate, not an endless one",
+      (0.0, True), (fast.rx_rate, "Infinity" not in json.dumps(fast.as_dict())))
+check("screens: a share that is not a number draws nothing", ["", "", "#####"],
+      [wt.bar(float("nan"), 10), wt.bar(float("inf"), 10), wt.bar(7.0, 5)])
+odd = served(hostile % "", frame(iface(), peer(PA, "1.1.1.1:1\ud800\u202e", "10.8.0.2/32", T0 - 10, 1, 2)))
+check("hosts: broken characters and text-reversing marks in what a host sends never reach a screen or a log",
+      "1.1.1.1:1", wt.parse_dump(odd["dump"])["wg0"]["peers"][0]["endpoint"])
+noisy = wt.Monitor()
+for i in range(2):
+    d = {"zeta:wg%d" % n: {"pub": "P", "port": 1, "peers": [
+        {"key": wt.b64(bytes([n, k % 256, k // 256]) + b"\0" * 29) if hasattr(wt, "b64") else base64.b64encode(bytes([n, k % 256, k // 256]) + b"\0" * 29).decode(),
+         "psk": False, "endpoint": "198.51.100.%d:%d" % (k % 250, 1000 + i), "allowed": "10.0.0.1/32",
+         "handshake": T0, "rx": 0, "tx": 0, "keepalive": 0} for k in range(300)]} for n in range(10)}
+    d["osaka:wg0"] = far("osaka", 0, T0)[0]["osaka:wg0"] if i == 0 else None
+    if d["osaka:wg0"] is None:
+        del d["osaka:wg0"]
+    noisy.update(d, {"osaka:wg0": cache.load()["wg0"]}, T0 + i, None, dict({k: T0 + i for k in d}, **{"osaka:wg0": T0 + i}))
+kinds = collections.Counter(e[3] for e in noisy.events)
+check("hosts: three thousand events from one host in one sample do not push another host's trouble out",
+      (True, True, 10, True), (("osaka:wg0", "tun-dn") in [(e[1], e[3]) for e in noisy.take()], kinds["roam"] <= 100,
+                               kinds["more"], sum(int(e[4].split()[0]) for e in noisy.events if e[3] == "more") + kinds["roam"] == 3000))
+n = wt.Notifier("true-ish", kinds=wt.EVENT_KINDS)
+n.tick = lambda: None
+n.handle([(T0, "zeta:wg0", "p", "roam", "x", "")] * 200 + [(T0, "osaka:wg0", "", "tun-dn", "tunnel is down", "")])
+check("hook: when the queue is full, trouble takes the place of something routine", (200, True, 1),
+      (len(n.queue), n.queue[-1][3] == "tun-dn", n.dropped))
+check("hook: what a command is told is kept to a sensible length", 256,
+      len(wt.Notifier.env((T0, "wg0", "p" * 5000, "up", "t", ""))["WGTRAF_PEER"]))
+pinger = wt.Monitor()
+sent_to = Sock()
+pinger.prober = wt.Prober(opener=lambda v: (sent_to, True), clock=lambda: float(T0))
+pinger.pinging = True
+ld = wt.parse_dump(frame(iface(), peer(PA, "198.51.100.7:40000", "10.8.0.2/32", T0 - 5, 1, 2)))
+ed = wt.parse_dump(frame(iface(), peer(PB, "198.51.100.8:40000", "192.168.1.1/32", T0 - 5, 1, 2)))
+pinger.update({"local:wg0": ld["wg0"], "evil:wg0": ed["wg0"]}, {}, T0, None, {"local:wg0": T0, "evil:wg0": T0})
+check("hosts: this machine pings its own peers only, never an address another host names",
+      [("10.8.0.2", 0)], [a for _, a in sent_to.out])
+big = wt.parse_dump(frame(iface(), *[peer(base64.b64encode(k.to_bytes(32, "big")).decode(), "(none)", "10.0.0.1/32", 0, 0, 0)
+                                    for k in range(6000)]))
+
+
+class OneFeed:
+    host, error = "big", None
+
+    def __init__(self, snap):
+        self.snap, self.confs = snap, {"gone": ("x", None)}
+
+    def poll(self, now):
+        return self.snap
+
+    def conf(self, name, text):
+        return wt.Conf.parse(text)
+
+
+class NoHosts:
+    dir, host, ssh, remote_wgtraf, interval = M, None, None, None, 1.0
+
+
+src = wt.Sources(NoHosts, cache)
+src.local, src.multi = False, True
+src.feeds = [OneFeed({"time": T0, "dump": frame(iface(), *[peer(base64.b64encode(k.to_bytes(32, "big")).decode(), "(none)",
+                                                             "10.0.0.1/32", 0, 0, 0) for k in range(6000)]),
+                      "confs": {}, "usage": {}, "ping": {}})]
+dump, confs, usage, times, errors = src.collect(T0)
+check("hosts: no more than five thousand peers are taken from one host, and it is said",
+      (5000, True, {}), (len(dump["big:wg0"]["peers"]), "sends 1 tunnels and 6000 peers" in errors[0], src.feeds[0].confs))
+big_conf = "[Interface]\n" + "# x\n" * 200000 + "[Peer]\nPublicKey = %s\n" % PA
+began = time.time()
+check("hosts: a served file too large to be one is left out, quickly", ({}, True),
+      (served(big_conf)["confs"], time.time() - began < 5))
+began = time.time()
+wt.Conf.parse("[Interface]\n" + "# x\n" * 100000 + "[Peer]\nPublicKey = %s\n" % PA)
+check("conf: a hundred thousand comment lines above a section are read in no time", True, time.time() - began < 2)
+try:
+    got = wt.feed_sample('{"dump": "x", "time": %s}' % ("9" * 50))
+except ValueError:
+    got = "refused"
+check("feed: a number far too long to be one is refused before it is read", "refused", got)
+bad_key = wt.Conf.parse("[Interface]\nPrivateKey = %s\n\n[Peer]\n# Name = bob\nPublicKey = --for=9w\nAllowedIPs = 10.8.0.3/32\n" % SRV)
+m9 = wt.Monitor()
+m9.update(wt.parse_dump(frame(iface())), {"wg0": bad_key}, T0)
+check("monitor: a peer in a file whose key is not a key is not a peer, and cannot be acted on", [],
+      [p.label for p in m9.peers()])
+check("feed: a line of a dump that is not one of wg's two shapes is not sent on", "",
+      wt.hide_dump("wg0\tsecret\tfield\n").strip())
 
 
 class Args:
@@ -1816,6 +2084,9 @@ if have_screen:
           (True, {80}), (any(YAMADA in x for x in framed), {wt.wlen(x) for x in framed}))
     s = screen(["--keys", "/" + YAMADA[:1] + "\n"], live=True)
     check("display, live: the filter takes it too", True, "matching '%s'" % YAMADA[:1] in s)
+    s = screen(["--save-dir", LIVE, "--keys", "aeve\nw"], 100, 30, live=True)
+    check("display, live: a new peer's configuration is not saved among the tunnels, where it would be one",
+          (True, False), ("Not saved" in s, os.path.exists(os.path.join(LIVE, "eve.conf"))))
     # Other hosts: a stand-in ssh that runs the command here, as if on a host that has its own files and
     # its own tunnel, for the hosts that have a directory; any other host cannot be reached.
     write(os.path.join(BIN, "ssh"), """#!/bin/sh
@@ -1877,6 +2148,15 @@ WG_FAKE="$HOSTS/$host" WGTRAF_DIR="$HOSTS/$host/wireguard" exec sh -c "$*"
         row = [x for x in s.split("\n") if x.startswith("│osaka:wgt9") and " alice " in x]
         check("display, hosts: g has the hosts ping, and the Ping column fills in", (True, True),
               ("Ping" in s, bool(row) and "ms" in row[0]))
+    began = time.time()
+    rc, out, err = wt.run_bounded([sys.executable, "-c", "import sys; sys.stdout.write('x' * 50000000)"], limit=1000000, timeout=20)
+    check("hosts: a command that says far too much is cut off, not held in memory", (None, True, True),
+          (rc, len(out) <= 1000000, time.time() - began < 15))
+    rc, out, err = wt.run_bounded([sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'ok\\xff\\n'); sys.exit(3)"])
+    check("hosts: and one that says something that is not text is still read", (3, "ok\ufffd\n"),
+          (rc, out.decode("utf-8", "replace")))
+    rc, out, err = wt.run_bounded([sys.executable, "-c", "import time; time.sleep(30)"], timeout=1.0)
+    check("hosts: one that never answers is given up on", None, rc)
     rc, out, err = far_run("top", "--host", "local,toronto", "--seconds", "0.5", "--sort", "total")
     check("hosts: 'local' in the list is this machine", (0, True, True),
           (rc, "local:wgt9" in out, "toronto:wgt9" in out))

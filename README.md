@@ -13,7 +13,7 @@ Python 3 standard library only.
   tunnel.
 
 ```
- wgtraf 0.9.1  WireGuard tunnels                                                   replay  10:14:50
+ wgtraf 0.9.2  WireGuard tunnels                                                   replay  10:14:50
 ┌─ Overall flow ───────────────────────────────────────────────────────────────────────────────────┐
 │Rx now               31.9 Mb/s   Rx history, full scale 44.2 Mb/s                                 │
 │Tx now               14.0 Mb/s      ## ###   ##       #     # #   #  #  #     ####      #    #  # │
@@ -389,7 +389,9 @@ when the tunnel goes down, which drops the names and the suspended peers.
   (`wgtraf check` says if it is not).
 - **A configuration from someone else can carry commands.** `wgtraf import`
   refuses a file with `PreUp`, `PostUp`, `PreDown` or `PostDown` lines and
-  shows them; `--allow-hooks` accepts it once you have read them.
+  shows them; `--allow-hooks` accepts it once you have read them. It also
+  refuses a file with a line it cannot account for, and leaves out any
+  wgtraf note in it that would bring the tunnel or a peer up by itself later.
 - **Private keys.** A tunnel's key is only ever in its file (mode 600), its
   `.bak`, and briefly a `.tmp` beside them while a change is applied. A
   peer's key made by `peer add` or `peer rekey` is shown or written once and
@@ -406,7 +408,12 @@ when the tunnel goes down, which drops the names and the suspended peers.
   writes no line that would run that copy as root at boot.
 - **`--on-event`** runs your command without a shell, with the details in
   environment variables. Names and endpoints in them come from peers and
-  files: quote them in your script as you would any input.
+  files: quote them in your script as you would any input, and never `eval`
+  them.
+- **Saved files.** A saved screen, and a new peer's configuration saved with
+  `w` or `-o`, are readable by you only, are never written over an existing
+  file, and are refused in the tunnels' own directory, where a `NAME.conf`
+  would be taken for a tunnel.
 
 ## Trying it without WireGuard
 
