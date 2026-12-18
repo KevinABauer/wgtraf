@@ -1383,6 +1383,37 @@ except wt.Fail as e:
 check("hosts: something that is not a host name is refused before ssh sees it",
       "--host: '-oProxyCommand=evil' is not a host name", got)
 
+# ------------------------------------------------- names beyond ASCII
+
+YAMADA = "\u5c71\u7530\u30ce\u30fc\u30c8"          # a name in Japanese: five characters, ten columns
+check("width: wide characters take two columns, combining marks none",
+      (10, 5, 1, 3), (wt.wlen(YAMADA), len(YAMADA), wt.wlen("e\u0301"), wt.wlen("abc")))
+check("width: cut and padded by columns, not by characters",
+      (YAMADA[:2], YAMADA[:2] + " ", "  " + YAMADA[:1], YAMADA[:3] + "~", YAMADA + "  "),
+      (wt.clip(YAMADA, 5), wt.fit(YAMADA, 5), wt.fit(YAMADA[:1], 4, True), wt.cell(YAMADA, 7), wt.cell(YAMADA, 12)))
+rc, out, err = wg("peer", "add", "wg0", YAMADA)
+check("peer add: a name in Japanese is a name", (0, YAMADA), (rc, wt.Conf.parse(read(path)).find_peer(YAMADA).name))
+rc, out, err = wg("peer", "list", "wg0")
+starts = set()
+for x in out.splitlines():
+    m = re.match(r"^(.*?\S)(\s{2,})\S", x)
+    starts.add(wt.wlen(m.group(1)) + len(m.group(2)))
+check("peer list: the second column starts at the same place on every line, beside it or not",
+      (1, True), (len(starts), any(x.startswith(YAMADA) for x in out.splitlines())))
+named = cache.load()["wg0"].copy()
+named.find_peer("alice").cset("Name", YAMADA)
+monj = wt.Monitor()
+for i, f in enumerate(F):
+    monj.update(wt.parse_dump(f), {"wg0": named}, T0 + i)
+lines = []
+for head, rows in (wt.peer_table(monj.peers(), T0 + 2, 78), wt.user_table(monj.peers("session"), 78)):
+    lines += [head] + [r for r, _ in rows]
+lines += [r for r, _ in wt.event_lines(monj.events, 78)] + wt.detail_lines(monj.tunnels["wg0"].peers[PA], T0 + 2, 78, 20)
+check("screens: with such a name every line is still exactly as wide as the screen",
+      ({78}, True), ({wt.wlen(x) for x in lines}, any(YAMADA in x for x in lines)))
+check("names: cleaning takes out control characters, not Japanese", YAMADA, wt.clean(YAMADA + "\x1b"))
+wg("peer", "remove", "wg0", YAMADA)
+
 # ---------------------------------------------------------- screens, as text
 
 mon = wt.Monitor()
@@ -1456,7 +1487,7 @@ if have_screen:
         if os.path.exists(shot):
             os.unlink(shot)
         env = {k: v for k, v in os.environ.items() if k not in ("LINES", "COLUMNS")}
-        env.update(TERM="xterm-256color", WGTRAF_DIR=M, TZ="UTC")
+        env.update(TERM="xterm-256color", WGTRAF_DIR=M, TZ="UTC", LC_ALL="C.UTF-8", PYTHONUTF8="1")
         if live:
             env.update(WGTRAF_DIR=LIVE, WG_FAKE=FAKE, HOSTS=HOSTS, PATH=BIN + os.pathsep + env.get("PATH", ""))
         p = subprocess.Popen([sys.executable, TOOL, "monitor", "--snapshot", shot, "--save-dir", TMP]
@@ -1713,6 +1744,15 @@ if have_screen:
           (lconf().interface.cget("Suspended"), "wgt9 suspended" in s))
     s = screen(["--keys", "\txy"], live=True)
     check("display, live: and resumes it", (None, True), (lconf().interface.cget("Suspended"), "wgt9 is up" in s))
+    s = screen(["--keys", "a" + YAMADA + "\n"], 100, 30, live=True)
+    check("display, live: a name typed in Japanese is taken", (True, True),
+          (any(p.name == YAMADA for p in lconf().peers), "─ New peer %s ─" % YAMADA in s))
+    s = screen([], live=True)
+    framed = [x for x in s.split("\n") if x.startswith("│")]
+    check("display, live: and with it on the screen every row still ends at the right edge",
+          (True, {80}), (any(YAMADA in x for x in framed), {wt.wlen(x) for x in framed}))
+    s = screen(["--keys", "/" + YAMADA[:1] + "\n"], live=True)
+    check("display, live: the filter takes it too", True, "matching '%s'" % YAMADA[:1] in s)
     # Other hosts: a stand-in ssh that runs the command here, as if on a host that has its own files and
     # its own tunnel, for the hosts that have a directory; any other host cannot be reached.
     write(os.path.join(BIN, "ssh"), """#!/bin/sh

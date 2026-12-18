@@ -13,7 +13,7 @@ Python 3 standard library only.
   tunnel.
 
 ```
- wgtraf 0.8.0  WireGuard tunnels                                                   replay  10:14:50
+ wgtraf 0.9.0  WireGuard tunnels                                                   replay  10:14:50
 ┌─ Overall flow ───────────────────────────────────────────────────────────────────────────────────┐
 │Rx now               31.9 Mb/s   Rx history, full scale 44.2 Mb/s                                 │
 │Tx now               14.0 Mb/s      ## ###   ##       #     # #   #  #  #     ####      #    #  # │
@@ -130,6 +130,8 @@ and `-n`/`--dry-run`, which shows the commands and the change to the file
 (keys hidden) and does nothing. `wgtraf COMMAND --help` lists the options.
 
 A peer is named by its name, its public key, or the start of its public key.
+Names may be in any script (`wgtraf peer add wg0 山田ノート`): the tables allow
+for characters that are two columns wide.
 
 ## The display
 

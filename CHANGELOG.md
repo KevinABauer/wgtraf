@@ -6,6 +6,19 @@ All notable changes to wgtraf. The format follows
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-18
+
+### Added
+- **Names beyond ASCII in the display:** a peer's name can be typed in any
+  script at the prompts and in the filter, and the tables, events and detail
+  page stay aligned beside names whose characters are two columns wide
+  (Chinese, Japanese, Korean) or combine with the one before.
+
+### Changed
+- A saved screen (F2) is written from wgtraf's own record of what it drew,
+  not read back from the terminal library, which could not return wide
+  characters.
+
 ## [0.8.0] - 2026-12-18
 
 ### Added

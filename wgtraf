@@ -64,6 +64,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 import zlib
 
 try:
@@ -71,7 +72,7 @@ try:
 except ImportError:          # not a Unix: no locking, and no tunnels to manage either
     fcntl = None
 
-VERSION = "0.8.0"
+VERSION = "0.9.0"
 RELEASED = "2026-12-18"
 
 DEFAULT_DIR = "/etc/wireguard"
@@ -267,11 +268,42 @@ def clean(text):
     return CONTROL_RE.sub("", str(text))
 
 
+def wlen(text):
+    """How many columns a text takes on the screen: two for the wide characters of Chinese, Japanese
+    and Korean, none for the marks that combine with the character before them."""
+    if text.isascii():
+        return len(text)
+    return sum(0 if unicodedata.combining(ch) else 2 if unicodedata.east_asian_width(ch) in "WF" else 1
+               for ch in text)
+
+
+def clip(text, width):
+    """As much of the start of a text as fits in WIDTH columns."""
+    if text.isascii():
+        return text[:max(width, 0)]
+    used, out = 0, []
+    for ch in text:
+        w = wlen(ch)
+        if used + w > width:
+            break
+        out.append(ch)
+        used += w
+    return "".join(out)
+
+
+def fit(text, width, right=False):
+    """A text made exactly WIDTH columns wide: padded, or cut (no mark)."""
+    text = clip(text, width)
+    pad = " " * (width - wlen(text))
+    return pad + text if right else text + pad
+
+
 def cell(text, width, right=False):
+    """A table cell exactly WIDTH columns wide; a text too long for it ends in ~."""
     text = str(text)
-    if len(text) > width:
-        text = text[:width - 1] + "~" if width > 1 else text[:max(width, 0)]
-    return text.rjust(width) if right else text.ljust(width)
+    if wlen(text) > width:
+        text = clip(text, width - 1) + "~" if width > 1 else clip(text, width)
+    return fit(text, width, right)
 
 
 def layout(cols, width):
@@ -304,7 +336,7 @@ def layout(cols, width):
 
 
 def render(spec, values, width):
-    return " ".join(cell(values.get(t, ""), w, r) for t, w, r in spec).ljust(width)[:width]
+    return fit(" ".join(cell(values.get(t, ""), w, r) for t, w, r in spec), width)
 
 
 def header(spec, width):
@@ -313,8 +345,8 @@ def header(spec, width):
 
 def text_table(head, rows):
     rows = [head] + [[str(v) for v in r] for r in rows]
-    widths = [max(len(r[i]) for r in rows) for i in range(len(head))]
-    return ["  ".join(v.ljust(w) for v, w in zip(r, widths)).rstrip() for r in rows]
+    widths = [max(wlen(r[i]) for r in rows) for i in range(len(head))]
+    return ["  ".join(fit(v, w) for v, w in zip(r, widths)).rstrip() for r in rows]
 
 
 def chart(values, width, height):
@@ -2246,7 +2278,7 @@ def detail_lines(p, now, width, height):
     if p.limit:
         down, up = p.limit.split("/")
         top.append(("Rate limit", "%sbit/s to it, %sbit/s from it" % (down, up)))
-    out = [("%-17s %s" % (k, v)).ljust(width)[:width] for k, v in top] + [" " * width]
+    out = [fit("%-17s %s" % (k, v), width) for k, v in top] + [" " * width]
     pairs = [("Rx now", fmt_rate(p.rx_rate)), ("Tx now", fmt_rate(p.tx_rate)),
              ("Rx session", fmt_bytes(p.srx)), ("Tx session", fmt_bytes(p.stx)),
              ("Rx total", fmt_bytes(p.rx)), ("Tx total", fmt_bytes(p.tx))]
@@ -2259,7 +2291,7 @@ def event_lines(events, width):
     for ts, iface, who, kind, text, _ in events:
         line = "%s  %s %s %-7s %s" % (time.strftime("%H:%M:%S", time.localtime(ts)), cell(iface, 8),
                                       cell(who or "-", 14), kind, text)
-        out.append((line.ljust(width)[:width], EVENT_TAG.get(kind, "body")))
+        out.append((fit(line, width), EVENT_TAG.get(kind, "body")))
     return out
 
 
@@ -2454,6 +2486,7 @@ class Display:
         self.pin = {"tunnels": False, "peers": False, "users": False}
         self.paused = self.editing = self.want_poll = False
         self.message = self.confirm = self.asking = self.text = None
+        self.cells = {}                 # what is on the screen: {row: {column: character}}
         self.dirty = True
         try:
             curses.curs_set(0)
@@ -2547,10 +2580,26 @@ class Display:
             room = min(room, width)
         if room <= 0:
             return
+        text = clip(text, room)
         try:
-            self.scr.addstr(y, x, text[:room], attr)
+            self.scr.addstr(y, x, text, attr)
         except self.c.error:
             pass
+        self.note(y, x, text)
+
+    def note(self, y, x, text):
+        """Keep what was drawn, cell by cell, so that the screen can be saved as text whatever the
+        terminal and curses make of wide characters."""
+        row = self.cells.setdefault(y, {})
+        for ch in text:
+            w = wlen(ch)
+            if not w:
+                row[x - 1] = row.get(x - 1, " ") + ch
+                continue
+            row[x] = ch
+            if w == 2:
+                row[x + 1] = ""
+            x += w
 
     def frame(self, y, x, h, w, title):
         c, s = self.c, self.scr
@@ -2566,6 +2615,11 @@ class Display:
             s.addch(y + h - 1, x + w - 1, c.ACS_LRCORNER)
         except c.error:
             pass
+        self.note(y, x, "┌" + "─" * (w - 2) + "┐")
+        for i in range(1, h - 1):
+            self.note(y + i, x, "│")
+            self.note(y + i, x + w - 1, "│")
+        self.note(y + h - 1, x, "└" + "─" * (w - 2) + "┘")
         self.put(y, x + 2, " %s " % title, self.a["title"], w - 4)
 
     def box(self, y, x, h, w, title, head, rows, cur=None, tail=False):
@@ -2591,6 +2645,7 @@ class Display:
     def draw(self):
         scr = self.scr
         scr.erase()
+        self.cells = {}
         h, w = scr.getmaxyx()
         self.dirty = False
         if h < self.MIN_H or w < self.MIN_W:
@@ -2672,7 +2727,7 @@ class Display:
             for i, line in enumerate(t["qr"]):
                 self.put(top + i, left, line, self.a["qr"])
             return
-        rows = [(line.ljust(w - 2)[:w - 2], "body") for line in t["lines"]]
+        rows = [(fit(line, w - 2), "body") for line in t["lines"]]
         t["off"] = max(0, min(t["off"], len(rows) - (h - 2)))
         shown = rows[t["off"]:t["off"] + h - 2]
         self.box(y, x, h, w, t["title"], None, shown)
@@ -2901,6 +2956,18 @@ class Display:
                 self.save()
         return None
 
+    def typed(self, text):
+        """A character beyond ASCII from the keyboard: for a name being typed, or the filter."""
+        self.dirty = True
+        if not text.isprintable():
+            return
+        if self.asking and not self.confirm:
+            if len(self.asking[1]) < 60:
+                self.asking[1] += text
+        elif self.editing and not self.confirm:
+            if len(self.filter) < 40:
+                self.filter += text.lower()
+
     def key(self, ch):
         c = self.c
         self.dirty = True
@@ -2931,6 +2998,8 @@ class Display:
             elif 32 <= ch < 127 and len(text) < 60:
                 self.asking[1] = text + chr(ch)
             return None
+        if ch == WIDE:
+            return None                 # a character from beyond ASCII, where none is asked for
         if self.editing:
             if ch in (10, 13, c.KEY_ENTER):
                 self.editing = False
@@ -3016,17 +3085,11 @@ class Display:
 
     def screen_text(self):
         """The screen as text, line-drawing characters included."""
-        c = self.c
-        acs = {"q": "─", "x": "│", "l": "┌", "k": "┐", "m": "└", "j": "┘"}
         h, w = self.scr.getmaxyx()
         lines = []
         for y in range(h):
-            row = []
-            for x in range(w - 1 if y == h - 1 else w):
-                at = self.scr.inch(y, x)
-                ch = chr(at & c.A_CHARTEXT)
-                row.append(acs.get(ch, ch) if at & c.A_ALTCHARSET else ch)
-            lines.append("".join(row).rstrip() + "\n")
+            row = self.cells.get(y, {})
+            lines.append("".join(row.get(x, " ") for x in range(w - 1 if y == h - 1 else w)).rstrip() + "\n")
         return "".join(lines)
 
     def save(self):
@@ -3100,6 +3163,23 @@ def key_help(page, width):
     return out
 
 
+WIDE = -2          # not a key: a character beyond ASCII, which Display.typed() takes
+
+
+def read_key(scr):
+    """The next key as a number, as curses numbers them; -1 for none; WIDE with the character for one
+    beyond ASCII (a name in Japanese, say)."""
+    try:
+        got = scr.get_wch()
+    except AttributeError:              # a curses without wide characters
+        return scr.getch(), None
+    except Exception:                   # curses.error: nothing typed in time
+        return -1, None
+    if isinstance(got, int):
+        return got, None
+    return (ord(got), None) if got.isascii() else (WIDE, got)
+
+
 def read_escape(scr):
     """After an ESC: 'F2' for the sequences terminals send for it, 'esc' for the key alone."""
     seq = ""
@@ -3150,14 +3230,20 @@ def run_ui(scr, args, mon, cache, frames, notifier=None, sources=None):
             disp.draw()
             next_draw = now + 1.0
         if typed and now - started >= args.keys_after:
-            if disp.key(ord(typed.pop(0))) == "quit":
+            ch = typed.pop(0)
+            if not ch.isascii():
+                disp.typed(ch)
+            elif disp.key(ord(ch)) == "quit":
                 return
             continue
         if args.snapshot and not typed and now - started >= args.snapshot_after:
             disp.snapshot(args.snapshot)
             return
-        ch = scr.getch()
+        ch, wide = read_key(scr)
         if ch == -1:
+            continue
+        if ch == WIDE:
+            disp.typed(wide)
             continue
         if ch == 27:
             what = read_escape(scr)

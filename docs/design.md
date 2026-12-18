@@ -263,6 +263,18 @@ is not printed. Its `ping()` is a `Prober` used synchronously.
   open; leaving the page drops it.
 - The charts and bars are ASCII (`#`), not block characters, so they survive
   any terminal and the text screenshots.
+- Text is measured in columns, not characters (`wlen`, `clip`, `fit`): a
+  Japanese name is five characters and ten columns, and a table built with
+  `len()` and `ljust()` pushes the right-hand frame out by five. Everything
+  that pads or cuts goes through those three.
+- Keys are read with `get_wch()`, which hands back a string for a character
+  and a number for a key. That distinction has to be kept: read as numbers,
+  `ă` is 259 and so is the up arrow. `read_key()` returns ASCII and keys as
+  numbers, and anything else as `WIDE` with the character, which only a
+  prompt or the filter accepts (`Display.typed`).
+- `Display.note()` records every character drawn, by row and column, and
+  `screen_text()` writes the screen out from that. Reading the screen back
+  with `inch()` returns one byte of a wide character.
 
 ## Traps
 

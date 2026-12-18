@@ -1,4 +1,4 @@
- wgtraf 0.8.0  WireGuard tunnels                                                   replay  10:14:50
+ wgtraf 0.9.0  WireGuard tunnels                                                   replay  10:14:50
 ┌─ Tunnels ────────────────────────────────────────────────────────────────────────────────────────┐
 │Tunnel       State      Port   Peers   Rx b/s   Tx b/s   Rx total   Tx total Rx session Tx session│
 │wg0          up        51820     4/7     3.0M     8.9M   1.63 GiB   2.61 GiB   60.6 MiB    209 MiB│
