@@ -1,4 +1,4 @@
-.TH WGTRAF 1 "2026-12-18" "wgtraf 0.12.0" "User Commands"
+.TH WGTRAF 1 "2026-12-18" "wgtraf 0.13.0" "User Commands"
 .SH NAME
 wgtraf \- WireGuard tunnel manager and live monitor
 .SH SYNOPSIS
@@ -306,6 +306,18 @@ details in
 and
 .BR WGTRAF_TIME ;
 and to syslog.
+.TP
+.BI \-\-metrics\-file " path\fR,\fP " \-\-metrics\-listen " \fR[\fPaddr\fR:]\fPport"
+For
+.B monitor
+and
+.BR watch :
+keep Prometheus metrics in a file, replaced in one step, and serve them over
+HTTP at
+.BR /metrics ,
+on this machine only unless an address is given.
+.BI \-\-metrics\-interval " seconds"
+says how often (default 10).
 .TP
 .BI \-\-alert\-rate " rate\fR[\fP:seconds\fR]\fP"
 Add a

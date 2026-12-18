@@ -76,7 +76,7 @@ try:
 except ImportError:          # not a Unix: no locking, and no tunnels to manage either
     fcntl = None
 
-VERSION = "0.12.0"
+VERSION = "0.13.0"
 RELEASED = "2026-12-18"
 
 DEFAULT_DIR = "/etc/wireguard"
@@ -2145,6 +2145,8 @@ class Monitor:
         self.events = collections.deque(maxlen=2000)
         self.fresh = collections.deque(maxlen=2000)     # events nobody has taken yet
         self.burst, self.held = collections.Counter(), collections.Counter()
+        self.counts = collections.Counter()     # events of each kind since the start, for the metrics
+        self.metrics = None                     # a Metrics to keep up to date, if any
         self.hist = collections.deque(maxlen=HIST)
         self.started = self.last = None
         self.error = None
@@ -2167,6 +2169,7 @@ class Monitor:
     def event(self, ts, iface, who, kind, text):
         """Record an event. who: a peer, or "" for the tunnel itself."""
         ev = (ts, iface, getattr(who, "label", who), kind, text, getattr(who, "key", ""))
+        self.counts[kind] += 1
         if kind not in URGENT and kind not in ("tun-up", "more"):
             # One tunnel, or one host, with a great many things to say in one sample must not push
             # everybody else's events out of the lists: beyond a few, they are counted, not kept.
@@ -2348,6 +2351,8 @@ class Monitor:
         for iface, count in sorted(self.held.items()):
             self.event(now, iface, "", "more", "%d more events left out: too many at once" % count)
         self.held.clear()
+        if self.metrics is not None:
+            self.metrics.tick(self, now)
 
     def probe(self, now):
         """Ping the peers that are up (only those: a ping would wake an idle tunnel), and note the
@@ -2743,6 +2748,148 @@ class Notifier:
         self.running = []
 
 
+def _label(value):
+    return str(value).replace("\\", "\\\\").replace("\n", "\\n").replace('"', '\\"')
+
+
+def metrics_text(mon, now):
+    """The monitor's figures in the Prometheus text format."""
+    out = []
+
+    def family(name, kind, text, samples):
+        samples = list(samples)
+        if not samples:
+            return
+        out.append("# HELP %s %s" % (name, text))
+        out.append("# TYPE %s %s" % (name, kind))
+        for labels, value in samples:
+            out.append("%s%s %s" % (name, "{%s}" % ",".join('%s="%s"' % (k, _label(v)) for k, v in labels)
+                                    if labels else "", repr(float(value)) if isinstance(value, float) else int(value)))
+
+    tunnels, peers = mon.tunnel_list(), []
+    for t in tunnels:
+        used = set()
+        for p in sorted(t.peers.values(), key=lambda p: (p.label, p.key)):
+            name = p.label if p.label not in used else "%s#%s" % (p.label, p.key[:6])    # no two series alike
+            used.add(name)
+            peers.append((p, (("tunnel", t.name), ("peer", name))))
+    family("wgtraf_build_info", "gauge", "The version of wgtraf that wrote this.", [((("version", VERSION),), 1)])
+    family("wgtraf_sample_timestamp_seconds", "gauge", "When the tunnels were last looked at.", [((), float(now))])
+    family("wgtraf_tunnel_up", "gauge", "Whether the tunnel is up.",
+           (((("tunnel", t.name),), int(t.up)) for t in tunnels))
+    family("wgtraf_tunnel_suspended", "gauge", "Whether the tunnel is suspended.",
+           (((("tunnel", t.name),), int(t.suspended)) for t in tunnels))
+    family("wgtraf_tunnel_peers", "gauge", "The tunnel's peers by state.",
+           (((("tunnel", t.name), ("state", s)), t.count(s)) for t in tunnels
+            for s in ("up", "idle", "down", "never", "susp", "off")))
+    family("wgtraf_peer_up", "gauge", "Whether the peer has had a handshake in the last three minutes.",
+           ((labels, int(p.state == "up")) for p, labels in peers))
+    family("wgtraf_peer_suspended", "gauge", "Whether the peer is suspended.",
+           ((labels, int(p.suspended)) for p, labels in peers))
+    family("wgtraf_peer_held", "gauge", "Whether the peer is over its quota and held to a rate for it.",
+           ((labels, int(p.held)) for p, labels in peers))
+    family("wgtraf_peer_latest_handshake_seconds", "gauge", "When the peer last completed a handshake; 0 if never.",
+           ((labels, p.handshake) for p, labels in peers if p.live))
+    family("wgtraf_peer_receive_bytes_total", "counter", "Bytes received from the peer since the tunnel came up.",
+           ((labels, p.rx) for p, labels in peers if p.live))
+    family("wgtraf_peer_transmit_bytes_total", "counter", "Bytes sent to the peer since the tunnel came up.",
+           ((labels, p.tx) for p, labels in peers if p.live))
+    family("wgtraf_peer_quota_bytes", "gauge", "The peer's quota for the period.",
+           ((labels, p.quota[0]) for p, labels in peers if p.quota))
+    family("wgtraf_peer_quota_used_bytes", "gauge", "What the peer has used this period, both ways together.",
+           ((labels, int(p.used)) for p, labels in peers if p.used is not None))
+    family("wgtraf_peer_ping_seconds", "gauge", "The round trip of the last ping answered through the tunnel.",
+           ((labels, float(p.health.rtt)) for p, labels in peers if p.health is not None and p.health.rtt is not None))
+    family("wgtraf_peer_ping_loss_ratio", "gauge", "The share of the last pings that went unanswered.",
+           ((labels, p.health.loss / 100.0) for p, labels in peers if p.health is not None and p.health.loss is not None))
+    family("wgtraf_events_total", "counter", "Events since wgtraf started, by kind.",
+           (((("kind", k),), n) for k, n in sorted(mon.counts.items())))
+    return "\n".join(out) + "\n"
+
+
+def parse_listen(spec):
+    """--metrics-listen: PORT (on this machine only), ADDR:PORT or [ADDR]:PORT."""
+    m = re.match(r"^(?:(\[[0-9A-Fa-f:.]+\]|[0-9A-Za-z.-]+):)?(\d{1,5})\Z", (spec or "").strip())
+    if not m or int(m.group(2)) > 65535:
+        raise Fail("--metrics-listen: %r is not PORT, ADDR:PORT or [ADDR]:PORT" % spec)
+    return (m.group(1) or "127.0.0.1").strip("[]"), int(m.group(2))
+
+
+class Metrics:
+    """Keeps the monitor's figures where Prometheus can get them: a file replaced in one step (for the
+    node exporter's textfile collector), and a small HTTP server answering /metrics. Nothing in them
+    is secret, but they name every peer: the server listens on this machine only unless told otherwise."""
+
+    def __init__(self, path=None, listen=None, interval=10.0):
+        self.path, self.interval, self.due = path, interval, 0.0
+        self.body, self.server, self.port, self.failed = b"# wgtraf has not looked yet\n", None, None, None
+        if path and not os.path.isdir(os.path.dirname(os.path.abspath(path))):
+            raise Fail("--metrics-file: the directory of %s does not exist" % path)
+        if listen:
+            import http.server
+            import threading
+            host, port = parse_listen(listen)
+            owner = self
+
+            class Handler(http.server.BaseHTTPRequestHandler):
+                timeout = 5                 # nobody holds a thread by sending half a request
+
+                def do_GET(self):
+                    if self.path.split("?")[0] not in ("/metrics", "/"):
+                        self.send_error(404)
+                        return
+                    body = owner.body
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                def log_message(self, *args):
+                    pass
+
+            class Server(http.server.ThreadingHTTPServer):
+                daemon_threads = True
+                address_family = socket.AF_INET6 if ":" in host else socket.AF_INET
+
+            try:
+                self.server = Server((host, port), Handler)
+            except OSError as e:
+                raise Fail("--metrics-listen %s: %s" % (listen, e.strerror or e))
+            self.port = self.server.server_address[1]
+            threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def tick(self, mon, now, force=False):
+        if not force and now < self.due:
+            return
+        self.due = now + self.interval
+        self.body = metrics_text(mon, now).encode("utf-8", "replace")
+        if self.path:
+            tmp = "%s.tmp%d" % (self.path, os.getpid())
+            try:
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o644)
+                with os.fdopen(fd, "wb") as f:
+                    f.write(self.body)
+                os.replace(tmp, self.path)
+                self.failed = None
+            except OSError as e:
+                self.failed = "metrics file: %s" % (e.strerror or e)
+
+    def close(self):
+        if self.server is not None:
+            self.server.shutdown()
+            self.server.server_close()
+            self.server = None
+
+
+def make_metrics(a):
+    if not (a.metrics_file or a.metrics_listen):
+        return None
+    if not a.metrics_interval > 0 or not math.isfinite(a.metrics_interval):
+        raise Fail("--metrics-interval must be more than 0 seconds")
+    return Metrics(a.metrics_file, a.metrics_listen, a.metrics_interval)
+
+
 def make_notifier(a):
     kinds = parse_kinds(a.notify)
     if not (a.on_event or a.syslog):
@@ -3003,6 +3150,7 @@ class Display:
         self.put(0, 0, (left + " " * w)[:w - len(right)] + right, self.a["bar"])
         over = sum(1 for t in self.mon.tunnels.values() for p in t.peers.values() if p.alert)
         note = (self.mon.error or (self.mon.prober.error if self.mon.prober else None)
+                or (self.mon.metrics.failed if self.mon.metrics else None)
                 or ("PAUSED" if self.paused else "%d OVER THE ALERT RATE" % over if over else ""))
         if note and len(left) + 6 < w - len(right):
             self.put(0, len(left) + 2, (" %s " % note)[:w - len(right) - len(left) - 3],
@@ -3676,10 +3824,14 @@ def cmd_monitor(a):
     mon.limit = parse_rate(a.alert_rate) if a.alert_rate else None
     mon.set_ping(a.ping and frames is None, sources.local if sources else True)
     notifier = make_notifier(a)
+    mon.metrics = make_metrics(a)
     if a.dump:
         try:
             return run_dump(a, mon, cache, frames, notifier, getattr(a, "quiet", False), sources)
         finally:
+            if mon.metrics:
+                mon.metrics.tick(mon, mon.last or time.time(), force=True)
+                mon.metrics.close()
             if notifier:
                 notifier.close()
             if sources:
@@ -3696,6 +3848,8 @@ def cmd_monitor(a):
     try:
         curses.wrapper(run_ui, a, mon, cache, frames, notifier, sources)
     finally:
+        if mon.metrics:
+            mon.metrics.close()
         if notifier:
             notifier.close()
         if sources:
@@ -4853,6 +5007,13 @@ def build_parser():
         sp.add_argument("--ping", action="store_true",
                         help="ping the peers that are up, and add 'loss' and 'reply' events for one that "
                              "stops answering although its handshake is recent, and answers again")
+        sp.add_argument("--metrics-file", metavar="PATH",
+                        help="keep Prometheus metrics in PATH (replaced in one step), e.g. for the node "
+                             "exporter's textfile collector")
+        sp.add_argument("--metrics-listen", metavar="[ADDR:]PORT",
+                        help="serve Prometheus metrics over HTTP at /metrics (PORT alone: on this machine only)")
+        sp.add_argument("--metrics-interval", metavar="SECONDS", type=float, default=10.0,
+                        help="how often the metrics are brought up to date (default 10)")
         sp.add_argument("--alert-rate", metavar="RATE[:SECONDS]",
                         help="add a 'rate' event when a peer stays at or above RATE (bits a second: "
                              "500k, 50M, 1G) for SECONDS (default 10), and 'rate-ok' when it ends")

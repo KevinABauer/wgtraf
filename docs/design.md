@@ -268,6 +268,20 @@ that has answered before, since many peers never answer ping at all.
 the checks ordered so that the first failure is the explanation and the rest
 is not printed. Its `ping()` is a `Prober` used synchronously.
 
+## Metrics
+
+`metrics_text()` is a view of the same `Monitor` the screens are built from,
+so the numbers on the screen and in Prometheus cannot disagree. `Metrics`
+is told of every sample by the monitor itself (`Monitor.metrics`), which
+keeps the loops free of it. The HTTP side is the standard library's server
+on a thread that only ever hands out bytes prepared by the main loop: it
+reads nothing from the request but the path, times a slow client out, and
+listens on the loopback unless asked. Byte counts are the kernel's own
+counters, exported as counters, so a tunnel restart is the reset Prometheus
+already knows how to handle. Two peers of a tunnel that would get the same
+label (unnamed, with keys that start alike) are told apart by a few more
+characters of the key, since two series may not be alike.
+
 ## The display
 
 - Each screen is built as plain text rows by functions that know nothing of

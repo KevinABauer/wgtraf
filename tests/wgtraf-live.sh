@@ -125,8 +125,10 @@ check "undo again puts it back" sh -c "'$W' undo $T >/dev/null && [ \"\$(wg show
 "$W" peer remove $T passing >/dev/null
 
 # ---------------------------------------------------------------- suspend, resume
-( timeout 12 "$W" watch --interval 1 > "$TMP/events.txt" 2>&1 & )
-sleep 2
+( timeout 12 "$W" watch --interval 1 --metrics-listen 127.0.0.1:9586 --metrics-interval 1 --metrics-file "$TMP/wgtraf.prom" > "$TMP/events.txt" 2>&1 & )
+sleep 3
+check "watch serves metrics for Prometheus, with the real peer in them" sh -c "python3 -c 'import urllib.request; print(urllib.request.urlopen(\"http://127.0.0.1:9586/metrics\", timeout=5).read().decode())' | grep -q '^wgtraf_peer_up{tunnel=\"$T\",peer=\"client1\"} 1'"
+check "and keeps them in a file, counters from the kernel included" sh -c "grep -Eq '^wgtraf_peer_receive_bytes_total\\{tunnel=\"$T\",peer=\"client1\"\\} [1-9][0-9]*' '$TMP/wgtraf.prom'"
 check "suspend: the peer is taken out of the running tunnel" sh -c "'$W' suspend $T client1 >/dev/null && ! wg show $T peers | grep -qxF '$KEY1'"
 check "and the client can no longer reach the server" noreach $NET.1
 check "the file keeps it, commented out" grep -q "^#suspended# PublicKey = $KEY1" /etc/wireguard/$T.conf

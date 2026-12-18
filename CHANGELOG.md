@@ -6,6 +6,18 @@ All notable changes to wgtraf. The format follows
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-18
+
+### Added
+- **Prometheus metrics** for `watch` and the display:
+  `--metrics-listen [ADDR:]PORT` serves them over HTTP at `/metrics` (on this
+  machine only unless an address is given), `--metrics-file PATH` keeps them
+  in a file replaced in one step, `--metrics-interval` sets how often.
+  Tunnels up and suspended, peers by state, and for each peer whether it is
+  up, suspended or held, its latest handshake, the kernel's byte counters,
+  its quota and what it has used, its ping time and loss, plus a count of
+  events by kind. Peers are labelled by name; no key is exported.
+
 ## [0.12.0] - 2026-12-18
 
 ### Added

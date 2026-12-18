@@ -1601,6 +1601,75 @@ check("watch --notify: needs somewhere to send them", (1, True), (rc, "needs --o
 rc, out, err = wg("watch", "--replay", REPLAY, "--dir", M, "--alert-rate", "quick")
 check("watch --alert-rate: a bad rate is refused", (1, True), (rc, "is not a rate" in err))
 
+# ------------------------------------------------------------------ metrics
+
+mm = wt.Monitor()
+named9 = cache.load()["wg0"].copy()
+renamed = named9.find_peer("alice")
+renamed.cset("Name", 'al"ice\\x')
+renamed.cset("Quota", "1G/month")
+for i, f in enumerate(F):
+    mm.update(wt.parse_dump(f), {"wg0": named9}, T0 + i, {"wg0/" + PA: {"used": 5 * 2 ** 20}})
+text = wt.metrics_text(mm, T0 + 2)
+lines = text.splitlines()
+check("metrics: tunnels, peers by state, and each peer's figures, in the Prometheus text format",
+      [True] * 8,
+      [x in lines for x in ('wgtraf_tunnel_up{tunnel="wg0"} 1', 'wgtraf_tunnel_peers{tunnel="wg0",state="up"} 2',
+                            'wgtraf_tunnel_peers{tunnel="wg0",state="susp"} 1',
+                            'wgtraf_peer_up{tunnel="wg0",peer="bob"} 1',
+                            'wgtraf_peer_receive_bytes_total{tunnel="wg0",peer="bob"} 1500',
+                            'wgtraf_peer_latest_handshake_seconds{tunnel="wg0",peer="bob"} %d' % (T0 + 2),
+                            'wgtraf_peer_quota_bytes{tunnel="wg0",peer="al\\"ice\\\\x"} 1073741824',
+                            'wgtraf_events_total{kind="roam"} 1')])
+def sample_ok(line):
+    """Whether a line of metrics is a name, perhaps labels in braces, and a number."""
+    series, _, value = line.rpartition(" ")
+    try:
+        float(value)
+    except ValueError:
+        return False
+    return bool(re.match(r"^[a-z_]+$", series.split("{")[0])) and ("{" not in series or series.endswith('"}'))
+
+
+check("metrics: every family is described and typed, every sample line is a name, labels and a number",
+      (True, True), (text.count("# HELP ") == text.count("# TYPE ") > 10,
+                     all(sample_ok(x) for x in lines if not x.startswith("#"))))
+check("metrics: a suspended peer has no counters to report, and nothing secret is in any of it",
+      (False, True, False), ('wgtraf_peer_receive_bytes_total{tunnel="wg0",peer="carol"}' in text,
+                             'wgtraf_peer_suspended{tunnel="wg0",peer="carol"} 1' in lines, SRV in text))
+for spec, want in (("9586", ("127.0.0.1", 9586)), ("0.0.0.0:9586", ("0.0.0.0", 9586)), ("[::1]:9586", ("::1", 9586))):
+    check("metrics: --metrics-listen %s" % spec, want, wt.parse_listen(spec))
+for bad in ("here", "1.2.3.4", "99999", "host:"):
+    try:
+        got = wt.parse_listen(bad)
+    except wt.Fail:
+        got = "refused"
+    check("metrics: --metrics-listen %r is refused" % bad, "refused", got)
+mfile = os.path.join(TMP, "wgtraf.prom")
+served = wt.Metrics(mfile, "127.0.0.1:0", 10.0)
+served.tick(mm, T0 + 2)
+import urllib.request      # noqa: E402
+got = urllib.request.urlopen("http://127.0.0.1:%d/metrics" % served.port, timeout=5)
+body = got.read().decode()
+try:
+    urllib.request.urlopen("http://127.0.0.1:%d/etc/passwd" % served.port, timeout=5)
+    other = 200
+except Exception as e:
+    other = getattr(e, "code", None)
+served.tick(mm, T0 + 3)
+unchanged = served.body == text.encode()
+served.close()
+check("metrics: served over HTTP at /metrics and nowhere else, and written to the file whole",
+      (200, True, 404, text, True), (got.status, body == text, other, read(mfile), "text/plain" in got.headers["Content-Type"]))
+check("metrics: brought up to date no more often than asked", True, unchanged)
+os.unlink(mfile)
+rc, out, err = wg("watch", "--replay", REPLAY, "--dir", M, "--quiet", "--metrics-file", mfile)
+check("watch --metrics-file: the file is there when it ends, with the last of what it saw",
+      (0, True, True), (rc, 'wgtraf_peer_up{tunnel="wg0",peer="alice"} 1' in read(mfile),
+                        'wgtraf_events_total{kind="up"} 1' in read(mfile)))
+rc, out, err = wg("watch", "--replay", REPLAY, "--dir", M, "--metrics-file", os.path.join(TMP, "nowhere", "x.prom"))
+check("watch --metrics-file: a directory that is not there is said at once", (1, True), (rc, "does not exist" in err))
+
 # ------------------------------------------------------------ several hosts
 
 secret = frame(iface(), peer(PA, "198.51.100.7:40000", "10.8.0.2/32", T0 - 10, 1000, 2000, "off", "c2VjcmV0"))

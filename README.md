@@ -13,7 +13,7 @@ Python 3 standard library only.
   tunnel.
 
 ```
- wgtraf 0.12.0  WireGuard tunnels                                                   replay  10:14:50
+ wgtraf 0.13.0  WireGuard tunnels                                                   replay  10:14:50
 ┌─ Overall flow ───────────────────────────────────────────────────────────────────────────────────┐
 │Rx now               31.9 Mb/s   Rx history, full scale 44.2 Mb/s                                 │
 │Tx now               14.0 Mb/s      ## ###   ##       #     # #   #  #  #     ####      #    #  # │
@@ -300,6 +300,24 @@ wgtraf watch --alert-rate 50M:30 --on-event ...     # a peer above 50 Mb/s for 3
 
 The display takes the same four options. A unit file for systemd is in
 [contrib/wgtraf-watch.service](contrib/wgtraf-watch.service).
+
+### Prometheus
+
+```sh
+wgtraf watch --quiet --metrics-listen 9586                    # http://127.0.0.1:9586/metrics
+wgtraf watch --quiet --metrics-file /var/lib/node_exporter/textfile/wgtraf.prom
+```
+
+`--metrics-listen [ADDR:]PORT` serves the figures over HTTP, on this machine
+only unless an address is given; `--metrics-file PATH` keeps them in a file
+that is replaced in one step, for the node exporter's textfile collector.
+`--metrics-interval` says how often (default 10 seconds). There is a series
+per tunnel (`wgtraf_tunnel_up`, `wgtraf_tunnel_peers` by state) and per peer
+(`wgtraf_peer_up`, `_suspended`, `_held`, `_latest_handshake_seconds`,
+`_receive_bytes_total`, `_transmit_bytes_total`, `_quota_bytes`,
+`_quota_used_bytes`, and with `--ping`, `_ping_seconds` and
+`_ping_loss_ratio`), and `wgtraf_events_total` by kind. Peers are labelled by
+name; no key is exported. With `--host`, every host's tunnels are in it.
 
 ## Suspending
 
