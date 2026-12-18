@@ -12,6 +12,7 @@ no WireGuard needed.
 import base64
 import collections
 import contextlib
+import copy
 import importlib.machinery
 import importlib.util
 import io
@@ -624,6 +625,17 @@ check("quota: a size, per day, week or month or in total; per month unless it sa
 check("limit: one rate for both ways, or download/upload as the peer sees them",
       [(10000000, 10000000, "10M/10M"), (20000000, 5000000, "20M/5M"), (512000, 64000, "512k/64k")],
       [wt.parse_limit(x) for x in ("10M", "20m/5mbit", "512k/64K")])
+check("limit: a capital B is bytes, kept as the bits it comes to; a small b is still bits",
+      [(16000000, 16000000, "16M/16M"), (20000000, 4000000, "20M/4M"), (10000000, 10000000, "10M/10M"),
+       (1500000, 1500000, "1.5M/1.5M")],
+      [wt.parse_limit(x) for x in ("2MB", "20M/500kB", "10Mb", "187.5kB")])
+check("limit: what is kept for bytes reads back as the same rate", [16000000, 4000000, 1500000],
+      [wt.parse_limit(wt.parse_limit(x)[2])[0] for x in ("2MB", "500kB", "187.5kB")])
+try:
+    got = wt.parse_limit("500B")
+except wt.Fail as e:
+    got = str(e)
+check("limit: too few bytes a second is refused like too few bits", True, "at least 8k" in str(got))
 for fn, bad in ((wt.parse_quota, "lots"), (wt.parse_quota, "0G"), (wt.parse_quota, "5G/year"),
                 (wt.parse_limit, "fast"), (wt.parse_limit, "1M/2M/3M"), (wt.parse_limit, "100")):
     try:
@@ -975,10 +987,17 @@ class TwoEnds:
     """Stands in for SSH: each host is a directory here, and the command is run in place."""
     refuse = None
 
-    def run(self, host, argv):
+    seen = []
+
+    def run(self, host, argv, feed=None):
         if self.refuse and host == self.refuse[0] and argv[0] == self.refuse[1]:
             return False, ["the far end says no"]
-        return wt.run_command(ENDS[host], argv)
+        self.seen.append(" ".join(argv))
+        wt.FEED = feed
+        try:
+            return wt.run_command(ENDS[host], argv)
+        finally:
+            wt.FEED = None
 
     def close(self):
         pass
@@ -1026,6 +1045,37 @@ rc, out, err = wg("link", "osaka", "tokyo", "--network", "fd90::/126", "--port",
 check("link --dry-run: the commands for each end, and nothing done",
       (0, True, True, 1), (rc, "on osaka: wgtraf add wgl0 --address fd90::1/126 --port 51999" in out,
                            "on tokyo: wgtraf enable wgl0" in out, len(wt.conf_names(ENDS["osaka"]))))
+del TwoEnds.seen[:]
+rc, out, err = wg("link", "osaka", "root@toronto.example.net", "--network", "10.93.0.0/30", "--name", "wgl1", "--psk")
+pa, pb = (wt.Conf.parse(read(os.path.join(d, "wgl1.conf"))).peers[0].get("PresharedKey") for d in ENDS.values())
+check("link --psk: both ends have the same preshared key, which is a key",
+      (0, True, True), (rc, pa == pb, wt.key_bytes(pa) is not None))
+check("link --psk: it is on no command line and in nothing that is said",
+      (False, False, True, True), (pa in out + err, any(pa in x for x in TwoEnds.seen),
+                                   any(x.endswith("--psk") for x in TwoEnds.seen),
+                                   any(x.endswith("--psk-stdin") for x in TwoEnds.seen)))
+rc, out, err = wg("link", "osaka", "tokyo", "--network", "fd91::/126", "--psk", "--dry-run")
+check("link --psk --dry-run: says which end makes the key and which is given it", (0, True, True),
+      (rc, out.count(" --psk\n") == 1, "--psk-stdin (given the key osaka made)" in out))
+K3, PSK3, wt.DRY = wt.public_of(wt.gen_private()), wt.gen_psk(), False     # the dry run above left it on
+wt.FEED = PSK3 + "\n"
+ok, said = wt.run_command(ENDS["osaka"], ["peer", "add", "wgl1", "third", "--public-key", K3,
+                                         "--allowed-ips", "10.93.0.9/32", "--psk-stdin"])
+wt.FEED = "not a key\n"
+ok2, said2 = wt.run_command(ENDS["osaka"], ["peer", "add", "wgl1", "fourth", "--public-key",
+                                           wt.public_of(wt.gen_private()), "--allowed-ips", "10.93.0.10/32", "--psk-stdin"])
+wt.FEED = None
+third = wt.Conf.parse(read(os.path.join(ENDS["osaka"], "wgl1.conf")))
+check("peer add --psk-stdin: the key handed over is the peer's preshared key, and is not said back",
+      (True, PSK3, False), (ok, [p for p in third.peers if p.name == "third"][0].get("PresharedKey"),
+                            PSK3 in "\n".join(said)))
+check("peer add --psk-stdin: what is not a key is refused, and no peer is made", (False, True, False),
+      (ok2, "preshared key is not a WireGuard key" in said2[-1], any(p.name == "fourth" for p in third.peers)))
+rc, out, err = wg("peer", "add", "wgl1", "fifth", "--dir", ENDS["osaka"], "--public-key",
+                  wt.public_of(wt.gen_private()), "--allowed-ips", "10.93.0.11/32", "--psk", "--psk-stdin")
+check("peer add: --psk and --psk-stdin together are refused", (1, True), (rc, "not both" in err))
+for d in ENDS.values():
+    os.unlink(os.path.join(d, "wgl1.conf"))
 wt.link_runner = real_runner
 sysm.up.discard("wgl0")
 sysm.take()
@@ -1526,6 +1576,8 @@ check("monitor: reset clears the session figures, not the tunnels' own counters"
 check("alert rate: bits a second and the seconds it must last",
       [(6250000.0, 10.0), (62500.0, 30.0), (125000000.0, 5.0)],
       [wt.parse_rate(x) for x in ("50M", "500k:30", "1Gbit/s:5")])
+check("alert rate: a capital B is bytes a second", [(5000000.0, 30.0), (1250000.0, 10.0), (500000.0, 10.0)],
+      [wt.parse_rate(x) for x in ("5MB:30", "10Mb", "500kB/s")])
 for bad in ("fast", "0", "50X", ""):
     try:
         got = wt.parse_rate(bad)
@@ -2099,6 +2151,25 @@ check("privacy: addresses of both families are found in a line of text, and noth
       [(wt.SHOW.update(private=True), wt.hide_addresses(x), wt.SHOW.update(private=False))[1]
        for x in ("198.51.100.7:40000 -> [2001:db8::7]:41000", "handshake from 2001:db8:1::5",
                  "no handshake for 3m 20s", "has used 83% of its quota (850 MiB of 1.00 GiB)")])
+wt.SHOW["private"] = True
+
+
+class Unnamed:
+    name, key = "", E
+
+
+check("privacy: a key is hidden in a line of text, a peer called by the start of its key is not named by "
+      "it, and a time of day is left alone",
+      ["Removed (unnamed) from wg0", "public key: (hidden)", "suspended until 2027-01-31 18:00:05", "(hidden) at 10:14:50"],
+      [wt.hide_addresses(x, [Unnamed]) for x in ("Removed %s from wg0" % E[:10], "public key: %s" % PA,
+                                                 "suspended until 2027-01-31 18:00:05", "2001:db8::7 at 10:14:50")])
+wt.SHOW.update(private=False, rates="bytes")
+limited = copy.copy(alice_s)
+limited.limit = "16M/4M"
+check("rates: a peer's rate limit is shown in bytes too, where rates are", (True, True),
+      (any("2.0 MB/s to it, 500.0 kB/s from it" in x for x in wt.detail_lines(limited, T0 + 2, 98, 20)),
+       (wt.SHOW.update(rates="bits"), any("16Mbit/s to it, 4Mbit/s from it" in x
+                                          for x in wt.detail_lines(limited, T0 + 2, 98, 20)))[1]))
 bell_m = wt.Monitor()
 for i, d in enumerate((F[0], F[1], "", F[1])):
     bell_m.update(wt.parse_dump(d), cache.load(), T0 + i)

@@ -1,4 +1,4 @@
-.TH WGTRAF 1 "2026-12-18" "wgtraf 0.15.0" "User Commands"
+.TH WGTRAF 1 "2026-12-18" "wgtraf 0.16.0" "User Commands"
 .SH NAME
 wgtraf \- WireGuard tunnel manager and live monitor
 .SH SYNOPSIS
@@ -155,7 +155,10 @@ and needs wgtraf installed. Each end makes its own key.
 .B \-\-routes\-b
 (networks behind each end),
 .BR \-\-up ,
-.BR \-\-boot .
+.BR \-\-boot ,
+.B \-\-psk
+(a preshared key as well: the first end makes it and the second is handed it
+over the SSH connection, never on a command line).
 .TP
 .BI rekey " tunnel"
 Give the tunnel a new key of its own. Every peer must then be given the new
@@ -178,11 +181,17 @@ says otherwise.
 .BR \-\-endpoint ,
 .BR \-\-keepalive ,
 .BR \-\-psk ,
+.B \-\-psk\-stdin
+(the preshared key the other side made, read from standard input),
 .BI \-\-expires " when\fR,\fP"
 .BI \-\-quota " size\fR[\fP/period\fR],\fP"
 .BI \-\-over " rate\fR|\fPsuspend\fR\fP"
 (what is done over the quota: held to a rate, by default 1M, or suspended),
-.BI \-\-limit " rate\fR[\fP/rate\fR].\fP"
+.BI \-\-limit " rate\fR[\fP/rate\fR]\fP"
+(bits a second,
+.BR 20M/5M ;
+with a capital B bytes,
+.BR 2MB ).
 .TP
 .BI "peer set" " tunnel peer"
 Change a peer:
@@ -327,7 +336,9 @@ event when one peer stays at or above
 (bits a second:
 .BR 500k ,
 .BR 50M ,
-.BR 1G )
+.BR 1G ;
+or bytes with a capital B:
+.BR 5MB )
 for
 .I seconds
 (default 10).

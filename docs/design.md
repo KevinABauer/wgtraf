@@ -208,9 +208,14 @@ every host, which also keeps the two ends agreeing about the format.
 `enable` and `up` at each end through the same runner the display uses for
 other hosts, and reads each end's public key and port from what `add` says.
 So a link is two ordinary tunnels, each of which every other command works
-on, and there is nothing to keep in step. Each end generates its own key:
-passing a private or preshared key to the other end would put it on a
-command line, which is why `link` offers no preshared key.
+on, and there is nothing to keep in step. Each end generates its own key,
+and a private key never leaves its machine. A preshared key has to be the
+same at both ends, so one end must tell the other; `link --psk` does it
+without a command line: the first end makes the key (`peer add --psk`, which
+says it, through SSH), and the second is handed it on standard input
+(`peer add --psk-stdin`; the runner's `feed`). A command line is visible to
+every user of both machines for as long as the command runs, and lands in
+shell histories and audit logs; standard input is not and does not.
 
 What `add` says is not trusted for more than it is: the key it reports is
 checked to be a key, the port to be a port, before either goes into the
@@ -295,6 +300,15 @@ masked when drawn, since what an event says is free text with addresses in
 it. The bell does not look at events either, which may have been capped or
 taken by the notifier: the monitor counts trouble as it happens
 (`Monitor.trouble`) and the display rings when the count has grown.
+
+Free text (an event, a message on the status line) is masked by pattern:
+addresses, anything that is the shape of a key, and the start of the key of
+a peer that has no name. A run of hex and colons is only hidden if it really
+is an IPv6 address, or every time of day would be.
+
+Rates are entered in bits unless a capital B says bytes, and always kept in
+bits: the comment in the tunnel's file is the state, and it should mean one
+thing whatever the display is set to.
 
 ## Metrics
 

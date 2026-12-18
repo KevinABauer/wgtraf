@@ -76,7 +76,7 @@ try:
 except ImportError:          # not a Unix: no locking, and no tunnels to manage either
     fcntl = None
 
-VERSION = "0.15.0"
+VERSION = "0.16.0"
 RELEASED = "2026-12-18"
 
 DEFAULT_DIR = "/etc/wireguard"
@@ -176,6 +176,8 @@ SHOW = {"rates": "bits", "private": False}
 ADDRESS_IN_TEXT = re.compile(
     r"\[[0-9A-Fa-f:.]+\](?::\d+)?|\b\d{1,3}(?:\.\d{1,3}){3}(?:/\d+)?(?::\d+)?"
     r"|\b[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{0,4}){2,7}(?:/\d+)?")
+KEY_IN_TEXT = re.compile(r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{43}=")
+FEED = None     # a secret for a command run inside this process, in place of its standard input
 
 DRY = False
 
@@ -227,9 +229,26 @@ def private(text):
     return "(hidden)" if SHOW["private"] and text and text != "-" else text
 
 
-def hide_addresses(text):
-    """A line of text with any address in it hidden, in privacy mode."""
-    return ADDRESS_IN_TEXT.sub("(hidden)", text) if SHOW["private"] else text
+def _hide_address(m):
+    text = m.group(0)
+    if text[0] != "[" and "." not in text:      # colons alone: an IPv6 address, or a time of day
+        try:
+            ipaddress.ip_address(text.partition("/")[0])
+        except ValueError:
+            return text
+    return "(hidden)"
+
+
+def hide_addresses(text, peers=()):
+    """A line of free text as it may be shown: in privacy mode with no address and no key in it, and
+    with no peer called by the start of its key."""
+    if not SHOW["private"]:
+        return text
+    text = KEY_IN_TEXT.sub("(hidden)", ADDRESS_IN_TEXT.sub(_hide_address, text))
+    for p in peers:
+        if not p.name:
+            text = text.replace(p.key[:10], "(unnamed)")
+    return text
 
 
 def fmt_age(sec):
@@ -320,19 +339,21 @@ def parse_quota(text, what="--quota"):
 
 
 def parse_limit(text, what="--limit"):
-    """'10M' or '20M/5M' as (bits a second to the peer, from the peer, the tidy text)."""
+    """'10M' or '20M/5M' as (bits a second to the peer, from the peer, the tidy text). A capital B
+    makes it bytes ('2MB'); the tidy text, which is what is kept, is always in bits."""
     parts = [x.strip() for x in (text or "").split("/")]
     out = []
     for part in parts if len(parts) in (1, 2) else []:
-        m = re.match(r"^(\d{1,12}(?:\.\d{1,6})?)([kmg]?)(?:bit|b)?(?:/s)?\Z", part, re.I)
-        if not m or float(m.group(1)) * RATES[m.group(2).lower()] < 8000:
+        m = re.match(r"^(\d{1,12}(?:\.\d{1,6})?)([kmg]?)(bit|b)?\Z", part, re.I)
+        bits = int(float(m.group(1)) * RATES[m.group(2).lower()] * (8 if m.group(3) == "B" else 1)) if m else 0
+        if bits < 8000 or bits > 10 ** 13:
             out = []
             break
-        out.append((int(float(m.group(1)) * RATES[m.group(2).lower()]),
+        out.append((bits, rate_text(bits) if m.group(3) == "B" else
                     m.group(1) + ("k" if m.group(2).lower() == "k" else m.group(2).upper())))
     if not out:
-        raise Fail("%s: %r is not a rate like 10M, or 20M/5M for what the peer downloads/uploads "
-                   "(bits a second: k, M or G; at least 8k)" % (what, text))
+        raise Fail("%s: %r is not a rate like 10M, or 20M/5M for what the peer downloads/uploads (bits a "
+                   "second: k, M or G, at least 8k; with a capital B, bytes: 2MB)" % (what, text))
     out = out * 2 if len(out) == 1 else out
     return out[0][0], out[1][0], "%s/%s" % (out[0][1], out[1][1])
 
@@ -730,6 +751,11 @@ def check_key(text, what="public key"):
     if key_bytes(text) is None:
         raise Fail("that %s is not a WireGuard key (44 base64 characters)" % what)
     return text.strip()
+
+
+def read_secret(what):
+    """A key handed to this command on its standard input, where no other user of the machine sees it."""
+    return check_key(FEED if FEED is not None else sys.stdin.readline(200), what)
 
 
 def check_int(value, what, low, high):
@@ -1697,13 +1723,20 @@ def feed_sample(line):
                  if isinstance(k, str) and isinstance(v, dict)}}
 
 
-def run_bounded(argv, limit=2 ** 20, timeout=60.0):
+def run_bounded(argv, limit=2 ** 20, timeout=60.0, feed=None):
     """Run a command, taking at most LIMIT bytes of what it says and waiting at most TIMEOUT seconds:
     (exit status, its output, its errors), the status None if it was cut short. For commands run on
-    other hosts, whose answer is not ours to trust."""
-    p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    other hosts, whose answer is not ours to trust. feed: a line or two for its standard input."""
+    p = subprocess.Popen(argv, stdin=subprocess.DEVNULL if feed is None else subprocess.PIPE,
+                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     got, until, whole = {p.stdout: b"", p.stderr: b""}, time.time() + timeout, False
     try:
+        if feed is not None:
+            try:
+                p.stdin.write(feed)
+                p.stdin.close()
+            except OSError:         # it went away without reading: what it said tells why
+                pass
         for pipe in got:
             os.set_blocking(pipe.fileno(), False)
         left = list(got)
@@ -1891,13 +1924,20 @@ class Sources:
                 f.poll(time.time())
             time.sleep(0.05)
 
-    def run(self, host, argv):
-        """Run a wgtraf command on the host a tunnel is on: (it worked, what it said)."""
+    def run(self, host, argv, feed=None):
+        """Run a wgtraf command on the host a tunnel is on: (it worked, what it said). feed: a secret
+        for it, which goes to its standard input and so is never on a command line."""
+        global FEED
         if host in (None, "local"):
-            return run_command(self.dir, argv)
+            FEED = feed
+            try:
+                return run_command(self.dir, argv)
+            finally:
+                FEED = None
         try:
             rc, out, err = run_bounded(self.ssh + ["--", host, "%s %s" % (
-                self.remote_cmd, " ".join(shlex.quote(x) for x in argv))])
+                self.remote_cmd, " ".join(shlex.quote(x) for x in argv))],
+                feed=None if feed is None else (feed + "\n").encode())
         except OSError as e:
             return False, ["%s: %s" % (host, e.strerror or e)]
         if rc is None:
@@ -2679,7 +2719,13 @@ def detail_lines(p, now, width, height):
         top.append(("Used", "%s %s" % (fmt_bytes(p.used), PERIODS["month"])))
     if p.limit:
         down, up = p.limit.split("/")
-        top.append(("Rate limit", "%sbit/s to it, %sbit/s from it" % (down, up)))
+        said = "%sbit/s to it, %sbit/s from it" % (down, up)
+        if SHOW["rates"] == "bytes":
+            try:
+                said = "%s to it, %s from it" % tuple(fmt_rate(bits / 8) for bits in parse_limit(p.limit)[:2])
+            except Fail:
+                pass
+        top.append(("Rate limit", said))
     out = [fit("%-17s %s" % (k, v), width) for k, v in top] + [" " * width]
     pairs = [("Rx now", fmt_rate(p.rx_rate)), ("Tx now", fmt_rate(p.tx_rate)),
              ("Rx session", fmt_bytes(p.srx)), ("Tx session", fmt_bytes(p.stx)),
@@ -2708,12 +2754,14 @@ def event_text(ev):
 # -------------------------------------------------------------------- alerts
 
 def parse_rate(text):
-    """--alert-rate: '50M' or '50M:30' as (bytes a second, seconds held). Bits a second, k, M or G."""
-    m = re.match(r"^(\d+(?:\.\d+)?)([kmg]?)(?:b(?:it)?(?:/s)?)?(?::(\d+(?:\.\d+)?))?$", (text or "").strip(), re.I)
+    """--alert-rate: '50M' or '50M:30' as (bytes a second, seconds held). Bits a second, k, M or G;
+    bytes with a capital B, as in 5MB."""
+    m = re.match(r"^(\d+(?:\.\d+)?)([kmg]?)(b(?:it)?)?(?:/s)?(?::(\d+(?:\.\d+)?))?$", (text or "").strip(), re.I)
     if not m or not float(m.group(1)):
-        raise Fail("--alert-rate: %r is not a rate like 50M or 50M:30 (bits a second, then seconds)" % text)
-    bits = float(m.group(1)) * {"": 1, "k": 1e3, "m": 1e6, "g": 1e9}[m.group(2).lower()]
-    return bits / 8, float(m.group(3)) if m.group(3) else 10.0
+        raise Fail("--alert-rate: %r is not a rate like 50M or 50M:30 (bits a second, or bytes with a "
+                   "capital B as in 5MB; then seconds)" % text)
+    rate = float(m.group(1)) * {"": 1, "k": 1e3, "m": 1e6, "g": 1e9}[m.group(2).lower()]
+    return rate if m.group(3) == "B" else rate / 8, float(m.group(4)) if m.group(4) else 10.0
 
 
 def parse_kinds(text):
@@ -3188,7 +3236,7 @@ class Display:
             self.pin[which] = self.cur[which] > 0
 
     def say(self, text, error=False, seconds=5):
-        text = hide_addresses(text)
+        text = hide_addresses(text, self.mon.peers() if SHOW["private"] else ())
         attr = self.a["err"] | self.c.A_REVERSE if error else self.a["status"] | self.c.A_BOLD
         self.message = (text, attr, time.time() + seconds)
 
@@ -3544,7 +3592,7 @@ class Display:
         self.confirm = ("Change %s: n name, l rate limit, q quota, e expiry, k new key" % p.shown, {
             "k": new_key,
             "n": change("--name", "New name for %s:"),
-            "l": change("--limit", "Rate limit for %s (10M, 20M/5M down/up, none):"),
+            "l": change("--limit", "Rate limit for %s (10M, 20M/5M down/up, 2MB = bytes, none):"),
             "q": change("--quota", "Quota for %s (50G, 2G/day, 20G/week, none):"),
             "e": change("--expires", "%s expires (30d, 2027-01-31, none):")})
 
@@ -4488,8 +4536,10 @@ def cmd_peer_add(a):
     quota = parse_quota(a.quota)[2] if a.quota else None
     over = parse_over(a.over) if a.over else None
     limit = parse_limit(a.limit)[2] if a.limit else None
+    if a.psk and getattr(a, "psk_stdin", False):
+        raise Fail("--psk makes a preshared key and --psk-stdin takes one: not both")
     old = conf.copy()
-    psk = gen_psk() if a.psk else None
+    psk = gen_psk() if a.psk else read_secret("preshared key") if getattr(a, "psk_stdin", False) else None
     s = conf.add_peer(name, public, allowed, endpoint, keepalive, psk)
     s.cset("Expires", iso(expires) if expires else None)
     s.cset("Quota", quota)
@@ -4504,7 +4554,7 @@ def cmd_peer_add(a):
         emit("it expires %s: 'wgtraf due' (the timer, or a running monitor) suspends it then" % local(expires))
     if not private:
         emit("this tunnel's public key, for the other side: %s" % own_public)
-        if psk and not DRY:
+        if psk and a.psk and not DRY:
             emit("preshared key, for the other side: %s" % psk)
         return 0
     if DRY:
@@ -4791,18 +4841,19 @@ def cmd_link(a):
             emit("on %s: wgtraf add %s --address %s/%d%s" % (hosts[i], names[i], ends[i], net.prefixlen,
                                                              " --port %d" % ports[i] if ports[i] else ""))
         for i in (0, 1):
-            emit("on %s: wgtraf peer add %s %s --public-key <%s's> --allowed-ips %s --endpoint %s:<its port>%s"
+            emit("on %s: wgtraf peer add %s %s --public-key <%s's> --allowed-ips %s --endpoint %s:<its port>%s%s"
                  % (hosts[i], names[i], labels[i], hosts[1 - i],
                     ",".join(["%s/%d" % (ends[1 - i], ends[1 - i].max_prefixlen)] + behind[1 - i]), reach[1 - i],
-                    " --keepalive %d" % keep if keep else ""))
+                    " --keepalive %d" % keep if keep else "",
+                    "" if not a.psk else " --psk-stdin (given the key %s made)" % hosts[0] if i else " --psk"))
         for what, wanted in (("enable", a.boot), ("up", a.up)):
             for i in (0, 1) if wanted else ():
                 emit("on %s: wgtraf %s %s" % (hosts[i], what, names[i]))
         return 0
     runner, made, keys = link_runner(a), [], [None, None]
 
-    def on(i, argv, doing):
-        ok, said = runner.run(None if hosts[i] == "local" else hosts[i], argv)
+    def on(i, argv, doing, feed=None):
+        ok, said = runner.run(None if hosts[i] == "local" else hosts[i], argv, feed)
         if not ok:
             raise Fail("%s: %s: %s" % (hosts[i], doing, said[-1] if said else "it failed"))
         return said
@@ -4817,12 +4868,21 @@ def cmd_link(a):
             if not key or not port:
                 raise Fail("%s: the wgtraf there did not say its public key and port: is it this version?" % hosts[i])
             keys[i], ports[i] = check_key(key[0]), check_int(port[0], "its port", 1, 65535)
+        psk = None
         for i in (0, 1):
             j = 1 - i
-            on(i, ["peer", "add", names[i], labels[i], "--public-key", keys[j], "--allowed-ips",
-                   ",".join(["%s/%d" % (ends[j], ends[j].max_prefixlen)] + behind[j]),
-                   "--endpoint", with_port(reach[j], ports[j])] + (["--keepalive", str(keep)] if keep else []),
-               "adding the other end as its peer")
+            said = on(i, ["peer", "add", names[i], labels[i], "--public-key", keys[j], "--allowed-ips",
+                          ",".join(["%s/%d" % (ends[j], ends[j].max_prefixlen)] + behind[j]),
+                          "--endpoint", with_port(reach[j], ports[j])] + (["--keepalive", str(keep)] if keep else [])
+                      + ([] if not a.psk else ["--psk-stdin"] if i else ["--psk"]),
+                      "adding the other end as its peer", psk)
+            if a.psk and not i:
+                # The first end makes the preshared key and says it, over SSH; the second is handed it
+                # on its standard input. It is on no command line and in nothing this command says.
+                told = [x.split(": ", 1)[1].strip() for x in said if x.startswith("preshared key, for the other side: ")]
+                if not told:
+                    raise Fail("%s: the wgtraf there did not say the preshared key it made: is it this version?" % hosts[i])
+                psk = check_key(told[0], "preshared key")
         for what, wanted, doing in (("enable", a.boot, "having it start at boot"), ("up", a.up, "bringing it up")):
             for i in (0, 1) if wanted else ():
                 on(i, [what, names[i]], doing)
@@ -4837,6 +4897,8 @@ def cmd_link(a):
             hosts[i], names[i], ends[i], net.prefixlen, ports[i], labels[i], with_port(reach[1 - i], ports[1 - i])))
     emit("%s" % ("both ends are up: 'ping %s' from %s tries the link" % (ends[1], hosts[0]) if a.up else
                  "made but not up: 'wgtraf up %s' at each end, or link again with --up" % names[0]))
+    if a.psk:
+        emit("a preshared key protects it as well; each end has it in its tunnel's file")
     emit("each end's firewall must let UDP port %s in from the other" % " and ".join(sorted({str(p) for p in ports})))
     return 0
 
@@ -5205,7 +5267,8 @@ def build_parser():
                         help="how often the metrics are brought up to date (default 10)")
         sp.add_argument("--alert-rate", metavar="RATE[:SECONDS]",
                         help="add a 'rate' event when a peer stays at or above RATE (bits a second: "
-                             "500k, 50M, 1G) for SECONDS (default 10), and 'rate-ok' when it ends")
+                             "500k, 50M, 1G; or bytes with a capital B: 5MB) for SECONDS (default 10), "
+                             "and 'rate-ok' when it ends")
 
     def hosting(sp):
         sp.add_argument("--host", action="append", metavar="HOSTS",
@@ -5311,6 +5374,8 @@ def build_parser():
                     "packet this often (default 25; 0 = none)")
     sp.add_argument("--up", action="store_true", help="bring both ends up now")
     sp.add_argument("--boot", action="store_true", help="start both ends at boot")
+    sp.add_argument("--psk", action="store_true", help="a preshared key as well: HOST-A makes it and HOST-B is "
+                    "handed it over the SSH connection, never on a command line")
     sp.add_argument("--ssh", metavar="CMD", help="the SSH command (default: ssh -o BatchMode=yes "
                                                  "-o ConnectTimeout=10)")
     sp.add_argument("--remote-wgtraf", metavar="CMD", help="how wgtraf is run on the other machine (default: wgtraf)")
@@ -5422,6 +5487,8 @@ def build_parser():
     sp.add_argument("--endpoint", metavar="HOST:PORT", help="where this side calls it")
     sp.add_argument("--keepalive", metavar="SECONDS", help="this side sends a keepalive this often")
     sp.add_argument("--psk", action="store_true", help="add a preshared key")
+    sp.add_argument("--psk-stdin", action="store_true", help="add the preshared key read from standard input: "
+                    "the one the other side made")
     sp.add_argument("--expires", metavar="WHEN", help="suspend it by itself after 90m, 12h, 30d or 4w, or at "
                     "a date (2027-01-31, '2027-01-31 18:00'); 'wgtraf due' does it")
     sp.add_argument("--quota", metavar="SIZE[/PERIOD]", help="what it may use, both ways together: 50G, "
@@ -5430,7 +5497,7 @@ def build_parser():
     sp.add_argument("--over", metavar="RATE|suspend", help="what is done when it is over its quota: hold it to "
                     "this rate (default %s; 2M, or 2M/512k down/up), or 'suspend' it" % OVER_DEFAULT)
     sp.add_argument("--limit", metavar="RATE[/RATE]", help="hold it to this rate: 10M, or 20M/5M for what "
-                    "the peer downloads/uploads (bits a second)")
+                    "the peer downloads/uploads (bits a second; with a capital B, bytes: 2MB)")
     sp.add_argument("--server-endpoint", metavar="HOST[:PORT]",
                     help="the public name or address of this side, for the peer's configuration (remembered)")
     sp.add_argument("--client-allowed-ips", action="append", metavar="NET",

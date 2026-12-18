@@ -13,7 +13,7 @@ Python 3 standard library only.
   tunnel.
 
 ```
- wgtraf 0.15.0  WireGuard tunnels                                                   replay  10:14:50
+ wgtraf 0.16.0  WireGuard tunnels                                                   replay  10:14:50
 ┌─ Overall flow ───────────────────────────────────────────────────────────────────────────────────┐
 │Rx now               31.9 Mb/s   Rx history, full scale 44.2 Mb/s                                 │
 │Tx now               14.0 Mb/s      ## ###   ##       #     # #   #  #  #     ####      #    #  # │
@@ -188,10 +188,11 @@ do not tell colours apart).
 
 - **Rates** in bits a second (`1.2 Mb/s`, the default) or bytes a second
   (`150.0 kB/s`), in every table and figure. Rate limits and the alert rate
-  are still given in bits.
+  are given in bits unless written with a capital B (`2MB`).
 - **Privacy** hides endpoints, tunnel addresses and public keys everywhere
   on the screen, in events, and in a screen saved with F2, and calls a peer
-  with no name `(unnamed)` instead of by the start of its key. Names, tunnel
+  with no name `(unnamed)` instead of by the start of its key, also in the
+  messages on the status line. Names, tunnel
   names, ports and figures stay, and a configuration or QR code you ask for
   is still shown. For a screenshot or a shared screen.
 - **Bell** rings the terminal, or flashes it, when a tunnel goes down, a
@@ -265,7 +266,9 @@ gives the first address of the network to the first machine and the second
 to the second, and makes each the other's only peer, with a keepalive. A
 machine is reached over SSH as with `--host`, and needs wgtraf installed;
 `local` is the one you are on. Each end makes its own key, and only the
-public keys are passed between them. `--routes-a` and `--routes-b` name the
+public keys are passed between them. `--psk` adds a preshared key: the first
+end makes it and the second is handed it through the SSH connection, on its
+standard input, so that it is never on a command line at either end. `--routes-a` and `--routes-b` name the
 networks behind each end, which the other then routes into the link. If
 anything fails on the way, what had been made is removed again.
 
@@ -413,6 +416,10 @@ peer, quota or not, and kept in `.wgtraf-usage.json` in the directory, so
 first looks: what a peer used before that is not known. With a look once a
 minute, a peer can overshoot by a minute's traffic, and up to a minute's
 traffic is missed if the tunnel restarts in between.
+
+A rate is in bits a second (`10M`, `512k`, `1G`), as lines are sold. Written
+with a capital B it is in bytes a second (`2MB`, `500kB`); it is kept, and
+shown by `peer list`, as the bits it comes to (`16M`).
 
 **Rate limits** are done by the kernel, not by wgtraf: one policer per peer
 and direction on the tunnel's `clsact` hook (`tc`), covering all of the peer's

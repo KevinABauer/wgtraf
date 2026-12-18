@@ -1,4 +1,4 @@
- wgtraf 0.15.0  WireGuard tunnels                                                   replay  10:14:50
+ wgtraf 0.16.0  WireGuard tunnels                                                   replay  10:14:50
 ┌─ Peer toronto on wg1 ────────────────────────────────────────────────────────────────────────────┐
 │Peer              toronto                                                                         │
 │Tunnel            wg1                                                                             │

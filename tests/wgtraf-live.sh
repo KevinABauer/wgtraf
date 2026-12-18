@@ -230,11 +230,12 @@ printf '%s\n' '#!/bin/sh' 'while [ "${1#-}" != "$1" ]; do shift; [ "$1" = BatchM
 mkdir -p "$TMP/b"
 if [ $UFW = 1 ]; then ufw allow in on wgtv0 to any port 51878 proto udp >/dev/null; ufw allow in on wgl0 >/dev/null; fi
 FAR="--ssh 'sh $TMP/nsssh' --remote-wgtraf 'WGTRAF_DIR=$TMP/b $W'"
-check "link: a tunnel is made at both ends and brought up" sh -c "'$W' link local wgtc $FAR --network 10.90.0.0/30 --port 51878 --endpoint-a $LINK.1 --endpoint-b $LINK.2 --routes-b 10.123.0.0/24 --up"
+check "link: a tunnel is made at both ends and brought up" sh -c "'$W' link local wgtc $FAR --network 10.90.0.0/30 --port 51878 --endpoint-a $LINK.1 --endpoint-b $LINK.2 --routes-b 10.123.0.0/24 --up --psk"
 check "this end has the interface, with the far end as its peer" sh -c "[ \"\$(wg show wgl0 peers | wc -l)\" = 1 ]"
 check "the far end has it too" sh -c "[ \"\$(ip netns exec $NS wg show wgl0 peers | wc -l)\" = 1 ]"
 check "the two ends reach each other through the link" sh -c "for i in 1 2 3 4 5 6 7 8; do ping -c 1 -W 1 10.90.0.2 >/dev/null 2>&1 && exit 0; sleep 0.5; done; exit 1"
 check "and both have had a handshake" sh -c "[ \"\$(wg show wgl0 latest-handshakes | awk '{print \$2}')\" -gt 0 ] && [ \"\$(ip netns exec $NS wg show wgl0 latest-handshakes | awk '{print \$2}')\" -gt 0 ]"
+check "the two ends hold the same preshared key, which the kernel has too" sh -c "a=\$(wg show wgl0 preshared-keys | awk '{print \$2}'); b=\$(ip netns exec $NS wg show wgl0 preshared-keys | awk '{print \$2}'); [ \${#a} = 44 ] && [ \"\$a\" = \"\$b\" ] && grep -q \"PresharedKey = \$a\" /etc/wireguard/wgl0.conf '$TMP/b/wgl0.conf'"
 check "what is behind the far end is routed into the link" sh -c "ip route get 10.123.0.5 | grep -q 'dev wgl0'"
 refuse "a second link of the same name is refused" sh -c "'$W' link local wgtc $FAR --network 10.92.0.0/30 --port 51879 --endpoint-a $LINK.1 --endpoint-b $LINK.2"
 check "and the first is untouched by that" sh -c "ping -c 1 -W 2 10.90.0.2 >/dev/null && [ -e /etc/wireguard/wgl0.conf ] && [ -e '$TMP/b/wgl0.conf' ]"

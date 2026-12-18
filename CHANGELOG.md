@@ -6,6 +6,29 @@ All notable changes to wgtraf. The format follows
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-18
+
+### Added
+- **`link --psk`**: a preshared key for a link. The first end makes it and
+  the second is handed it over the SSH connection on its standard input, so
+  it is on no command line at either end and in nothing `link` prints.
+- **`peer add --psk-stdin`**: add a peer with the preshared key the other
+  side made, read from standard input.
+- **Rates in bytes**: `--limit`, `--over` and `--alert-rate` take bytes a
+  second when written with a capital B (`2MB`, `500kB`). What is kept is the
+  rate in bits, as before. With rates shown in bytes, a peer's rate limit on
+  its detail page is in bytes too.
+
+### Changed
+- A rate written `10MB` used to be read as ten megabits; it is now ten
+  megabytes. `10M`, `10Mb` and `10Mbit` are megabits as before.
+
+### Fixed
+- Privacy mode: a message on the status line about a peer with no name
+  showed the start of its key, and one quoting a public key showed the key.
+  Both are hidden now, and a time of day in a message is no longer taken for
+  an IPv6 address.
+
 ## [0.15.0] - 2026-12-18
 
 ### Added
