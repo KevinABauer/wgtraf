@@ -76,7 +76,7 @@ try:
 except ImportError:          # not a Unix: no locking, and no tunnels to manage either
     fcntl = None
 
-VERSION = "0.16.0"
+VERSION = "0.16.1"
 RELEASED = "2026-12-18"
 
 DEFAULT_DIR = "/etc/wireguard"
@@ -127,12 +127,14 @@ URGENT = ("tun-dn", "down", "rate", "loss")
 SO_TIMESTAMP = getattr(socket, "SO_TIMESTAMP", 29)      # Linux: the kernel's receive time with each packet
 
 # The display's themes. For each part of the screen: foreground, background, and "b" for bold, "r"
-# for reverse, "u" for underline. A theme with no colours at all works on any terminal.
+# for reverse, "u" for underline. A theme with no colours at all works on any terminal. "green/28"
+# is colour 28 where the terminal has 256 of them and plain green where it has not: the eight plain
+# ones have no green or red that reads well on every background.
 THEME_ROLES = ("body", "title", "status", "resp", "ok", "err", "warn", "bar", "head", "sel", "qr")
 THEMES = {
     "blue": ("white on blue, in the manner of iptraf-ng", {
         "body": ("white", "blue", ""), "title": ("yellow", "blue", "b"), "status": ("black", "cyan", ""),
-        "resp": ("cyan", "blue", ""), "ok": ("green", "blue", "b"), "err": ("red", "blue", "b"),
+        "resp": ("cyan", "blue", ""), "ok": ("green", "blue", "b"), "err": ("red/203", "blue", "b"),
         "warn": ("yellow", "blue", "b"), "bar": ("blue", "white", "b"), "head": ("white", "blue", "b"),
         "sel": ("black", "cyan", "b"), "qr": ("white", "black", "b")}),
     "dark": ("light on black, easy on the eyes at night", {
@@ -142,18 +144,18 @@ THEMES = {
         "sel": ("black", "cyan", "b"), "qr": ("white", "black", "b")}),
     "light": ("dark on white, for a bright room or a projector", {
         "body": ("black", "white", ""), "title": ("blue", "white", "b"), "status": ("white", "blue", ""),
-        "resp": ("blue", "white", ""), "ok": ("green", "white", ""), "err": ("red", "white", "b"),
-        "warn": ("magenta", "white", "b"), "bar": ("white", "blue", "b"), "head": ("black", "white", "b"),
+        "resp": ("blue", "white", ""), "ok": ("green/28", "white", ""), "err": ("red/160", "white", "b"),
+        "warn": ("magenta/127", "white", "b"), "bar": ("white", "blue", "b"), "head": ("black", "white", "b"),
         "sel": ("white", "blue", "b"), "qr": ("white", "black", "b")}),
     "green": ("green on black, like an old terminal", {
         "body": ("green", "black", ""), "title": ("green", "black", "b"), "status": ("black", "green", ""),
-        "resp": ("green", "black", ""), "ok": ("green", "black", "b"), "err": ("green", "black", "br"),
-        "warn": ("green", "black", "bu"), "bar": ("black", "green", "b"), "head": ("green", "black", "b"),
+        "resp": ("green", "black", ""), "ok": ("green", "black", "b"), "err": ("green", "black", "bu"),
+        "warn": ("green", "black", "u"), "bar": ("black", "green", "b"), "head": ("green", "black", "b"),
         "sel": ("black", "green", "b"), "qr": ("white", "black", "b")}),
-    "mono": ("no colours, only bold and reverse: for any terminal, and for eyes that do not tell colours apart", {
+    "mono": ("no colours: bold, underline and reverse only", {
         "body": (None, None, ""), "title": (None, None, "b"), "status": (None, None, "r"),
-        "resp": (None, None, ""), "ok": (None, None, ""), "err": (None, None, "br"),
-        "warn": (None, None, "bu"), "bar": (None, None, "r"), "head": (None, None, "b"),
+        "resp": (None, None, ""), "ok": (None, None, "b"), "err": (None, None, "bu"),
+        "warn": (None, None, "u"), "bar": (None, None, "r"), "head": (None, None, "b"),
         "sel": (None, None, "r"), "qr": (None, None, "")}),
 }
 # What the options page offers: (key, title, the choices, a line about each choice).
@@ -161,13 +163,13 @@ OPTIONS = [
     ("theme", "Theme", list(THEMES), {name: THEMES[name][0] for name in THEMES}),
     ("rates", "Rates", ["bits", "bytes"], {
         "bits": "in bits a second, as networks are sold: 1.2 Mb/s",
-        "bytes": "in bytes a second, as files are measured: 150.0 kB/s"}),
+        "bytes": "in bytes a second, as files are: 150.0 kB/s"}),
     ("privacy", "Privacy", ["off", "on"], {
         "off": "endpoints, addresses and keys are shown",
-        "on": "endpoints, addresses and keys are hidden: for a screenshot or a shared screen"}),
+        "on": "endpoints, addresses and keys hidden, for sharing"}),
     ("bell", "Bell", ["off", "bell", "flash"], {
         "off": "trouble is only shown",
-        "bell": "ring when a tunnel goes down, a peer stops answering, or one goes over its quota",
+        "bell": "ring when a tunnel or a peer is in trouble",
         "flash": "flash the screen for the same, without a sound"}),
 ]
 # How things are shown, set from the options (or from --rates and --private): read by the functions
@@ -3030,6 +3032,22 @@ def _stop(*_):
     raise Stop()
 
 
+def theme_plan(name, many):
+    """A theme as curses is to be told it: for each part of the screen (foreground, background,
+    flags), a colour by its name, or by its number where the terminal has 256 (many)."""
+    out = {}
+    for role, (fg, bg, how) in THEMES[name][1].items():
+        if fg is not None:
+            fg, bg = [int(x.partition("/")[2]) if many and "/" in x else x.partition("/")[0] for x in (fg, bg)]
+            if fg == "black":
+                # Most terminals draw bold black as dark grey, which cannot be read on the status
+                # line or the selected row. Colour 16 is black that no terminal brightens; where
+                # there is no such colour, the bold is left off.
+                fg, how = (16, how) if many else (fg, how.replace("b", ""))
+        out[role] = (fg, bg, how)
+    return out
+
+
 def options_path():
     """Where the display remembers its options: per user, as other programs do."""
     base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
@@ -3173,7 +3191,8 @@ class Display:
         colours = {"black": c.COLOR_BLACK, "red": c.COLOR_RED, "green": c.COLOR_GREEN, "yellow": c.COLOR_YELLOW,
                    "blue": c.COLOR_BLUE, "magenta": c.COLOR_MAGENTA, "cyan": c.COLOR_CYAN, "white": c.COLOR_WHITE}
         flags = {"b": c.A_BOLD, "r": c.A_REVERSE, "u": c.A_UNDERLINE}
-        roles = THEMES[name if self.colour else "mono"][1]      # a terminal without colours gets the one without
+        # A terminal without colours gets the theme without.
+        roles = theme_plan(name if self.colour else "mono", self.colour and c.COLORS >= 256)
         self.a = {}
         for i, role in enumerate(THEME_ROLES, 1):
             fg, bg, how = roles[role]
@@ -3181,7 +3200,7 @@ class Display:
             for f in how:
                 attr |= flags[f]
             if fg is not None:
-                c.init_pair(i, colours[fg], colours[bg])
+                c.init_pair(i, colours.get(fg, fg), colours.get(bg, bg))
                 attr |= c.color_pair(i)
             self.a[role] = attr
         self.scr.bkgd(" ", self.a["body"])

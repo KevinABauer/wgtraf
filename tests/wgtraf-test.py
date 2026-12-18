@@ -2088,11 +2088,27 @@ COLOURS = {"black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"
 check("themes: five of them, each saying how every part of the screen looks, in colours curses has",
       (["blue", "dark", "light", "green", "mono"], True, True),
       (list(wt.THEMES), all(sorted(roles) == sorted(wt.THEME_ROLES) for _, roles in wt.THEMES.values()),
-       all((fg in COLOURS and bg in COLOURS) or (fg is None and bg is None) and set(how) <= set("bru")
+       all(((fg is None and bg is None) or (fg.partition("/")[0] in COLOURS and bg in COLOURS
+                                             and (fg.partition("/")[2] or "16").isdigit())) and set(how) <= set("bru")
            for _, roles in wt.THEMES.values() for fg, bg, how in roles.values())))
 check("themes: within one, what is up, what is down and what is a warning never look the same",
       True, all(len({roles[r] for r in ("ok", "err", "warn")}) == 3 for name, (_, roles) in wt.THEMES.items()
                 if name != "mono") and len({wt.THEMES["mono"][1][r] for r in ("body", "err", "warn")}) == 3)
+check("themes: bold black, which terminals draw grey, is never asked for: colour 16 where there are 256 "
+      "colours, no bold where there are 8",
+      (False, ("black", "cyan", ""), (16, "cyan", "b"), False),
+      (any(fg == "black" and "b" in how for name in wt.THEMES for fg, bg, how in wt.theme_plan(name, False).values()),
+       wt.theme_plan("blue", False)["sel"], wt.theme_plan("blue", True)["sel"],
+       any(fg == "black" for name in wt.THEMES for fg, bg, how in wt.theme_plan(name, True).values())))
+check("themes: a colour of the 256 is used where the terminal has them, and its plain name where not",
+      ((28, "white", ""), ("green", "white", ""), (None, None, "bu")),
+      (wt.theme_plan("light", True)["ok"], wt.theme_plan("light", False)["ok"], wt.theme_plan("mono", True)["err"]))
+check("themes: in the two without colours to tell by, a row that is down is not drawn like the row under the cursor",
+      [True, True], [wt.THEMES[n][1]["err"][2] != wt.THEMES[n][1]["sel"][2] and "r" not in wt.THEMES[n][1]["err"][2]
+                     for n in ("green", "mono")])
+check("options: every choice's line fits beside it on the narrowest screen", [],
+      [(key, ch) for key, title, choices, about in wt.OPTIONS for ch in choices
+       if len("%-10s < %s >   %s" % (title, ch, about[ch])) > 70])
 os.environ["XDG_CONFIG_HOME"] = os.path.join(TMP, "config")
 FIRST = {"theme": "blue", "rates": "bits", "privacy": "off", "bell": "off"}
 check("options: with nothing saved, the first choice of each", FIRST, wt.load_options())

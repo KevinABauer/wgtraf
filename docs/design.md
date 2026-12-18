@@ -282,7 +282,18 @@ theme is applied by filling that one dictionary again; nothing that draws
 knows which theme is in use. `mono` has no colours, which makes it both the
 theme for terminals that have none and one that does not depend on telling
 red from green: every theme keeps up, down and warning apart by more than
-hue where it can, and `mono` does it by weight and reverse alone.
+hue where it can, and `mono` does it by weight and underline alone;
+reverse is kept for the row under the cursor and the bars, so that a row
+that is down is never taken for the cursor.
+
+Two things only showed when the themes were looked at in a terminal (run
+each in tmux, `capture-pane -e`, and render the result), not in the text
+snapshots the tests compare. Bold black is drawn dark grey by most
+terminals, since bold means bright to them: `theme_plan` uses colour 16
+where there are 256 colours, which nothing brightens, and drops the bold
+where there are 8. And the eight plain colours have no green that reads on
+white nor red that reads on blue, so a theme may name one of the 256
+(`green/28`) with the plain colour as what a lesser terminal gets.
 
 `OPTIONS` is the list the options page is drawn from: a key, a title, the
 choices and a line about each. Adding an option is adding a row to it and

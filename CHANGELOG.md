@@ -6,6 +6,21 @@ All notable changes to wgtraf. The format follows
 
 ## [Unreleased]
 
+## [0.16.1] - 2026-12-18
+
+### Fixed
+Found by looking at every theme in a real terminal:
+- The selected row and, in `green`, the title bar were bold black on a
+  coloured bar, which most terminals draw as dark grey: hard to read in
+  `blue` and `dark`, unreadable in `green`. Black is now never bold-brightened.
+- `light`: rows that are up were a pale green on white, and headings grey.
+  With 256 colours the theme now uses a dark green, red and magenta.
+- `blue`: rows that are down were pure red on blue; with 256 colours they are
+  a lighter red that can be read.
+- `green` and `mono`: a row that is down was a reverse bar, like the row
+  under the cursor. Down is now bold and underlined, a warning underlined.
+- The options page cut off the longer descriptions on an 80-column screen.
+
 ## [0.16.0] - 2026-12-18
 
 ### Added
