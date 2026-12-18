@@ -1,0 +1,198 @@
+#!/usr/bin/env bash
+# tests/wgtraf-live.sh: wgtraf against the real thing. On a Linux machine you can
+# afford to break, as root, with wireguard-tools, nftables, iproute2, iperf3 and
+# util-linux (script) installed:
+#
+#   sudo tests/wgtraf-live.sh                  # everything
+#   sudo ENDPOINT=203.0.113.7 tests/wgtraf-live.sh   # the server's endpoint, if not the test link itself
+#   sudo SKIP_NAT=1 tests/wgtraf-live.sh       # no forwarding to the Internet (no 1.1.1.1 to reach)
+#
+# It makes a tunnel wgt0 in /etc/wireguard, which must not exist, and a network
+# namespace "wgtc" joined to the host by a veth pair, in which real clients are
+# brought up with wg-quick from the configurations wgtraf hands out. Then it
+# checks, against the kernel and not against wgtraf's own word: that peers are
+# added, suspended, resumed and rekeyed in the running tunnel; that rate limits
+# hold traffic to the rate (measured with iperf3); that a quota suspends and
+# releases; that --nat lets a client out to the Internet; that systemd units are
+# enabled, started and stopped; that ping and doctor see what is there; and that
+# the display draws the real tunnel. Where ufw is active it opens the tunnel's
+# port on the test link (and, for NAT, forwarding from the tunnel) and closes
+# them again. Everything it made is removed at the end, pass or fail.
+set -u
+HERE=$(cd "$(dirname "$0")/.." && pwd)
+W=${WGTRAF:-$HERE/wgtraf}       # WGTRAF=/usr/local/bin/wgtraf tests the installed one
+T=wgt0 NS=wgtc PORT=51877 NET=10.77.0 LINK=10.99.77
+ENDPOINT=${ENDPOINT:-$LINK.1}
+TMP=$(mktemp -d)
+pass=0 fail=0
+UFW=0; command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q "^Status: active" && UFW=1
+
+ok()   { pass=$((pass + 1)); echo "ok    $1"; }
+bad()  { fail=$((fail + 1)); echo "FAIL  $1"; [ -n "${2:-}" ] && echo "      $2" | head -5; }
+check() { local d=$1; shift; local out; if out=$("$@" 2>&1); then ok "$d"; else bad "$d" "$out"; fi; }
+refuse() { local d=$1; shift; local out; if out=$("$@" 2>&1); then bad "$d" "$out"; else ok "$d"; fi; }
+inns() { ip netns exec $NS "$@"; }
+# A ping through the tunnel, tried for a few seconds: a handshake may have to happen first.
+reach() { local i; for i in 1 2 3 4 5 6; do inns ping -c 1 -W 1 "$1" >/dev/null 2>&1 && return 0; sleep 0.5; done; return 1; }
+noreach() { ! inns ping -c 2 -W 1 "$1" >/dev/null 2>&1; }
+# The same after the server has forgotten the client (a resume, a restart): the client only starts a
+# new handshake once it has gone unanswered for about 15 seconds. That is WireGuard, not wgtraf.
+reach_again() { local i; for i in $(seq 1 30); do inns ping -c 1 -W 1 "$1" >/dev/null 2>&1 && return 0; done; return 1; }
+# Megabits a second the client receives (down) or sends (up), by iperf3, over 4 seconds.
+mbit() {
+  local dir=$1 rev=""; [ "$dir" = down ] && rev=-R
+  inns iperf3 -c $NET.1 -p 5277 -t 4 $rev -J 2>/dev/null |
+    python3 -c 'import json,sys; d=json.load(sys.stdin); print(int(d["end"]["sum_received"]["bits_per_second"]/1e6))' 2>/dev/null || echo 0
+}
+between() { [ "$1" -ge "$2" ] && [ "$1" -le "$3" ]; }
+client_up() { inns wg-quick up "$1" >/dev/null 2>&1; }
+client_down() { inns wg-quick down "$1" >/dev/null 2>&1; }
+
+cleanup() {
+  set +e
+  pkill -f "iperf3 -s -B $NET.1" 2>/dev/null
+  for c in "$TMP"/wgtc0.conf "$TMP"/wgtd0.conf; do [ -f "$c" ] && client_down "$c"; done
+  "$W" remove $T --purge >/dev/null 2>&1
+  ip link del $T 2>/dev/null
+  systemctl disable wg-quick@$T.service >/dev/null 2>&1
+  rm -f /etc/wireguard/$T.conf /etc/wireguard/$T.conf.bak
+  nft delete table inet wgtraf_$T 2>/dev/null
+  ip netns del $NS 2>/dev/null
+  ip link del wgtv0 2>/dev/null
+  if [ $UFW = 1 ]; then
+    ufw delete allow in on wgtv0 to any port $PORT proto udp >/dev/null 2>&1
+    ufw delete allow in on $T >/dev/null 2>&1
+    ufw route delete allow in on $T >/dev/null 2>&1
+  fi
+  rm -rf "$TMP"
+}
+trap cleanup EXIT
+
+[ "$(id -u)" = 0 ] || { echo "wgtraf-live: run as root"; exit 2; }
+for c in wg wg-quick ip tc nft iperf3 python3 script; do
+  command -v $c >/dev/null || { echo "wgtraf-live: $c is not installed"; exit 2; }
+done
+[ -e /etc/wireguard/$T.conf ] && { echo "wgtraf-live: /etc/wireguard/$T.conf exists; not touching it"; exit 2; }
+ip link show $T >/dev/null 2>&1 && { echo "wgtraf-live: an interface $T exists; not touching it"; exit 2; }
+
+echo "wgtraf-live: $("$W" --version), kernel $(uname -r), endpoint $ENDPOINT:$PORT, ufw $([ $UFW = 1 ] && echo active || echo off)"
+ip netns add $NS
+ip link add wgtv0 type veth peer name wgtv1
+ip link set wgtv1 netns $NS
+ip addr add $LINK.1/30 dev wgtv0 && ip link set wgtv0 up
+inns ip addr add $LINK.2/30 dev wgtv1 && inns ip link set wgtv1 up && inns ip link set lo up
+inns ip route add default via $LINK.1
+[ $UFW = 1 ] && ufw allow in on wgtv0 to any port $PORT proto udp >/dev/null
+
+# ---------------------------------------------------------------- the tunnel
+check "add --up: the tunnel is made and brought up" "$W" add $T --address $NET.1/24 --port $PORT --endpoint "$ENDPOINT" --up
+check "the kernel has the interface, listening on the port asked for" test "$(wg show $T listen-port)" = $PORT
+check "its file is readable by root only" test "$(stat -c %a /etc/wireguard/$T.conf)" = 600
+check "list shows it up" sh -c "'$W' list | grep -q '^$T  *up '"
+[ $UFW = 1 ] && ufw allow in on $T >/dev/null
+
+# ---------------------------------------------------------------- a peer
+check "peer add -o: a client's configuration is written" "$W" peer add $T client1 -o "$TMP/wgtc0.conf"
+KEY1=$("$W" peer list $T --json | python3 -c 'import json,sys; print([p["public_key"] for p in json.load(sys.stdin) if p["name"]=="client1"][0])')
+check "the running tunnel has the new peer, without a restart" sh -c "wg show $T peers | grep -qxF '$KEY1'"
+check "a real client comes up from that configuration with wg-quick" client_up "$TMP/wgtc0.conf"
+check "and reaches the server through the tunnel" reach $NET.1
+check "the kernel shows a handshake with it" sh -c "[ \"\$(wg show $T latest-handshakes | awk '{print \$2}')\" -gt 0 ]"
+check "status says it is up" sh -c "'$W' status --seconds 0 --json | python3 -c 'import json,sys; t=json.load(sys.stdin)[\"tunnels\"]; p=[p for x in t for p in x[\"peers\"] if p[\"name\"]==\"client1\"][0]; sys.exit(0 if p[\"state\"]==\"up\" and p[\"endpoint\"] else 1)'"
+check "status --ping times a round trip through the tunnel" sh -c "'$W' status --ping --seconds 3 --json | python3 -c 'import json,sys; t=json.load(sys.stdin)[\"tunnels\"]; p=[p for x in t for p in x[\"peers\"] if p[\"name\"]==\"client1\"][0]; sys.exit(0 if isinstance(p[\"ping\"], float) and 0 < p[\"ping\"] < 0.5 else 1)'"
+check "doctor finds nothing wrong with it" "$W" doctor $T client1
+check "doctor: it answers ping" sh -c "'$W' doctor $T client1 | grep -q 'answers ping'"
+check "check finds nothing wrong with the file" "$W" check $T
+
+# ---------------------------------------------------------------- the display, on the real tunnel
+script -qec "env TERM=xterm-256color LINES=30 COLUMNS=100 '$W' monitor --snapshot '$TMP/screen.txt' --snapshot-after 2.5 --save-dir '$TMP'" /dev/null >/dev/null 2>&1
+check "the display draws the real tunnel and its peer" sh -c "grep -q '│$T ' '$TMP/screen.txt' && grep -q 'client1' '$TMP/screen.txt' && grep -q '$LINK.2:' '$TMP/screen.txt'"
+script -qec "env TERM=xterm-256color LINES=30 COLUMNS=100 '$W' monitor --page traffic --ping --snapshot '$TMP/traffic.txt' --snapshot-after 3.5 --save-dir '$TMP'" /dev/null >/dev/null 2>&1
+check "the traffic page lists it as a user" sh -c "grep -q 'Top users' '$TMP/traffic.txt' && grep -q 'client1' '$TMP/traffic.txt'"
+
+# ---------------------------------------------------------------- suspend, resume
+( timeout 12 "$W" watch --interval 1 > "$TMP/events.txt" 2>&1 & )
+sleep 2
+check "suspend: the peer is taken out of the running tunnel" sh -c "'$W' suspend $T client1 >/dev/null && ! wg show $T peers | grep -qxF '$KEY1'"
+check "and the client can no longer reach the server" noreach $NET.1
+check "the file keeps it, commented out" grep -q "^#suspended# PublicKey = $KEY1" /etc/wireguard/$T.conf
+sleep 2
+check "resume: it is back in the running tunnel" sh -c "'$W' resume $T client1 >/dev/null && wg show $T peers | grep -qxF '$KEY1'"
+check "and the client reaches the server again, once it has made a new handshake" reach_again $NET.1
+sleep 3
+check "watch reported the suspension and the return as events" sh -c "grep -q ' client1 susp ' '$TMP/events.txt' && grep -q ' client1 resume ' '$TMP/events.txt'"
+
+# ---------------------------------------------------------------- rate limits, measured
+iperf3 -s -B $NET.1 -p 5277 -D >/dev/null 2>&1; sleep 0.5
+FREE=$(mbit down)
+check "without a limit the tunnel carries well over 100 Mb/s (it carried $FREE)" test "$FREE" -gt 100
+check "peer set --limit 20M/5M is accepted by the kernel" "$W" peer set $T client1 --limit 20M/5M
+check "the kernel has a policer on each direction" sh -c "[ \"\$(tc filter show dev $T egress | grep -c police)\" -ge 1 ] && [ \"\$(tc filter show dev $T ingress | grep -c police)\" -ge 1 ]"
+DOWN=$(mbit down); UP=$(mbit up)
+check "what the client downloads is held near 20 Mb/s (measured $DOWN)" between "$DOWN" 12 23
+check "what it uploads is held near 5 Mb/s (measured $UP)" between "$UP" 2 6
+check "the tunnel's file has a PostUp line so the limits survive a restart" grep -q "^PostUp = .* limits %i || true" /etc/wireguard/$T.conf
+check "restart: the tunnel comes back with the limits in place" sh -c "'$W' restart $T >/dev/null && [ \"\$(tc filter show dev $T egress | grep -c police)\" -ge 1 ]"
+reach_again $NET.1; pkill -f "iperf3 -s -B $NET.1"; iperf3 -s -B $NET.1 -p 5277 -D >/dev/null 2>&1; sleep 0.5
+AGAIN=$(mbit down)
+check "and still holds after the restart (measured $AGAIN)" between "$AGAIN" 12 23
+check "limits --show prints the kernel's counters" sh -c "'$W' limits $T --show | grep -q police"
+check "peer set --limit none takes the policers away" sh -c "'$W' peer set $T client1 --limit none >/dev/null && ! tc filter show dev $T egress | grep -q police"
+OPEN=$(mbit down)
+check "and the tunnel is fast again (it carried $OPEN)" test "$OPEN" -gt 100
+
+# ---------------------------------------------------------------- a quota
+"$W" due --quiet >/dev/null 2>&1
+check "peer set --quota 20M/day" "$W" peer set $T client1 --quota 20M/day
+"$W" due --quiet >/dev/null 2>&1
+inns iperf3 -c $NET.1 -p 5277 -n 30M >/dev/null 2>&1
+check "due: a peer that has used more than its quota is suspended" sh -c "'$W' due | grep -q 'client1 on $T is over its quota'"
+check "the kernel no longer has it" sh -c "! wg show $T peers | grep -qxF '$KEY1'"
+refuse "resume refuses while it is over" "$W" resume $T client1
+check "usage shows what it used, over 100% of the quota" sh -c "'$W' usage $T | grep client1 | grep -Eq '1[0-9]{2}%|[2-9][0-9]{2}%'"
+check "usage --reset lets it go, and says so" sh -c "'$W' usage $T --reset client1 | grep -q 'client1 on $T resumed'"
+check "the kernel has it again" sh -c "wg show $T peers | grep -qxF '$KEY1'"
+check "and the client reaches the server again" reach_again $NET.1
+"$W" peer set $T client1 --quota none >/dev/null
+
+# ---------------------------------------------------------------- a new key
+check "peer rekey: a new configuration is written" "$W" peer rekey $T client1 -o "$TMP/rekeyed.conf"
+check "the client's old key no longer gets through" noreach $NET.1
+client_down "$TMP/wgtc0.conf"; cp "$TMP/rekeyed.conf" "$TMP/wgtc0.conf"
+check "with the new configuration it does" sh -c "ip netns exec $NS wg-quick up '$TMP/wgtc0.conf' >/dev/null 2>&1 && for i in 1 2 3 4 5 6; do ip netns exec $NS ping -c 1 -W 1 $NET.1 >/dev/null 2>&1 && exit 0; sleep 0.5; done; exit 1"
+
+# ---------------------------------------------------------------- systemd
+check "enable: systemd will start it at boot" sh -c "'$W' enable $T >/dev/null && systemctl is-enabled --quiet wg-quick@$T.service"
+check "down, then up, go through systemd's unit" sh -c "'$W' down $T >/dev/null && ! ip link show $T >/dev/null 2>&1 && '$W' up $T >/dev/null && systemctl is-active --quiet wg-quick@$T.service && ip link show $T >/dev/null"
+check "suspend TUNNEL: down, and not started at boot" sh -c "'$W' suspend $T >/dev/null && ! ip link show $T >/dev/null 2>&1 && ! systemctl is-enabled --quiet wg-quick@$T.service"
+refuse "up refuses a suspended tunnel" "$W" up $T
+check "doctor says why it is not working" sh -c "'$W' doctor $T | grep -q 'is suspended'"
+check "resume TUNNEL: up, and started at boot again" sh -c "'$W' resume $T >/dev/null && ip link show $T >/dev/null && systemctl is-enabled --quiet wg-quick@$T.service"
+check "the client reaches the server again" reach_again $NET.1
+
+# ---------------------------------------------------------------- out to the Internet
+if [ -z "${SKIP_NAT:-}" ]; then
+  client_down "$TMP/wgtc0.conf"
+  check "set --nat on, and a restart" sh -c "'$W' set $T --nat on >/dev/null && '$W' restart $T >/dev/null"
+  check "nftables has the tunnel's own table, masquerading" sh -c "nft list table inet wgtraf_$T | grep -q masquerade"
+  check "forwarding is switched on" test "$(cat /proc/sys/net/ipv4/ip_forward)" = 1
+  if [ $UFW = 1 ]; then
+    check "doctor says that ufw does not forward from the tunnel" sh -c "'$W' doctor $T | grep -q 'ufw route allow in on $T'"
+    ufw route allow in on $T >/dev/null
+    check "and no longer, once it does" sh -c "! '$W' doctor $T | grep -q 'ufw route allow'"
+  fi
+  check "peer add --full-tunnel: a client that sends everything through" "$W" peer add $T client2 --full-tunnel -o "$TMP/wgtd0.conf"
+  check "it comes up" client_up "$TMP/wgtd0.conf"
+  check "and reaches the Internet through the tunnel and this host" reach 1.1.1.1
+  check "the server counted that traffic for client2" sh -c "'$W' status --seconds 0 --json | python3 -c 'import json,sys; t=json.load(sys.stdin)[\"tunnels\"]; p=[p for x in t for p in x[\"peers\"] if p[\"name\"]==\"client2\"][0]; sys.exit(0 if p[\"rx\"] > 0 and p[\"tx\"] > 0 else 1)'"
+  client_down "$TMP/wgtd0.conf"
+  check "set --nat off takes the table away at once, with no restart" sh -c "'$W' set $T --nat off >/dev/null && ! nft list table inet wgtraf_$T >/dev/null 2>&1"
+  check "and it stays away over a restart" sh -c "'$W' restart $T >/dev/null && ! nft list table inet wgtraf_$T >/dev/null 2>&1"
+fi
+
+# ---------------------------------------------------------------- the end of it
+check "remove --purge: the interface, the unit and the file are gone" sh -c "'$W' remove $T --purge >/dev/null && ! ip link show $T >/dev/null 2>&1 && ! systemctl is-enabled --quiet wg-quick@$T.service && [ ! -e /etc/wireguard/$T.conf ]"
+
+echo
+echo "$pass passed, $fail failed"
+[ $fail = 0 ]

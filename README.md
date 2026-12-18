@@ -13,7 +13,7 @@ Python 3 standard library only.
   tunnel.
 
 ```
- wgtraf 0.9.2  WireGuard tunnels                                                   replay  10:14:50
+ wgtraf 0.9.3  WireGuard tunnels                                                   replay  10:14:50
 ┌─ Overall flow ───────────────────────────────────────────────────────────────────────────────────┐
 │Rx now               31.9 Mb/s   Rx history, full scale 44.2 Mb/s                                 │
 │Tx now               14.0 Mb/s      ## ###   ##       #     # #   #  #  #     ####      #    #  # │
@@ -80,7 +80,14 @@ file gets `PostUp` lines that switch forwarding on and add an nftables table
 of the tunnel's own that masquerades what comes in from the tunnel, and a
 `PostDown` line that removes it. Leave it out for a tunnel that only joins
 networks. (`wgtraf set wg0 --nat on|off` changes it later; the UDP port still
-has to be open in the host's own firewall.)
+has to be open in the host's own firewall.) With `ufw`, three rules are
+needed, and `wgtraf doctor wg0` names whichever is missing:
+
+```sh
+ufw allow 51820/udp            # peers can reach the tunnel
+ufw allow in on wg0            # and this host, through it
+ufw route allow in on wg0      # and, with --nat, the Internet beyond it
+```
 
 `peer add` picks the next free address in the tunnel's network, makes the
 peer's key pair, adds the peer to the running tunnel, and prints the peer's
@@ -284,6 +291,11 @@ The display takes the same four options. A unit file for systemd is in
 
 Do not suspend the tunnel you are logged in through.
 
+A resumed peer is back in the tunnel at once, but its own side does not know
+the server forgot it: it starts a new handshake only after about 15 seconds
+without an answer (sooner if it was already retrying). That delay is
+WireGuard's, and the same follows a restart of the tunnel.
+
 ## Expiry and timed suspension
 
 ```sh
@@ -430,11 +442,17 @@ command that plays it.
 ## Tests
 
 ```sh
-make test          # python3 tests/wgtraf-test.py
+make test                    # python3 tests/wgtraf-test.py
+sudo tests/wgtraf-live.sh    # against the real kernel, on a machine you can afford to break
 ```
 
-No root, network or WireGuard needed: the system commands are replaced by a
-recorder, and the display is drawn in a pty from a replay and read back.
+The first needs no root, network or WireGuard: the system commands are
+replaced by a recorder, and the display is drawn in a pty from a replay and
+read back. The second makes a real tunnel and real clients in a network
+namespace and checks wgtraf against the kernel itself: peers added, suspended,
+resumed and rekeyed in the running tunnel, rate limits measured with iperf3,
+a quota used up, NAT out to the Internet, systemd, ping, doctor and the
+display. It removes everything it made.
 See [docs/design.md](docs/design.md) for how it is put together.
 
 ## Licence

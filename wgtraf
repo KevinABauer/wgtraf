@@ -73,7 +73,7 @@ try:
 except ImportError:          # not a Unix: no locking, and no tunnels to manage either
     fcntl = None
 
-VERSION = "0.9.2"
+VERSION = "0.9.3"
 RELEASED = "2026-12-18"
 
 DEFAULT_DIR = "/etc/wireguard"
@@ -355,8 +355,21 @@ def layout(cols, width):
     return [(c[0], w, c[3]) for c, w in zip(chosen, widths)]
 
 
+def tunnel_label(name, width):
+    """A tunnel's name for a column WIDTH wide. On another host it is HOST:TUNNEL: the login name is
+    left off, and if it still does not fit it is the host that is cut, never the tunnel."""
+    host, colon, tunnel = name.rpartition(":")
+    if not colon:
+        return name
+    host = host.rpartition("@")[2]
+    if len(host) + 1 + len(tunnel) > width:
+        host = host[:max(width - len(tunnel) - 2, 1)] + "~"
+    return host + ":" + tunnel
+
+
 def render(spec, values, width):
-    return fit(" ".join(cell(values.get(t, ""), w, r) for t, w, r in spec), width)
+    return fit(" ".join(cell(tunnel_label(str(values.get(t, "")), w) if t == "Tunnel" else values.get(t, ""), w, r)
+                        for t, w, r in spec), width)
 
 
 def header(spec, width):
@@ -1091,6 +1104,14 @@ def tidy_hook(conf):
 NAT_MARK = "# wgtraf nat"
 
 
+def nat_table(iface):
+    """The name of the nftables table that does a tunnel's NAT."""
+    table = "wgtraf_" + re.sub(r"[^A-Za-z0-9_]", "_", iface)
+    if table != "wgtraf_" + iface:          # wg-a and wg_a must not end up sharing a table
+        table += "_%04x" % (zlib.crc32(iface.encode()) & 0xffff)
+    return table
+
+
 def has_nat(conf):
     return any(NAT_MARK in line for line in conf.interface.lines)
 
@@ -1103,9 +1124,7 @@ def set_nat(conf, iface, on):
     it.lines = [line for line in it.lines if NAT_MARK not in line]
     if not on:
         return
-    table = "wgtraf_" + re.sub(r"[^A-Za-z0-9_]", "_", iface)
-    if table != "wgtraf_" + iface:          # wg-a and wg_a must not end up sharing a table
-        table += "_%04x" % (zlib.crc32(iface.encode()) & 0xffff)
+    table = nat_table(iface)
     knobs = ["net.ipv4.ip_forward=1"] if any(i.version == 4 for i in iface_networks(conf)) else []
     if any(i.version == 6 for i in iface_networks(conf)):
         knobs.append("net.ipv6.conf.all.forwarding=1")
@@ -1767,15 +1786,17 @@ class Health:
     """How one peer has been answering ping."""
 
     def __init__(self):
-        self.results = collections.deque(maxlen=20)     # round-trip times, None for no answer
-        self.rtt = self.avg = None
+        self.results = collections.deque(maxlen=20)     # per echo: its round trip, True if answered
+        self.rtt = self.avg = None                      # but not timed, None if not answered
         self.misses = 0
         self.ever = self.lost = False
 
     def hit(self, rtt):
-        self.results.append(rtt)
-        self.rtt = rtt
-        self.avg = rtt if self.avg is None else 0.8 * self.avg + 0.2 * rtt
+        """An answer. rtt: the round trip in seconds, or None where it could not be timed."""
+        self.results.append(True if rtt is None else rtt)
+        if rtt is not None:
+            self.rtt = rtt
+            self.avg = rtt if self.avg is None else 0.8 * self.avg + 0.2 * rtt
         self.misses, self.ever = 0, True
 
     def miss(self):
@@ -1810,13 +1831,14 @@ class Prober:
     """Pings addresses inside the tunnels, one echo each per round, without waiting for the answers:
     they are collected at the next round, timed by the kernel's own receive time."""
     TIMEOUT, LOST_AFTER, MAX_READ = 2.0, 5, 4000
+    WARM = 0.2      # seconds after a socket is opened in which the kernel's receive times cannot be trusted
 
     def __init__(self, opener=None, clock=time.time):
         self.token = os.urandom(8)          # in every echo, so that only our own answers count
         self.ident = os.getpid() & 0xFFFF
         self.seq = 0
         self.opener, self.clock = opener or self.open, clock
-        self.socks, self.sent, self.stats = {}, {}, {}
+        self.socks, self.sent, self.stats, self.opened = {}, {}, {}, {}
         self.error = None
 
     @staticmethod
@@ -1841,6 +1863,7 @@ class Prober:
 
     def sock(self, version):
         if version not in self.socks:
+            self.opened[version] = self.clock()
             try:
                 self.socks[version] = self.opener(version)
             except OSError as e:
@@ -1859,12 +1882,13 @@ class Prober:
         if ip.version == 4:                 # for IPv6 the kernel fills the checksum in
             packet = packet[:2] + struct.pack("!H", icmp_checksum(packet)) + packet[4:]
         health = self.stats.setdefault(key, Health())       # known from the first echo on, answer or not
+        left = self.clock()         # before it goes: on a fast path the answer is back before sendto returns
         try:
             got[0].sendto(packet, (str(ip), 0))
         except OSError:
             health.miss()
             return
-        self.sent[self.seq] = (key, self.clock(), ip)
+        self.sent[self.seq] = (key, left, ip)
 
     def read(self, now):
         """Take the answers that have come in; returns whose they were."""
@@ -1875,8 +1899,8 @@ class Prober:
                     data, anc, _, source = got[0].recvmsg(2048, 128)
                 except OSError:             # nothing more to read
                     break
-                when = now
-                for level, kind, cdata in anc:
+                when = None                 # when the kernel received it: the only time worth having, since
+                for level, kind, cdata in anc:      # we read up to a whole round after it arrived
                     if level == socket.SOL_SOCKET and kind == SO_TIMESTAMP and len(cdata) >= struct.calcsize("ll"):
                         sec, usec = struct.unpack("ll", cdata[:struct.calcsize("ll")])
                         when = sec + usec / 1e6
@@ -1892,7 +1916,10 @@ class Prober:
                     same = False
                 if same:
                     del self.sent[seq]
-                    self.stats.setdefault(hit[0], Health()).hit(max(when - hit[1], 0.0))
+                    # Just after a socket is opened the kernel is not stamping yet, and stamps such a
+                    # packet when it is read instead: an answer from then is an answer, but not a time.
+                    timed = when is not None and hit[1] - self.opened.get(version, 0.0) >= self.WARM
+                    self.stats.setdefault(hit[0], Health()).hit(max(when - hit[1], 0.0) if timed else None)
                     out.append(hit[0])
         return out
 
@@ -1926,19 +1953,21 @@ class Prober:
 
 
 def ping(addr, count=3, spread=1.0):
-    """Ping an address a few times and wait for the answers: their round-trip times, in seconds.
-    None when this process may not ping at all."""
+    """Ping an address a few times and wait for the answers: one entry per answer, its round trip
+    in seconds, or None for an answer that could not be timed. None when this process may not ping."""
     p = Prober()
     try:
+        p.sock(ipaddress.ip_address(addr).version)
+        if p.error:
+            return None
+        time.sleep(p.WARM + 0.05)       # let the kernel start stamping what this socket receives
         for _ in range(count):
             p.tick({"it": addr})
             time.sleep(spread / count)
         time.sleep(0.3)
         p.read(time.time())
-        if p.error:
-            return None
         h = p.stats.get("it")
-        return [r for r in h.results if r is not None] if h else []
+        return [None if r is True else r for r in h.results if r is not None] if h else []
     finally:
         p.close()
 
@@ -1948,7 +1977,7 @@ def fmt_ping(h):
         return "-"
     if h.rtt is not None:
         return fmt_ms(h.rtt)
-    return "lost" if h.misses else "..."
+    return "lost" if h.misses else "ok" if h.ever else "..."
 
 
 class PeerStat:
@@ -2220,7 +2249,7 @@ class Monitor:
             all_tx += t_tx
         self.rx_rate = sum(t.rx_rate for t in self.tunnels.values())
         self.tx_rate = sum(t.tx_rate for t in self.tunnels.values())
-        self.namew = min(max([len(n) for n in self.tunnels] + [7]), 13) if times is not None else 7
+        self.namew = min(max([len(tunnel_label(n, 99)) for n in self.tunnels] + [7]), 13) if times is not None else 7
         self.srx += all_rx
         self.stx += all_tx
         if not first:
@@ -2465,6 +2494,8 @@ def detail_lines(p, now, width, height):
         if h.rtt is not None:
             said = "%s now, %s on average, %d%% of the last %d lost" % (fmt_ms(h.rtt), fmt_ms(h.avg or h.rtt),
                                                                        h.loss or 0, h.count)
+        elif h.ever and not h.misses:
+            said = "answers; not timed yet"
         elif h.ever:
             said = "no answer to the last %d, though it answered before" % h.misses
         else:
@@ -2874,7 +2905,7 @@ class Display:
             return
         left = " wgtraf %s  WireGuard tunnels" % VERSION
         if self.sources and self.sources.multi:
-            left += " on %d hosts" % len(self.sources.hosts)
+            left += " on %d host%s" % (len(self.sources.hosts), "" if len(self.sources.hosts) == 1 else "s")
         if self.readonly:
             right = "replay  %s " % time.strftime("%H:%M:%S", time.localtime(self.now()))
         else:
@@ -3584,14 +3615,17 @@ def cmd_watch(a):
 
 def sample(a):
     mon, cache = Monitor(a.interface), ConfCache(a.dir)
-    a.interval = max(a.seconds, 0.2) if a.seconds > 0 else 1.0
+    # With ping on, three samples over the time asked for: the first echo goes out with the first
+    # sample, and its answer is not timed (see Prober.WARM), so the third is the first with a time.
+    steps = (3 if getattr(a, "ping", False) else 1) if a.seconds > 0 else 0
+    a.interval = max(a.seconds / max(steps, 1), 0.2) if a.seconds > 0 else 1.0
     sources = Sources(a, cache)
     mon.set_ping(getattr(a, "ping", False), sources.local)
     try:
         sources.ready()
-        for again in (False, True) if a.seconds > 0 else (False,):
-            if again:
-                time.sleep(a.seconds + (0.3 if sources.feeds else 0))
+        for step in range(steps + 1):
+            if step:
+                time.sleep(a.seconds / steps + (0.3 if sources.feeds and step == steps else 0))
             dump, confs, usage, times, errors = sources.collect(time.time())
             mon.update(dump, confs, time.time(), usage, times, sources.health)
         for line in errors:
@@ -3811,8 +3845,13 @@ def cmd_set(a):
     if a.nat is not None:
         if a.nat == "on" and not shutil.which("nft"):
             raise Fail("--nat needs nftables (the nft command)")
+        had = has_nat(conf)
         set_nat(conf, a.iface, a.nat == "on")
-        restart = True
+        restart = a.nat == "on"
+        if had and a.nat == "off" and a.iface in up_ifaces():
+            # The line that would have removed the table at the next 'down' has just left the file:
+            # take the table away now, or the tunnel goes on masquerading with nothing to stop it.
+            run(["nft", "delete", "table", "inet", nat_table(a.iface)], mutate=True, check=False)
     if not save(a.dir, a.iface, conf):
         emit("%s: nothing to change" % a.iface)
         return 0
@@ -4304,6 +4343,18 @@ def doctor(d, iface, ident=None):
     if live["port"]:
         say("note", "UDP port %s must be open in this host's firewall, and forwarded to it if it is behind "
                     "NAT (not something wgtraf can see)" % live["port"])
+    rc, text = run(["ufw", "status"], check=False)
+    if rc == 0 and "Status: active" in text:
+        rules = [x for x in text.split("\n") if "ALLOW" in x]
+        if live["port"] and not any(re.search(r"\b%s(/udp)?\b" % live["port"], x.split("ALLOW")[0]) for x in rules):
+            say("warn", "ufw is active and has no rule for UDP port %s: peers cannot reach this tunnel" % live["port"],
+                "'ufw allow %s/udp' opens it" % live["port"])
+        if not any(re.search(r"\bon %s\b" % re.escape(iface), x) or "Anywhere on %s" % iface in x for x in rules):
+            say("note", "ufw is active and has no rule for traffic arriving from %s: peers reach nothing on this "
+                        "host but what other rules allow" % iface, "'ufw allow in on %s' lets them in" % iface)
+        if has_nat(conf) and not any("FWD" in x and iface in x for x in rules):
+            say("warn", "ufw is active and does not forward from %s: its peers cannot get out through this host, "
+                        "NAT or not" % iface, "'ufw route allow in on %s' lets them" % iface)
     rc, text = run(["timedatectl", "show", "-p", "NTPSynchronized", "--value"], check=False)
     if rc == 0 and text.strip() == "no":
         say("warn", "this host's clock is not synchronised",
@@ -4387,7 +4438,8 @@ def doctor(d, iface, ident=None):
             if times is None:
                 say("note", "could not ping %s: this needs root" % host)
             elif times:
-                say("ok", "%s answers ping in %s" % (host, fmt_ms(min(times))))
+                known = [t for t in times if t is not None]
+                say("ok", "%s answers ping%s" % (host, " in " + fmt_ms(min(known)) if known else ""))
             else:
                 say("warn", "%s does not answer ping, although the handshake is recent" % host,
                     "either nothing passes inside the tunnel: check that the peer's own AllowedIPs include this "

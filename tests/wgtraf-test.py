@@ -1007,6 +1007,7 @@ class Sock:
 tick = [1000.0]
 s4, s6 = Sock(), Sock()
 pr = wt.Prober(opener=lambda v: (s4 if v == 4 else s6, True), clock=lambda: tick[0])
+pr.WARM = 0.0
 WHO = {"a": "10.0.0.2", "b": "10.0.0.3", "c": "fd00::4"}
 pr.tick(WHO)
 check("ping: one echo request to each address, with a good checksum, IPv6 on its own socket",
@@ -1023,6 +1024,28 @@ check("ping: the round trip is timed by the kernel's receive time, not by when t
                           pr.stats.get("b") and pr.stats["b"].rtt, pr.stats["a"].loss))
 check("ping: how it is shown", ["12ms", "-", "..."], [wt.fmt_ping(pr.stats["a"]), wt.fmt_ping(None),
                                                         wt.fmt_ping(wt.Health())])
+cold_sock = Sock()
+cold = wt.Prober(opener=lambda v: (cold_sock, True), clock=lambda: tick[0])
+cold.tick({"a": "10.0.0.2"})
+cold_sock.answer(cold_sock.out[0][0], tick[0] + 0.9)        # stamped late: the kernel was not stamping yet
+tick[0] += 1
+cold.tick({"a": "10.0.0.2"})
+first = (cold.stats["a"].ever, cold.stats["a"].rtt, wt.fmt_ping(cold.stats["a"]), cold.stats["a"].loss)
+cold_sock.answer(cold_sock.out[1][0], tick[0] + 0.004)
+tick[0] += 1
+cold.tick({"a": "10.0.0.2"})
+check("ping: an answer to an echo sent as the socket was opened is an answer, but its time is not believed",
+      ((True, None, "ok", 0), "4ms"), (first, wt.fmt_ping(cold.stats["a"])))
+late = Sock()
+quick = wt.Prober(opener=lambda v: (late, True), clock=lambda: tick[0])
+quick.WARM = 0.0
+quick.tick({"a": "10.0.0.2"})
+packet = late.out[0][0]
+late.inbox.append((b"\x45" + b"\0" * 19 + bytes([0]) + packet[1:], [], 0, ("10.0.0.2", 0)))    # no receive time at all
+tick[0] += 1
+quick.tick({"a": "10.0.0.2"})
+check("ping: without the kernel's receive time there is no round trip to report, only an answer",
+      (True, None), (quick.stats["a"].ever, quick.stats["a"].rtt))
 changes = []
 for i in range(2, 9):
     tick[0] = 1000.0 + i
@@ -1051,8 +1074,8 @@ check("ping: not allowed to ping is said once, not fatal", ([], "ping: Operation
       (pr.tick(WHO), pr.error))
 times = wt.ping("127.0.0.1", 2, 0.2) if os.name == "posix" and os.geteuid() == 0 else None
 if times is not None:
-    check("ping: this host answers on its own loopback, for real", (2, True),
-          (len(times), all(0 <= t < 0.5 for t in times)))
+    check("ping: this host answers on its own loopback, for real, in a time that is one", (2, True),
+          (len(times), all(t is not None and 0 < t < 0.05 for t in times)))
 else:
     print("skip  a real ping: needs root on a Unix, and the right to open a raw socket")
 
@@ -1286,6 +1309,7 @@ mon.update(wt.parse_dump(reset), confs, T0 + 210)
 tick[0] = float(T0 + 211)
 s4 = Sock()
 mon.prober = wt.Prober(opener=lambda v: (s4, True), clock=lambda: tick[0])
+mon.prober.WARM = 0.0
 awake = frame(iface(), peer(PA, "198.51.100.99:41000", "10.8.0.2/32", T0 + 200, 10, 20),
               peer(PB, "203.0.113.9:51820", "10.8.0.3/32", T0 + 2, 1500, 500, "25"))
 mon.update(wt.parse_dump(awake), confs, T0 + 211)
@@ -1646,6 +1670,7 @@ check("hook: what a command is told is kept to a sensible length", 256,
 pinger = wt.Monitor()
 sent_to = Sock()
 pinger.prober = wt.Prober(opener=lambda v: (sent_to, True), clock=lambda: float(T0))
+pinger.prober.WARM = 0.0
 pinger.pinging = True
 ld = wt.parse_dump(frame(iface(), peer(PA, "198.51.100.7:40000", "10.8.0.2/32", T0 - 5, 1, 2)))
 ed = wt.parse_dump(frame(iface(), peer(PB, "198.51.100.8:40000", "192.168.1.1/32", T0 - 5, 1, 2)))
@@ -1700,6 +1725,12 @@ check("monitor: a peer in a file whose key is not a key is not a peer, and canno
       [p.label for p in m9.peers()])
 check("feed: a line of a dump that is not one of wg's two shapes is not sent on", "",
       wt.hide_dump("wg0\tsecret\tfield\n").strip())
+
+
+check("hosts: a long host name gives way to the tunnel's name, and the login name is not shown",
+      ["wg0", "osaka:wg0", "158.247.235.211:wgt0", "158.247.~:wgt0", "1~:averylongname"],
+      [wt.tunnel_label("wg0", 7), wt.tunnel_label("osaka:wg0", 13), wt.tunnel_label("root@158.247.235.211:wgt0", 20),
+       wt.tunnel_label("root@158.247.235.211:wgt0", 14), wt.tunnel_label("root@158.247.235.211:averylongname", 10)])
 
 
 class Args:
@@ -2053,6 +2084,7 @@ if have_screen:
           (True, True, True),
           ("─ New key for alice-laptop ─" in s, lconf().find_peer("alice-laptop").get("PublicKey") != old_key,
            bool(shown) and wt.public_of(shown[0].split()[2].rstrip("│")) == lconf().find_peer("alice-laptop").get("PublicKey")))
+    running_now()       # the tunnel as the file now has it: no row left over for the old key
     s = screen(["--keys", "elnonsense\n"], live=True)
     check("display, live: a value wgtraf refuses changes nothing", (True, "2M/2M"),
           ("is not a rate" in s.rstrip("\n").split("\n")[-1], lconf().find_peer("alice-laptop").cget("Limit")))
@@ -2141,8 +2173,9 @@ WG_FAKE="$HOSTS/$host" WGTRAF_DIR="$HOSTS/$host/wireguard" exec sh -c "$*"
     if times is not None:
         rc, out, err = far_run("status", "--host", "osaka", "--ping", "--seconds", "2.5", "--json")
         pings = [p["ping"] for p in json.loads(out)["tunnels"][0]["peers"]] if rc == 0 else []
-        check("hosts: --ping has each host ping its own peers (here on the loopback) and report",
-              (0, True), (rc, bool(pings) and all(isinstance(x, float) and 0 <= x < 1 for x in pings)))
+        check("hosts: --ping has each host ping its own peers (here on the loopback) and report, in "
+              "less than a millisecond's round trip each", (0, True),
+              (rc, bool(pings) and all(isinstance(x, float) and 0 < x < 0.05 for x in pings)))
         s = screen(["--host", "osaka,toronto", "--remote-wgtraf", REMOTE, "--keys", "g", "--keys-after", "2",
                     "--snapshot-after", "7"], 100, 30, live=True)
         row = [x for x in s.split("\n") if x.startswith("│osaka:wgt9") and " alice " in x]

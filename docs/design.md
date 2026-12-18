@@ -365,6 +365,40 @@ written alongside the code had not. Worth keeping in mind:
   word's position in the command and by nothing else, and the prober pings
   only what this machine's own tunnels list.
 
+## What the real kernel taught
+
+Stand-ins for `wg` and `tc` check that wgtraf asks for the right thing; only
+the real ones say whether the right thing works. `tests/wgtraf-live.sh` was
+written the day a machine was there to run it on, and on its first run:
+
+- **Ping: time the send before sending.** Over loopback, and over a fast
+  tunnel, the echo reply has been received by the kernel before `sendto`
+  returns. A send time taken afterwards is later than the receive time.
+- **Ping: a new socket's first timestamps are not timestamps.** Asking for
+  `SO_TIMESTAMP` switches packet stamping on for the whole kernel, and that
+  takes effect a moment later. A packet received before then is stamped when
+  it is read, which here is a whole sampling interval after it arrived.
+  Hence `Prober.WARM`, and an answer that is known but not timed.
+- **Turning something off must not rely on the line that was just removed.**
+  NAT's `PostDown` line deletes its table; `set --nat off` removes that line;
+  so nothing deleted the table. Anything with an undo line in the file needs
+  its undo done directly when the line goes.
+- **A resumed peer is not a reconnected peer.** The server forgets the
+  session; the client finds out by not being answered for 15 seconds. Tests
+  that ping straight after a resume fail, and so do operators who expect it
+  to be instant. It is in the README.
+- **An unpacked tree is not an installed program.** Files copied from another
+  machine kept its user id, so `trusted_path()` refused to write the limits
+  hook, correctly, and limits did not survive a restart. The live test now
+  runs from a root-owned tree (or `WGTRAF=/usr/local/bin/wgtraf`).
+- **`ufw` is in front of everything.** The port, traffic from the tunnel, and
+  forwarding for NAT are three separate rules, and a table of our own cannot
+  override a drop in ufw's. `doctor` reads `ufw status` and says which is
+  missing.
+- **Tests that pass on a slow machine can fail on a fast one**, and the
+  failures were real: the ping bug only showed on a 12-core box where the
+  reply beat the return of the send.
+
 ## Tests
 
 `tests/wgtraf-test.py` loads the single file as a module, replaces `run()`

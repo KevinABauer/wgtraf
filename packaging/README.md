@@ -23,6 +23,10 @@ packaging/test-build.sh /tmp/wgtraf-X.Y.Z.tar.gz            # fedora, debian and
 packaging/test-build.sh /tmp/wgtraf-X.Y.Z.tar.gz fedora     # one of them
 ```
 
+On a host whose firewall does not forward for containers (ufw does not, by
+default), add `PODMAN_OPTS="--network host"` in front, or the containers
+cannot fetch their build tools.
+
 `test-build.sh` builds each package in a throwaway podman container with
 memory capped, lints it (rpmlint, lintian, namcap), installs it, and replays
 the demo recording through the installed program. It needs a Linux machine
@@ -43,4 +47,8 @@ with podman and about 2 GB free for images; they are not kept.
 
 ## Status
 
-Written for 0.8.0, at 0.9.2 now, and not yet built: `test-build.sh` has not been run.
+Built and install-tested at 0.9.3 with `test-build.sh` on Debian 13 with
+podman 5.4: Fedora 45 (rpmlint: only spelling complaints about names), Debian
+stable (lintian: `initial-upload-closes-no-bugs`, which is right for a package
+not in Debian), and Arch (namcap: the usual notes about dependencies it
+cannot see being used). The whole test suite passes inside each build.

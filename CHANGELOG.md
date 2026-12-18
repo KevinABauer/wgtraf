@@ -6,6 +6,42 @@ All notable changes to wgtraf. The format follows
 
 ## [Unreleased]
 
+## [0.9.3] - 2026-12-18
+
+The first version run against a real kernel: Debian 13, Linux 6.12,
+wireguard-tools 1.0.20210914, with real clients in a network namespace.
+
+### Added
+- **`tests/wgtraf-live.sh`**, the test against the real thing: 63 checks of
+  wgtraf against the kernel's own word (`wg`, `tc`, `nft`, `systemctl`,
+  iperf3), on a machine that can be broken. It found everything below.
+- `wgtraf doctor` knows `ufw`: it says when the tunnel's port is not allowed,
+  when nothing arriving from the tunnel is, and, with NAT, when forwarding
+  from it is not, each with the command that allows it.
+
+### Fixed
+- **Ping times were wrong.** On a fast path the answer is back before the
+  send call returns, and the send time was taken after it, giving 0 ms; and
+  the kernel does not time what a socket receives in its first moments,
+  which gave a round trip of exactly one sampling interval. The send time is
+  now taken first, the first answers on a new socket count as answers but
+  are not timed (shown as `ok`), and `status --ping` takes three samples so
+  that a time is there to show.
+- **`set --nat off` left the tunnel masquerading:** the line that removes
+  the nftables table had just left the file, so nothing removed it. The
+  table is now deleted at once.
+- With `--host`, a long host name pushed the tunnel's name out of the
+  tables. The login name is no longer shown and the host is what is cut.
+
+### Verified on the real system
+- Peers added, suspended, resumed and rekeyed without restarting the tunnel.
+- Rate limits: 20M/5M asked for, 19 and 4 Mb/s measured, on a tunnel that
+  carries 5 Gb/s without; they survive a restart through the `PostUp` line.
+- A quota suspends at the next `due` and releases on reset.
+- `--nat`: a full-tunnel client reaches the Internet through the host.
+- systemd: enable, up, down, suspend and resume of a tunnel.
+- `--host` over real SSH, including a change made from the display.
+
 ## [0.9.2] - 2026-12-18
 
 ### Security

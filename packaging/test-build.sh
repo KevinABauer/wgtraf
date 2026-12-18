@@ -5,7 +5,9 @@
 #   git archive --format=tar.gz --prefix=wgtraf-X.Y.Z/ -o /tmp/wgtraf-X.Y.Z.tar.gz HEAD
 #   packaging/test-build.sh /tmp/wgtraf-X.Y.Z.tar.gz [fedora|debian|arch ...]
 #
-# Needs podman (or docker as PODMAN=docker). Every container is removed
+# Needs podman (or docker as PODMAN=docker); PODMAN_OPTS adds options to every
+# run, e.g. PODMAN_OPTS="--network host" on a host whose firewall (ufw) does
+# not forward for containers, so that they can fetch packages. Every container is removed
 # afterwards, memory is capped so a build cannot starve the host, and the
 # inputs are mounted read-only. Each build runs the test suite, and each
 # installed package replays the demo recording as a smoke test. Built packages
@@ -26,13 +28,15 @@ cp -r "$HERE/../debian" "$W/in/debian"
 cp "$TARBALL" "$W/in/"
 trap 'rm -rf "$W"' EXIT
 
-# What every installed package must do: say its version, have its man page and
-# units, and replay the demo recording made by the tarball's own generator.
+# What every installed package must do: say its version, have its units, and
+# replay the demo recording made by the tarball's own generator. The man page is
+# looked for in each package's list of files, not on disk: the Fedora and Arch
+# images are set up not to install documentation.
 SMOKE='
 set -e
 wgtraf --version
 printf "first line: "; head -1 "$(command -v wgtraf)"
-ls /usr/share/man/man1/wgtraf.1* /usr/lib/systemd/system/wgtraf-due.timer
+ls /usr/lib/systemd/system/wgtraf-due.timer
 grep -H ExecStart /usr/lib/systemd/system/wgtraf-due.service
 tar -xzf /w/wgtraf-*.tar.gz -C /tmp
 python3 /tmp/wgtraf-*/tests/make-demo.py /tmp/demo >/dev/null
@@ -42,7 +46,8 @@ echo "demo replay: $n events"
 '
 
 run() { # IMAGE SCRIPT
-  "$PODMAN" run --rm --memory=600m --memory-swap=2g -e V="$VERSION" -e SMOKE="$SMOKE" \
+  # shellcheck disable=SC2086
+  "$PODMAN" run --rm ${PODMAN_OPTS:-} --memory=600m --memory-swap=2g -e V="$VERSION" -e SMOKE="$SMOKE" \
     -v "$W/in":/w:ro,Z -v "$W/out":/out:Z "$1" bash -c "$2"
 }
 
@@ -56,6 +61,7 @@ grep -E "passed, [0-9]+ failed" /out/rpm-build.log | tail -1
 cp ~/rpmbuild/RPMS/noarch/*.rpm ~/rpmbuild/SRPMS/*.rpm /out/
 echo "--- rpmlint"; rpmlint /w/packaging/rpm/wgtraf.spec ~/rpmbuild/RPMS/noarch/*.rpm 2>&1 | tee /out/rpm-lint.txt | tail -12 || true
 echo "--- files"; rpm -qlp ~/rpmbuild/RPMS/noarch/*.rpm
+rpm -qlp ~/rpmbuild/RPMS/noarch/*.rpm | grep -q "man1/wgtraf.1"
 dnf -y -q install ~/rpmbuild/RPMS/noarch/*.rpm >/dev/null
 bash -c "$SMOKE"'
 }
@@ -72,6 +78,7 @@ grep -E "passed, [0-9]+ failed" /out/deb-build.log | tail -1
 cp ../*.deb /out/
 echo "--- lintian"; lintian ../*.deb 2>&1 | tee /out/deb-lint.txt | tail -12 || true
 echo "--- files"; dpkg -c ../*.deb | awk "{print \$6}" | grep -v "/$"
+dpkg -c ../*.deb | grep -q "man1/wgtraf.1"
 apt-get -qq -y install ../*.deb >/dev/null 2>&1
 bash -c "$SMOKE"'
 }
@@ -89,6 +96,7 @@ grep -E "passed, [0-9]+ failed" /out/arch-build.log | tail -1
 cp *.pkg.tar.zst /out/
 echo "--- namcap"; { namcap PKGBUILD; namcap *.pkg.tar.zst; } 2>&1 | tee /out/arch-lint.txt | tail -12
 echo "--- files"; pacman -Qlp *.pkg.tar.zst | awk "{print \$2}" | grep -v "/$"
+pacman -Qlp *.pkg.tar.zst | grep -q "man1/wgtraf.1"
 pacman -Udd --noconfirm *.pkg.tar.zst >/dev/null
 bash -c "$SMOKE"'
 }
