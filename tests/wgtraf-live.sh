@@ -261,6 +261,27 @@ if [ ! -e /etc/wireguard/wgt8.conf ] && ! ip link show wgt8 >/dev/null 2>&1; the
   check "a limit on a peer that routes everything is put in place" sh -c "'$W' peer add wgt8 all --public-key \"\$(wg genkey | wg pubkey)\" --allowed-ips 0.0.0.0/0 --limit 5M >/dev/null && tc filter show dev wgt8 egress | grep -q police"
   check "and the kernel lets the peer beside it through, asked before the one that routes everything" sh -c "tc filter show dev wgt8 egress | awk '/pref/ {p=\$5} /gact action pass/ {a=p} /police/ {b=p} END {exit !(a != \"\" && b != \"\" && a < b)}'"
   check "the mark and the port are still as they were after that" sh -c "[ \"\$(wg show wgt8 fwmark)\" = 0xca6c ] && [ \"\$(wg show wgt8 listen-port)\" = 51991 ]"
+  # What a peer has used is kept under its key. A new key, and then the old one back by undo, must
+  # both leave the count with the peer.
+  cat > "$TMP/far.py" <<'PY'
+import json, re, sys
+key = re.search(r"# Name = far\n(?:.*\n)*?PublicKey = (\S+)", open("/etc/wireguard/wgt8.conf").read()).group(1)
+path = "/etc/wireguard/.wgtraf-usage.json"
+data = json.load(open(path))
+if len(sys.argv) > 1:
+    data["wgt8/" + key]["used"] = int(sys.argv[1])
+    json.dump(data, open(path, "w"))
+print(key, data.get("wgt8/" + key, {}).get("used"))
+PY
+  "$W" usage wgt8 >/dev/null 2>&1
+  FARKEY=$(python3 "$TMP/far.py" 12345 | cut -d' ' -f1)
+  check "peer rekey: what the peer has used goes with it to the new key" sh -c "'$W' peer rekey wgt8 far --server-endpoint 192.0.2.1:51991 -o '$TMP/far.conf' >/dev/null && [ \"\$(python3 '$TMP/far.py' | cut -d' ' -f2)\" = 12345 ] && ! wg show wgt8 peers | grep -qF '$FARKEY'"
+  check "undo after it: the old key is back in the kernel, and the count is still the peer's" sh -c "'$W' undo wgt8 >/dev/null && [ \"\$(python3 '$TMP/far.py')\" = '$FARKEY 12345' ] && wg show wgt8 peers | grep -qF '$FARKEY'"
+  # A file that is a symbolic link: said as a command opens, and said again by the change that
+  # puts a file in the link's place.
+  mv /etc/wireguard/wgt8.conf "$TMP/real8.conf" && ln -s "$TMP/real8.conf" /etc/wireguard/wgt8.conf
+  check "a tunnel's file that is a symbolic link is warned of as a command opens" sh -c "'$W' list 2>&1 >/dev/null | grep -q 'wgt8.conf is a symbolic link to'"
+  check "a change puts a file in the link's place and says so; the tunnel runs on as it was" sh -c "'$W' peer set wgt8 far --keepalive 25 2>/dev/null | grep -q 'was a symbolic link' && [ ! -L /etc/wireguard/wgt8.conf ] && ! grep -q 'PersistentKeepalive' '$TMP/real8.conf' && [ \"\$(wg show wgt8 listen-port)\" = 51991 ]"
   ip link del wgt8 2>/dev/null
   rm -f /etc/wireguard/wgt8.conf /etc/wireguard/wgt8.conf.bak
 fi

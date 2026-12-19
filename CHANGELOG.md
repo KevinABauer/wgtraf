@@ -6,6 +6,31 @@ All notable changes to wgtraf. The format follows
 
 ## [Unreleased]
 
+## [0.17.2] - 2026-12-19
+
+### Added
+- **A warning when a tunnel's file is a symbolic link.** wgtraf writes a
+  change as a new file put in the old one's place, so a link is replaced by
+  a file and what it pointed to is left as it was, unchanged and unread from
+  then on. Every command a person runs now says so on stderr as it starts,
+  the display says it on its status line as it opens, `wgtraf check` lists
+  it as a warning, and the change that replaces the link says that it did.
+  `due`, `watch`, `feed` and `limits`, which run unattended, stay quiet
+  until that change.
+
+### Fixed
+- **`undo` after `peer rekey` started the peer's usage count again.** The
+  count is kept under the peer's key; undo put the old key back and left the
+  count under the new one, where the next tick threw it away. A peer that
+  gets its earlier key back (and its new one again, by a second undo) now
+  keeps its count.
+- `peer rekey` lost what the peer had used since the last count, up to a
+  minute's traffic: it is counted before the old key leaves the kernel.
+- **A file or directory that could not be read gave a page of traceback**
+  where 0.16 gave one line with "(wgtraf needs root)". The handler was
+  dropped by mistake in 0.17.0, and no test noticed. It is back, with a
+  test.
+
 ## [0.17.1] - 2026-12-19
 
 ### Fixed

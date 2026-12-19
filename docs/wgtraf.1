@@ -1,4 +1,4 @@
-.TH WGTRAF 1 "2026-12-19" "wgtraf 0.17.1" "User Commands"
+.TH WGTRAF 1 "2026-12-19" "wgtraf 0.17.2" "User Commands"
 .SH NAME
 wgtraf \- WireGuard tunnel manager and live monitor
 .SH SYNOPSIS
@@ -135,7 +135,8 @@ unit).
 .BI undo " tunnel"
 Put the tunnel's file back as it was before the last change, and the running
 tunnel with it. Again puts the change back. A change that retired a key
-cannot be undone.
+cannot be undone. A peer whose earlier key comes back keeps the count of what
+it has used.
 .TP
 .BI apply " tunnel"
 Bring a running tunnel in line with its file, after editing it by hand.
@@ -429,6 +430,10 @@ and
 hold what the commands above set; a suspended peer is its block with
 .B #suspended#
 before every line.
+A file that is a symbolic link is not written through: the first change puts
+a file in the link's place, and what the link points to stays as it was.
+Every command warns of such a file as it starts, the display on its status
+line, and the change that replaces the link says that it did.
 .TP
 .IB tunnel .conf.bak
 The file as it was before the last change.

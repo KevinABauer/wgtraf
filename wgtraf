@@ -76,7 +76,7 @@ try:
 except ImportError:          # not a Unix: no locking, and no tunnels to manage either
     fcntl = None
 
-VERSION = "0.17.1"
+VERSION = "0.17.2"
 RELEASED = "2026-12-19"
 
 DEFAULT_DIR = "/etc/wireguard"
@@ -1016,6 +1016,36 @@ def conf_names(d):
         return []
 
 
+def linked(d, only=None):
+    """The tunnels whose file is a symbolic link: [(tunnel, where the link points)]."""
+    out = []
+    for name in conf_names(d):
+        path = conf_path(d, name)
+        if (only is None or name == only) and os.path.islink(path):
+            try:
+                out.append((name, clean(os.readlink(path))))
+            except OSError:
+                out.append((name, "somewhere that cannot be read"))
+    return out
+
+
+def link_warning(d, only=None, short=False):
+    """One line about the tunnel files that are symbolic links, or None when none is. A change is
+    written as a new file that takes the place of the old in one step, so it takes the place of
+    the link: what the link pointed to is left as it was, and whoever reads that sees no change."""
+    found = linked(d, only)
+    if not found:
+        return None
+    if len(found) == 1:
+        what = "%s.conf is a symbolic link to %s" % found[0]
+    else:
+        what = "%s are symbolic links" % ", ".join("%s.conf" % name for name, _ in found)
+    if short:
+        return "%s: a change puts a file in its place ('wgtraf check' says more)" % what
+    return ("warning: %s. wgtraf does not write through a link: the first change puts a file of its own in the "
+            "link's place, and what the link points to stays as it was" % what)
+
+
 def read_text(path):
     with open(path, encoding="utf-8", errors="surrogateescape") as f:
         return f.read()
@@ -1188,11 +1218,15 @@ def save(d, iface, conf, keep=True):
             emit(line)
         return True
     os.makedirs(d, mode=0o700, exist_ok=True)
+    was_link = linked(d, iface)
     if old is not None and keep:
         write_private(path + ".bak", old)
     elif os.path.lexists(path + ".bak"):
         os.unlink(path + ".bak")
     write_private(path, text)
+    if was_link:
+        emit("note: %s was a symbolic link to %s. It is a file of its own now, and %s is as it was: "
+             "nothing there has this change" % (path, was_link[0][1], was_link[0][1]))
     return True
 
 
@@ -1646,6 +1680,42 @@ def quota_free(d, iface, key):
 
 def usage_path(d):
     return os.path.join(d, ".wgtraf-usage.json")
+
+
+def rekeyed(now, was):
+    """The peers that two versions of a tunnel's file have in common but for their key: {the key
+    in now: the key in was}. Only where nothing else about the peer differs and one peer alone
+    answers to that, so that a peer removed and another added are never taken for one."""
+    def rest(p):
+        keys = {i for i, k, _ in p._keys() if k == "publickey"}
+        return [line for i, line in enumerate(p.lines) if i not in keys], p.suspended
+
+    a = {p.get("PublicKey"): p for p in now.peers if p.get("PublicKey")}
+    b = {p.get("PublicKey"): p for p in was.peers if p.get("PublicKey")}
+    out = {}
+    for key, p in a.items():
+        if key in b:
+            continue
+        hits = [k for k, q in b.items() if k not in a and rest(q) == rest(p)]
+        if len(hits) == 1 and hits[0] not in out.values():
+            out[key] = hits[0]
+    return out
+
+
+def move_usage(d, iface, keys):
+    """What a peer has used stays with the peer when its key changes. keys: {old key: new key}.
+    The kernel counts from nothing under the new key, so the last counters seen are dropped."""
+    data, moved = load_usage(d), False
+    for old, new in keys.items():
+        rec = data.pop("%s/%s" % (iface, old), None)
+        if rec is not None:
+            rec.pop("rx", None)
+            rec.pop("tx", None)
+            data["%s/%s" % (iface, new)] = rec
+            moved = True
+    if moved:
+        write_private(usage_path(d), json.dumps(data, indent=1, sort_keys=True) + "\n")
+    return moved
 
 
 def load_usage(d):
@@ -4326,6 +4396,10 @@ def read_escape(scr):
 def run_ui(scr, args, mon, cache, frames, notifier=None, sources=None):
     import curses
     disp = Display(scr, mon, args, readonly=frames is not None, sources=sources)
+    if frames is None and sources.local:
+        links = link_warning(args.dir, short=True)
+        if links:
+            disp.say(links, error=True, seconds=20)
     if frames is not None:
         confs = cache.load()
         for ts, text in frames:
@@ -5115,6 +5189,7 @@ def cmd_peer_rekey(a):
     plan = client_plan(a, conf, server)
     old, was = conf.copy(), p.get("PublicKey")
     private = gen_private()
+    account(a.dir, act=False)       # what passed under the old key is counted before the kernel forgets it
     p.set("PublicKey", public_of(private))
     save(a.dir, a.iface, conf)
     failed = None
@@ -5126,12 +5201,7 @@ def cmd_peer_rekey(a):
     if DRY:
         emit("(dry run: no key made)")
         return 0
-    data = load_usage(a.dir)        # what it has used stays with the peer, not with the old key
-    if "%s/%s" % (a.iface, was) in data:
-        data["%s/%s" % (a.iface, p.get("PublicKey"))] = data.pop("%s/%s" % (a.iface, was))
-        data["%s/%s" % (a.iface, p.get("PublicKey"))].pop("rx", None)
-        data["%s/%s" % (a.iface, p.get("PublicKey"))].pop("tx", None)
-        write_private(usage_path(a.dir), json.dumps(data, indent=1, sort_keys=True) + "\n")
+    move_usage(a.dir, a.iface, {was: p.get("PublicKey")})
     emit("%s on %s has a new key: its old configuration no longer works" % (who, a.iface))
     hand_over(a, conf, p.name or who, private, addrs, public_of(it.get("PrivateKey") or ""),
               p.get("PresharedKey"), plan, client_keepalive)
@@ -5447,8 +5517,14 @@ def cmd_undo(a):
             emit(line)
         apply(a.dir, a.iface, was, conf)
         return 0
+    # A peer that gets its earlier key back is still that peer: what it has used goes with it, or
+    # the count would begin again from nothing under the key that returns.
+    keys = rekeyed(conf, was)
+    if keys:
+        account(a.dir, act=False)
     write_private(path, was_text)
     write_private(path + ".bak", now_text)
+    move_usage(a.dir, a.iface, keys)
     live = apply(a.dir, a.iface, was, conf)
     emit("%s: its file is as it was before the last change%s; 'wgtraf undo %s' again puts the change back"
          % (a.iface, "" if live else " (the tunnel is down: nothing to apply)", a.iface))
@@ -5657,6 +5733,10 @@ def check_conf(d, name, conf, ports):
                 out.append(("warning", "the file holds a private key and others can read it: chmod 600 %s" % path))
         except OSError:
             pass
+    for _, target in linked(d, name):
+        out.append(("warning", "the file is a symbolic link to %s. wgtraf does not write through a link: its "
+                               "first change puts a file in the link's place, and %s stays as it was. Make it "
+                               "a file here, or change it only where it really is" % (target, target)))
     for s in conf.sections:
         for line in s.lines[1 if s.kind else 0:]:
             bare = line.split("#", 1)[0].strip()
@@ -6104,6 +6184,13 @@ def main(argv=None):
     args = build_parser().parse_args(argv)
     DRY = args.dry_run
     try:
+        # Said by every command a person runs; the display says it on its own screen, and what runs
+        # as a service or for another wgtraf says it once, when a change replaces the link.
+        if hasattr(args, "dir") and (args.cmd not in ("monitor", "watch", "feed", "due", "limits")
+                                     or getattr(args, "dump", False)):
+            links = link_warning(args.dir, getattr(args, "iface", None))
+            if links:
+                print("wgtraf: %s" % links, file=sys.stderr)
         if getattr(args, "lock", False) and hasattr(args, "dir"):
             trust_dir(args.dir)
         with Lock(args.dir) if getattr(args, "lock", False) and hasattr(args, "dir") else contextlib.nullcontext():
@@ -6120,13 +6207,14 @@ def main(argv=None):
     except Stop:
         return 0
     except Exception as e:
-        if isinstance(e, OSError) or os.environ.get("WGTRAF_DEBUG"):
+        if os.environ.get("WGTRAF_DEBUG"):
             raise
-        # A fault in wgtraf, or a file stranger than it foresaw: one line, not a page of traceback.
-        print("wgtraf: that went wrong inside wgtraf (%s: %s). Run it again with WGTRAF_DEBUG=1 in the "
-              "environment to see where, and please report it" % (type(e).__name__, clean(str(e))[:200]),
-              file=sys.stderr)
-        return 2
+        if not isinstance(e, OSError):
+            # A fault in wgtraf, or a file stranger than it foresaw: one line, not a page of traceback.
+            print("wgtraf: that went wrong inside wgtraf (%s: %s). Run it again with WGTRAF_DEBUG=1 in the "
+                  "environment to see where, and please report it" % (type(e).__name__, clean(str(e))[:200]),
+                  file=sys.stderr)
+            return 2
         root = hasattr(os, "geteuid") and os.geteuid() != 0
         print("wgtraf: %s%s%s" % (e.strerror or e, ": %s" % e.filename if e.filename else "",
                                    " (wgtraf needs root)" if root else ""), file=sys.stderr)

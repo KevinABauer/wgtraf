@@ -2505,6 +2505,101 @@ check("link: Ctrl-C half way leaves nothing half made; an end that does not say 
 sysm.up.discard("wgr1")
 sysm.running, sysm.fail, sysm.dump = {}, None, ""
 
+# ------------------------- a key that comes back, a file that is a link
+
+fresh(BASE + rpeer(1, "a", "10.50.0.2/32") + rpeer(2, "b", "10.50.0.3/32"), used=700)
+wt.account(R)                       # the counters are known from here on
+sysm.dump = sysm.dump.replace("\t0\t0\toff", "\t1000\t500\toff")
+rc, out, err = rwg("peer", "rekey", "wgr1", "a")
+new_key = rconf().find_peer("a").get("PublicKey")
+mid = wt.load_usage(R)
+rc2, out2, err2 = rwg("undo", "wgr1")
+back = wt.load_usage(R)
+rc3, out3, err3 = rwg("undo", "wgr1")
+again = wt.load_usage(R)
+check("peer rekey: what passed under the old key since the last count is counted before the key goes",
+      (0, 2200, False), (rc, mid.get("wgr1/" + new_key, {}).get("used"), "wgr1/" + RP[1] in mid))
+check("undo after peer rekey: what the peer has used goes back with it to its earlier key, and forward again "
+      "when the change is put back",
+      (0, 0, RP[1], 2200, False, 2200, False),
+      (rc2, rc3, wt.Conf.parse(read(RCONF + ".bak")).find_peer("a").get("PublicKey"),
+       back.get("wgr1/" + RP[1], {}).get("used"), "wgr1/" + new_key in back,
+       again.get("wgr1/" + new_key, {}).get("used"), "wgr1/" + RP[1] in again))
+check("undo after peer rekey: the counters seen under the other key are not carried along",
+      (False, False), ("rx" in back.get("wgr1/" + RP[1], {}), "rx" in again.get("wgr1/" + new_key, {})))
+one = wt.Conf.parse(BASE + rpeer(1, "a", "10.50.0.2/32") + rpeer(2, "b", "10.50.0.3/32"))
+check("a peer is the same peer under another key only where nothing else about it differs, and only one answers",
+      ({RP[1]: RP[3]}, {}, {}, {}, {}),
+      (wt.rekeyed(one, wt.Conf.parse(BASE + rpeer(3, "a", "10.50.0.2/32") + rpeer(2, "b", "10.50.0.3/32"))),
+       wt.rekeyed(one, wt.Conf.parse(BASE + rpeer(3, "c", "10.50.0.2/32") + rpeer(2, "b", "10.50.0.3/32"))),
+       wt.rekeyed(one, wt.Conf.parse(BASE + rpeer(3, "a", "10.50.0.9/32") + rpeer(2, "b", "10.50.0.3/32"))),
+       wt.rekeyed(one, wt.Conf.parse(BASE + rpeer(3, "a", "10.50.0.2/32") + rpeer(4, "a", "10.50.0.2/32")
+                                     + rpeer(2, "b", "10.50.0.3/32"))),
+       wt.rekeyed(one, one)))
+fresh(BASE + rpeer(1, "a", "10.50.0.2/32"), used=700)
+rwg("peer", "remove", "wgr1", "a")
+rwg("undo", "wgr1")
+check("undo of anything else leaves the counts alone", 700, wt.load_usage(R).get("wgr1/" + RP[1], {}).get("used"))
+
+fresh(BASE + rpeer(1, "a", "10.50.0.2/32"))
+FAR = os.path.join(TMP, "elsewhere.conf")
+os.replace(RCONF, FAR)
+try:
+    os.symlink(FAR, RCONF)
+    can_link = True
+except (OSError, NotImplementedError, AttributeError):
+    can_link = False
+    os.replace(FAR, RCONF)
+if can_link:
+    rc, out, err = rwg("list")
+    check("a tunnel's file that is a symbolic link: a command a person runs says so, beside what it prints",
+          (0, True, True, False),
+          (rc, err.startswith("wgtraf: warning: wgr1.conf is a symbolic link to "), "elsewhere.conf" in err,
+           "symbolic" in out))
+    rc, out, err = rwg("check")
+    check("check: a file that is a symbolic link is a warning there too", True,
+          "wgr1: warning: the file is a symbolic link to " in out)
+    rc, out, err = rwg("peer", "list", "wgr0")
+    check("a link is only spoken of by a command that is about that tunnel, or about all of them", False,
+          "symbolic" in err)
+    rc, out, err = rwg("due")
+    rc2, out2, err2 = rwg("monitor", "--dump", "--replay", REPLAY)
+    check("what runs every minute for a service does not say it every minute; the display's text form does",
+          ("", True), (err, "symbolic link" in err2))
+    before = read(FAR)
+    rc, out, err = rwg("peer", "set", "wgr1", "a", "--keepalive", "25")
+    check("the change that puts a file in the link's place says that it did; what the link pointed to is as it was",
+          (0, True, False, before, True),
+          (rc, "was a symbolic link to " in out, os.path.islink(RCONF), read(FAR),
+           "PersistentKeepalive = 25" in read(RCONF)))
+    rc, out, err = rwg("list")
+    check("once the file is a file there is no more to say", "", err)
+    os.unlink(RCONF)
+    write(os.path.join(R, "wgr2.conf"), BASE)
+    os.symlink(FAR, RCONF)
+    os.symlink(FAR, os.path.join(R, "wgr3.conf"))
+    check("several links are one line", (True, None),
+          ("wgr1.conf, wgr3.conf are symbolic links" in wt.link_warning(R), wt.link_warning(R, "wgr2")))
+else:
+    print("skip  a tunnel's file that is a symbolic link: this system makes none for this user")
+
+fresh(BASE)
+kept_list = wt.cmd_list
+
+
+def denied(a):
+    raise PermissionError(13, "Permission denied", "/etc/wireguard/wg0.conf")
+
+
+wt.cmd_list = denied
+rc, out, err = rwg("list")
+wt.cmd_list = kept_list
+check("a file that may not be read is one line, not a page of traceback", (1, True),
+      (rc, err.startswith("wgtraf: Permission denied: /etc/wireguard/wg0.conf")))
+fresh(BASE)
+sysm.up.discard("wgr1")
+sysm.running, sysm.fail, sysm.dump = {}, None, ""
+
 # ------------------------------------------------- names beyond ASCII
 
 YAMADA = "\u5c71\u7530\u30ce\u30fc\u30c8"          # a name in Japanese: five characters, ten columns
@@ -3248,6 +3343,15 @@ if have_screen:
     s = screen([], live=True, sig=(1.5, signal.SIGTERM))
     check("display, live: ended from outside, it gives the terminal back and exits cleanly",
           (0, True), (RCODE[0], b"\x1b[?1049l" in RAW[0]))
+    running_now()
+    lfile, lfar = os.path.join(LIVE, "wgt9.conf"), os.path.join(TMP, "far.conf")
+    os.replace(lfile, lfar)
+    os.symlink(lfar, lfile)
+    s = screen([], 120, 24, live=True)
+    os.unlink(lfile)
+    os.replace(lfar, lfile)
+    check("display, live: a tunnel's file that is a symbolic link is said on the status line as it opens",
+          (True, True), ("wgt9.conf is a symbolic link to" in s.rstrip("\n").split("\n")[-1], "│wgt9 " in s))
     before = set(os.listdir(TMP))
     s = screen(["--snapshot-after", "2.5"], feed=[(1.2, b"\x1bOQ")])
     new = [f for f in set(os.listdir(TMP)) - before if f.startswith("wgtraf-monitor-")]

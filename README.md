@@ -13,7 +13,7 @@ Python 3 standard library only.
   tunnel.
 
 ```
- wgtraf 0.17.1  WireGuard tunnels                                                   replay  10:14:50
+ wgtraf 0.17.2  WireGuard tunnels                                                   replay  10:14:50
 ┌─ Overall flow ───────────────────────────────────────────────────────────────────────────────────┐
 │Rx now               31.9 Mb/s   Rx history, full scale 44.2 Mb/s                                 │
 │Tx now               14.0 Mb/s      ## ###   ##       #     # #   #  #  #     ####      #    #  # │
@@ -469,6 +469,12 @@ above a `[Peer]` is taken as its name. Before each change the previous file is
 kept as `TUNNEL.conf.bak`, which is what `wgtraf undo TUNNEL` puts back (one
 step, for whatever changed the file last, a command or a key in the display;
 not after a change that retired a key, whose old file is not kept). Files are written with mode 600, in one step.
+
+A tunnel file that is a symbolic link is not written through. A change is a
+new file put in the old one's place, so it takes the place of the link, and
+what the link pointed to stays as it was. wgtraf warns of such a file every
+time a command starts (the display on its status line), `wgtraf check` lists
+it, and the change that replaces the link says that it did.
 
 `SaveConfig = true` does not go with this: wg-quick then rewrites the file
 when the tunnel goes down, which drops the names and the suspended peers.

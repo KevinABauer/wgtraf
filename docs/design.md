@@ -506,6 +506,32 @@ display's own processes included through a `.pth` file that starts it in
 every Python process (`COVERAGE_PROCESS_START`); the list of uncovered lines
 by function is what the tests added in 0.17.0 were written from.
 
+- **A handler that nothing tests is a handler that is gone.** 0.17.0 put the
+  last-resort `except Exception` above the lines that turned an `OSError`
+  into one line with "needs root", and took their `except` line with it. Every
+  suite passed: nothing ever made a command meet a file it could not read.
+  Found only by reading `main()` again for another reason.
+
+## Symbolic links, and a key that comes back (0.17.2)
+
+A tunnel's file is replaced, never written into: a new file, synced, then
+`os.replace`. That is what makes a change safe against a power cut, and it is
+why a symbolic link does not survive one. Writing through the link was the
+other choice and was not taken: the file would then live in a directory
+`trust_dir()` never looked at, its `.bak` and the lock would be somewhere
+else again, and "who can change what runs as root" would have two answers.
+So the link is replaced, and said three times: as any command starts
+(`link_warning()`, stderr, so JSON on stdout stays clean), on the display's
+status line, and by `save()` at the moment the link goes. What runs
+unattended (`due`, `watch`, `feed`, `limits`) says only the last, or a timer
+would say it every minute.
+
+Usage is kept under `TUNNEL/KEY`, so anything that changes a peer's key must
+carry the record: `move_usage()`, used by `peer rekey` and by `undo`. Undo
+knows a rekey by `rekeyed()`: a peer in each version of the file whose lines
+are the same but for `PublicKey`, with exactly one candidate. Anything
+looser would hand one person's count to another after a remove and an add.
+
 ## What the real kernel taught
 
 Stand-ins for `wg` and `tc` check that wgtraf asks for the right thing; only

@@ -4,7 +4,7 @@ For the maintainer. What is needed to get from the tree to a signed release
 and a first build in COPR. Every step here needs the maintainer's own key or
 account; nothing in the repository does them by itself.
 
-The version below is 0.17.1; put the one being released in its place.
+The version below is 0.17.2; put the one being released in its place.
 
 ## 1. Before the tag
 
@@ -19,8 +19,8 @@ The version below is 0.17.1; put the one being released in its place.
   ```
 - The packages, from a tarball of the commit that will be tagged:
   ```sh
-  git archive --format=tar.gz --prefix=wgtraf-0.17.1/ -o /tmp/wgtraf-0.17.1.tar.gz HEAD
-  packaging/test-build.sh /tmp/wgtraf-0.17.1.tar.gz fedora el9 el10 debian arch
+  git archive --format=tar.gz --prefix=wgtraf-0.17.2/ -o /tmp/wgtraf-0.17.2.tar.gz HEAD
+  packaging/test-build.sh /tmp/wgtraf-0.17.2.tar.gz fedora el9 el10 debian arch
   ```
   `el9` and `el10` build the same spec on AlmaLinux, which is what COPR's
   `epel-9` and `epel-10` chroots will do.
@@ -28,14 +28,14 @@ The version below is 0.17.1; put the one being released in its place.
 ## 2. The signed tag and the release
 
 ```sh
-git tag -s v0.17.1 -m "wgtraf 0.17.1"
-git tag -v v0.17.1
-git push origin v0.17.1
-make dist                       # dist/wgtraf-0.17.1.tar.gz, dist/wgtraf, dist/SHA256SUMS
+git tag -s v0.17.2 -m "wgtraf 0.17.2"
+git tag -v v0.17.2
+git push origin v0.17.2
+make dist                       # dist/wgtraf-0.17.2.tar.gz, dist/wgtraf, dist/SHA256SUMS
 make notes > dist/notes.md      # this version's section of the CHANGELOG
-gpg --armor --detach-sign dist/wgtraf-0.17.1.tar.gz
-gh release create v0.17.1 dist/wgtraf-0.17.1.tar.gz dist/wgtraf-0.17.1.tar.gz.asc \
-    dist/wgtraf dist/SHA256SUMS --title "wgtraf 0.17.1" --notes-file dist/notes.md
+gpg --armor --detach-sign dist/wgtraf-0.17.2.tar.gz
+gh release create v0.17.2 dist/wgtraf-0.17.2.tar.gz dist/wgtraf-0.17.2.tar.gz.asc \
+    dist/wgtraf dist/SHA256SUMS --title "wgtraf 0.17.2" --notes-file dist/notes.md
 ```
 
 `make dist` takes the tarball from the tag with `git archive`, so anybody
@@ -74,7 +74,7 @@ For each release, one of the two:
   or make it where rpmbuild is installed:
   ```sh
   rpmbuild -bs packaging/rpm/wgtraf.spec --define "_sourcedir $PWD/dist" --define "_srcrpmdir $PWD/dist"
-  copr-cli build wgtraf dist/wgtraf-0.17.1-1.*.src.rpm
+  copr-cli build wgtraf dist/wgtraf-0.17.2-1.*.src.rpm
   ```
   Whatever is built in COPR is public, the source package included, and the
   package's `URL` then points at a repository visitors cannot open.
