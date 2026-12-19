@@ -1740,11 +1740,13 @@ served.tick(mm, T0 + 2)
 import urllib.request      # noqa: E402
 got = urllib.request.urlopen("http://127.0.0.1:%d/metrics" % served.port, timeout=5)
 body = got.read().decode()
+got.close()
 try:
-    urllib.request.urlopen("http://127.0.0.1:%d/etc/passwd" % served.port, timeout=5)
+    urllib.request.urlopen("http://127.0.0.1:%d/etc/passwd" % served.port, timeout=5).close()
     other = 200
 except Exception as e:
     other = getattr(e, "code", None)
+    getattr(e, "close", lambda: None)()
 served.tick(mm, T0 + 3)
 unchanged = served.body == text.encode()
 served.close()

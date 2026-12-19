@@ -76,7 +76,7 @@ try:
 except ImportError:          # not a Unix: no locking, and no tunnels to manage either
     fcntl = None
 
-VERSION = "0.17.0"
+VERSION = "0.17.1"
 RELEASED = "2026-12-19"
 
 DEFAULT_DIR = "/etc/wireguard"
@@ -1957,8 +1957,11 @@ def run_bounded(argv, limit=2 ** 20, timeout=60.0, feed=None):
         if p.poll() is None:
             p.kill()
             p.wait()
-        for pipe in got:
-            pipe.close()
+        for pipe in list(got) + ([p.stdin] if p.stdin else []):
+            try:
+                pipe.close()
+            except OSError:         # its standard input, with what it never read still waiting to go
+                pass
     return (p.returncode if whole else None), got[p.stdout][:limit], got[p.stderr][:limit]
 
 
@@ -1998,13 +2001,26 @@ class HostFeed:
             out += more
         return out
 
-    def drop(self, now, why):
-        """End the connection and try again later, each time after a longer wait."""
+    def end(self):
+        """End the connection, and close what it was read through: a host that comes and goes for a
+        month must not leave a pipe behind each time."""
+        if self.proc is None:
+            return
         if self.proc.poll() is None:
             self.proc.kill()
         self.proc.wait()
+        for pipe in (self.proc.stdout, self.proc.stderr):
+            try:
+                pipe.close()
+            except (OSError, AttributeError):
+                pass
+        self.proc = None
+
+    def drop(self, now, why):
+        """End the connection and try again later, each time after a longer wait."""
+        self.end()
         self.error, self.buf = clean(why)[:120], b""
-        self.proc, self.retry, self.wait = None, now + self.wait, min(self.wait * 2, 60.0)
+        self.retry, self.wait = now + self.wait, min(self.wait * 2, 60.0)
 
     def poll(self, now):
         """Take in what has arrived. Returns the newest sample, or the last one there was."""
@@ -2046,10 +2062,7 @@ class HostFeed:
         return self.confs[name][1]
 
     def close(self):
-        if self.proc is not None:
-            self.proc.kill()
-            self.proc.wait()
-            self.proc = None
+        self.end()
 
 
 class Sources:

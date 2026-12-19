@@ -6,6 +6,14 @@ All notable changes to wgtraf. The format follows
 
 ## [Unreleased]
 
+## [0.17.1] - 2026-12-19
+
+### Fixed
+- The pipes of a connection to another host were left for the interpreter
+  to close when the connection was dropped and made anew, and so was the
+  standard input of a command that ended without reading it. They are
+  closed at once. Found by running the tests with Python's warnings on.
+
 ## [0.17.0] - 2026-12-19
 
 A review of the whole program before its first public release: five
