@@ -19,7 +19,7 @@ Depends:
 Recommends:
  openssh-client,
  qrencode,
-Description: WireGuard tunnel manager and live monitor in the style of iptraf-ng
+Description: cross-platform WireGuard operations and multi-host management
  wgtraf adds, removes and configures WireGuard tunnels and their peers,
  working on the ordinary wg-quick files, and shows them on a full-screen
  terminal display in the style of iptraf-ng: every tunnel and peer with its
