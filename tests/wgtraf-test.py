@@ -38,6 +38,11 @@ loader = importlib.machinery.SourceFileLoader("wgtraf", TOOL)
 spec = importlib.util.spec_from_loader("wgtraf", loader)
 wt = importlib.util.module_from_spec(spec)
 loader.exec_module(wt)
+# The stand-in below plays a Linux system. Whatever this machine is, the tests begin as on Linux;
+# the sections for the other systems put their own in place and take it away again.
+HOST_OS = wt.OS
+wt.OS = wt.Linux()
+wt.DEFAULT_DIR = wt.OS.conf_dir
 
 REAL_EMIT = wt.emit
 passed = failed = 0
@@ -68,6 +73,8 @@ class System:
         self.netstat = ""       # FreeBSD: what 'netstat -rn' prints
         self.sysctl = {}        # FreeBSD: what 'sysctl -n NAME' says
         self.pf = ""            # FreeBSD: what 'pfctl -s info' says
+        self.ifconfig = ""      # OpenBSD: what 'ifconfig' prints
+        self.route_get = {}     # OpenBSD: what 'route -n get' says of a network: {net: text}
 
     def __call__(self, argv, mutate=False, check=True, stdin=None):
         if mutate and wt.DRY:
@@ -95,6 +102,11 @@ class System:
             return (0, self.sysctl[argv[2]] + "\n") if argv[2] in self.sysctl else (1, "")
         if argv[0] == "pfctl":
             return (0, self.pf) if self.pf else (1, "")
+        if argv[0] == "ifconfig":
+            blocks = re.split(r"\n(?=\S)", self.ifconfig)
+            return 0, self.ifconfig if len(argv) == 1 else "".join(b for b in blocks if b.startswith(argv[1] + ":"))
+        if argv[:2] == ["route", "-n"] and "get" in argv and argv[-1] in self.route_get:
+            return (0, self.route_get[argv[-1]]) if self.route_get[argv[-1]] else (1, "")
         if argv[:3] == ["route", "-n", "get"]:
             return 0, "   route to: %s\ndestination: 10.0.0.0\n  interface: %s\n      flags: <UP,DONE>\n" % (
                 argv[-1], self.route_dev)
@@ -1259,7 +1271,7 @@ class Sock:
         reply = bytes([0 if packet[0] == 8 else 129]) + packet[1:]
         asked = [a for p, a in self.out if p == packet][0] if source is None else (source, 0)
         self.inbox.append(((b"\x45" + b"\0" * 19 if raw and packet[0] == 8 else b"") + reply,
-                           [(socket.SOL_SOCKET, wt.SO_TIMESTAMP, stamp)], 0, asked))
+                           [(socket.SOL_SOCKET, wt.SCM_TIMESTAMP, stamp)], 0, asked))
 
 
 tick = [1000.0]
@@ -1331,6 +1343,9 @@ pr = wt.Prober(opener=refuse)
 check("ping: not allowed to ping is said once, not fatal", ([], "ping: Operation not permitted"),
       (pr.tick(WHO), pr.error))
 times = wt.ping("127.0.0.1", 2, 0.2) if os.name == "posix" and os.geteuid() == 0 else None
+# Linux answers on every address of 127/8; the BSDs only on those the loopback has been given. The
+# tests that ping stand-in peers at 127.9.0.x need the first.
+wide_loop = sys.platform.startswith("linux") or (times is not None and bool(wt.ping("127.9.0.2", 1, 0.3)))
 if times is not None:
     check("ping: this host answers on its own loopback, for real, in a time that is one", (2, True),
           (len(times), all(t is not None and 0 < t < 0.05 for t in times)))
@@ -2312,7 +2327,7 @@ if os.name == "posix":
     check("the lock: one who is not to wait is told that another wgtraf is at work", ("busy", "taken"), (got, after))
     t = time.time()
     slow = wt.run_bounded(["sh", "-c", "sleep 30"], timeout=0.6)
-    flood = wt.run_bounded(["sh", "-c", "head -c 3000000 /dev/zero; sleep 30"], limit=1000, timeout=20)
+    flood = wt.run_bounded(["sh", "-c", "dd if=/dev/zero bs=1000 count=3000 2>/dev/null; sleep 30"], limit=1000, timeout=20)
     fed = wt.run_bounded(["cat"], feed=b"a secret\n")
     gone = wt.run_bounded(["true"], feed=b"x" * 200000)
     check("a command on another host is given so long and may say so much, and no more; a line for its "
@@ -2885,7 +2900,138 @@ sysm.up, sysm.running, sysm.fail, sysm.dump, sysm.routes = linux_state
 sysm.rc = {}
 sysm.take()
 check("the kernel's receive time is asked for by the number this system gives it", True,
-      wt.SO_TIMESTAMP == getattr(socket, "SO_TIMESTAMP", 0x400 if "bsd" in sys.platform else 29))
+      wt.SO_TIMESTAMP == getattr(socket, "SO_TIMESTAMP", 0x800 if sys.platform.startswith("openbsd") else
+                                 0x400 if "bsd" in sys.platform else 29))
+
+# ------------------------------------------------------------- OpenBSD
+
+OB = os.path.join(TMP, "openbsd")
+os.mkdir(OB)
+wt.OS = wt.OpenBSD()
+wt.OS.RC_LOCAL = os.path.join(TMP, "rc.local")
+wt.DEFAULT_DIR = OB
+linux_state = (set(sysm.up), dict(sysm.running), sysm.fail, sysm.dump, dict(sysm.routes), sysm.route_dev)
+sysm.up, sysm.running, sysm.fail, sysm.dump, sysm.routes = set(), {}, None, "", {}
+sysm.take()
+WGIF = ("lo0: flags=2008049<UP,LOOPBACK,RUNNING,MULTICAST,LRO> mtu 32768\n\tinet 127.0.0.1 netmask 0xff000000\n"
+        "vio0: flags=8843<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n\tdescription: wg-quick: sham\n"
+        "\tinet 192.0.2.10 netmask 0xffffff00 broadcast 192.0.2.255\n"
+        "wg0: flags=80c3<UP,BROADCAST,RUNNING,NOARP,MULTICAST> mtu 1420\n\tdescription: wg-quick: office\n"
+        "\tindex 5 priority 0 llprio 3\n\twgport 51820\n\tgroups: wg\n"
+        "\tinet6 fe80::1%wg0 prefixlen 64 scopeid 0x5\n"
+        "\tinet 10.60.0.1 netmask 0xffffff00 broadcast 10.60.0.255\n\tinet6 fd60::1 prefixlen 64\n"
+        "wg1: flags=80c3<UP,BROADCAST,RUNNING,NOARP,MULTICAST> mtu 1420\n\tdescription: wg-quick: wg0\n"
+        "\tinet 10.61.0.1 netmask 0xffffff00 broadcast 10.61.0.255\n"
+        "wg2: flags=80c3<UP,BROADCAST,RUNNING,NOARP,MULTICAST> mtu 1420\n\tgroups: wg\n")
+
+
+def owg(*argv):
+    return wg(*(argv + ("--dir", OB)))
+
+
+def oconf(name="office"):
+    return wt.Conf.parse(read(os.path.join(OB, name + ".conf")))
+
+
+def route_says(dest, mask, dev, prio):
+    return ("   route to: %s\ndestination: %s\n%s  interface: %s\n if address: 192.0.2.1\n   priority: %s\n"
+            "      flags: <UP,DONE>\n" % (dest, dest, "       mask: %s\n" % mask if mask else "", dev, prio))
+
+
+check("OpenBSD: the files are in /etc/wireguard, a tunnel starts at boot by a line in rc.local, and it says "
+      "what it does not do yet", ("/etc/wireguard", "a line in /etc/rc.local", False, False, "OpenBSD"),
+      (wt.OpenBSD.conf_dir, wt.OpenBSD.boot_by, wt.OS.can_shape, wt.OS.can_nat, wt.OS.name))
+sysm.ifconfig = WGIF
+sysm.up = {"wg0", "wg1", "wg2"}
+check("OpenBSD: a tunnel runs on the first free wgN and is known by that interface's description, as wg-quick "
+      "knows it; one made by hand is its own name; a description on another kind of interface is nobody's",
+      ("wg0", "wg1", "wg2", "nosuch", ["office", "wg0", "wg2"], ["office", "wg0", "wg2"]),
+      (wt.OS.real("office"), wt.OS.real("wg0"), wt.OS.real("wg2"), wt.OS.real("nosuch"),
+       wt.OS.named(["wg0", "wg1", "wg2"]), wt.up_ifaces()))
+sysm.dump = ("wg0\tx\t%s\t51820\toff\nwg0\t%s\t(none)\t198.51.100.7:4000\t10.60.0.2/32\t%d\t10\t20\toff\n"
+             "wg1\tx\t%s\t51821\toff\n" % (RP[0], RP[1], int(time.time()) - 5, RP[2]))
+seen = wt.parse_dump(wt.live_dump())
+check("OpenBSD: what wg shows is read under the tunnels' names, not the kernel's",
+      (["office", "wg0"], 51820, 51821, 1), (sorted(seen), seen["office"]["port"], seen["wg0"]["port"],
+                                             len(seen["office"]["peers"])))
+sysm.up, sysm.dump, sysm.ifconfig = set(), "", ""
+rc, out, err = owg("add", "office", "--address", "10.60.0.1/24,fd60::1/64", "--endpoint", "vpn.example.com", "--boot")
+rc2, out2, err2 = owg("add", "wg0", "--address", "10.61.0.1/24", "--boot")
+lines = read(wt.OS.RC_LOCAL).split("\n")
+check("OpenBSD, add --boot: each tunnel gets a line of wgtraf's own in rc.local, by wg-quick's full path",
+      (0, 0, ["/usr/local/bin/wg-quick up office  # wgtraf", "/usr/local/bin/wg-quick up wg0  # wgtraf", ""], True),
+      (rc, rc2, lines, "yes" in owg("list")[1]))
+write(wt.OS.RC_LOCAL, "# mine\nntpd -s\n" + read(wt.OS.RC_LOCAL))
+rc, out, err = owg("disable", "office")
+rc2, out2, err2 = owg("disable", "office")
+check("OpenBSD, disable: that tunnel's line alone goes, what else is in rc.local stays, and twice is no harm",
+      (0, 0, "# mine\nntpd -s\n/usr/local/bin/wg-quick up wg0  # wgtraf\n"), (rc, rc2, read(wt.OS.RC_LOCAL)))
+rc, out, err = wg("enable", "office", "--dir", os.path.join(TMP, "elsewhere-ob"))
+check("OpenBSD: starting at boot is only for the directory wg-quick reads, and it is named for what it is",
+      (1, True), (rc, "a line in /etc/rc.local" in err or "no tunnel" in err))
+sysm.ifconfig, sysm.up = WGIF, {"wg0", "wg1"}
+sysm.running, sysm.route_get = {}, {"192.168.7.0/24": ""}
+sysm.take()
+rc, out, err = owg("peer", "add", "office", "site", "--public-key", RP[1], "--allowed-ips", "10.60.0.2/32,192.168.7.0/24")
+calls = sysm.take()
+check("OpenBSD, peer add: wg is asked by the kernel's name for the tunnel, and a network behind the peer gets "
+      "its route as wg-quick gives it: by the tunnel's own address",
+      (0, True, True, True),
+      (rc, any(c.startswith("wg syncconf wg0 ") for c in calls), "office" not in " ".join(c for c in calls if c.startswith("wg ")),
+       "route -q -n add -inet 192.168.7.0/24 -iface 10.60.0.1" in calls))
+sysm.route_get = {"fd77::/64": "", "192.168.7.0/24": route_says("192.168.7.0", "255.255.255.0", "wg0", "8 (static)")}
+rc, out, err = owg("peer", "set", "office", "site", "--allowed-ips", "10.60.0.2/32,fd77::/64")
+calls = sysm.take()
+check("OpenBSD, peer set: the old network's route is taken away, being the tunnel's own, and the new one's, "
+      "here IPv6, added by the tunnel's IPv6 address and not its link-local one",
+      (0, True, True),
+      (rc, "route -q -n delete -inet 192.168.7.0/24" in calls, "route -q -n add -inet6 fd77::/64 -iface fd60::1" in calls))
+sysm.route_get = {"fd77::/64": route_says("fd77::", "ffff:ffff:ffff:ffff::", "vio0", "8 (static)"), "10.9.0.0/16": ""}
+rc, out, err = owg("peer", "set", "office", "site", "--allowed-ips", "10.60.0.2/32,10.9.0.0/16")
+check("OpenBSD: a route that is no longer the tunnel's is not taken away with the peer's network",
+      (0, False), (rc, any(" delete " in c for c in sysm.take())))
+sysm.route_get = {
+    "192.168.60.0/24": route_says("192.168.60.0", "255.255.255.0", "vio0", "8 (static)"),
+    "192.168.61.0/24": route_says("192.168.61.0", "255.255.255.0", "vio0", "4 (connected)"),
+    "192.168.62.0/24": route_says("192.168.62.0", "255.255.255.0", "wg0", "8 (static)"),
+    "192.168.63.0/24": route_says("default", "", "vio0", "8 (static)"),
+    "192.168.64.0/24": route_says("192.168.0.0", "255.255.0.0", "vio0", "8 (static)"),
+    "192.168.65.0/24": route_says("192.168.65.0", "255.255.255.0", "wg1", "8 (static)")}
+nets = [ipaddress.ip_network("192.168.%d.0/24" % i) for i in range(60, 66)]
+check("OpenBSD: who has a route to exactly a network is asked of route(8): another interface is in the way, "
+      "the tunnel's own is not, nor is a default route or a wider one that merely covers it; another tunnel "
+      "is named by its name",
+      ["vio0", "vio0", None, None, None, "wg0"], [wt.OS.route_owner(n, "office") for n in nets])
+check("OpenBSD: what such a route means goes by its priority: at the tunnel's own the tunnel will not start, "
+      "at a better one it starts and the other route is the one used",
+      (True, True), ("wg-quick will not bring office up" in wt.OS.route_clash(nets[0], "office"),
+                     "office comes up all the same" in wt.OS.route_clash(nets[1], "office")))
+rc, out, err = owg("peer", "add", "office", "lan", "--public-key", RP[3], "--allowed-ips", "192.168.61.0/24")
+calls = sysm.take()
+rc2, out2, err2 = owg("check", "office")
+check("OpenBSD: a network another interface already has a route to is left to it and said, by the change and "
+      "by check, in this system's words",
+      (0, False, True, True),
+      (rc, any("192.168.61.0/24" in c and " add " in c for c in calls),
+       "192.168.61.0/24 already has a route by vio0" in out and "comes up all the same" in out,
+       "192.168.61.0/24, an AllowedIP of lan, already has a route by vio0. office comes up all the same" in out2))
+sysm.route_get = {}
+rc, out, err = owg("peer", "set", "office", "site", "--limit", "5M")
+rc2, out2, err2 = owg("set", "office", "--nat", "on")
+check("OpenBSD: a rate limit and --nat are refused in words that say what will do them here",
+      (1, True, 1, True), (rc, "not done on OpenBSD yet" in err and "pf's queues" in err, rc2,
+                           "--nat is not done on OpenBSD yet" in err2))
+sysm.sysctl = {"net.inet.ip.forwarding": "0", "net.inet6.ip6.forwarding": "1"}
+sysm.route_dev = "wg1"
+check("OpenBSD: forwarding is read from sysctl, and where packets for an address go is said by the tunnel's name",
+      (False, True, "wg0"), (wt.OS.forwarding(4), wt.OS.forwarding(6), wt.OS.route_dev("10.61.0.9")))
+check("the message that carries a packet's receive time has its own number on each system", True,
+      wt.SCM_TIMESTAMP == (4 if sys.platform.startswith("openbsd") else 2 if sys.platform.startswith("freebsd")
+                           else wt.SO_TIMESTAMP))
+wt.OS, wt.DEFAULT_DIR = linux_os, linux_dir
+sysm.up, sysm.running, sysm.fail, sysm.dump, sysm.routes, sysm.route_dev = linux_state
+sysm.ifconfig, sysm.route_get, sysm.sysctl = "", {}, {}
+sysm.take()
 
 # ------------------------------------------------- the manual page
 
@@ -3159,7 +3305,7 @@ if have_screen:
         if os.path.exists(shot):
             os.unlink(shot)
         env = {k: v for k, v in os.environ.items() if k not in ("LINES", "COLUMNS")}
-        env.update(TERM="xterm-256color", WGTRAF_DIR=M, TZ="UTC", LC_ALL="C.UTF-8", PYTHONUTF8="1",
+        env.update(TERM="xterm-256color", WGTRAF_DIR=M, TZ="UTC", LC_ALL="C.UTF-8", PYTHONUTF8="1", WGTRAF_OS="linux",
                    XDG_CONFIG_HOME=os.path.join(TMP, "config"))
         if live:
             env.update(WGTRAF_DIR=LIVE, WG_FAKE=FAKE, HOSTS=HOSTS, PATH=BIN + os.pathsep + env.get("PATH", ""))
@@ -3404,10 +3550,13 @@ if have_screen:
     s = screen(["--keys", "g"])
     check("display: g in a replay has nobody to ping", " This is a replay: there is nobody to ping",
           s.rstrip("\n").split("\n")[-1])
-    s = screen(["--keys", "g", "--snapshot-after", "2.6"], live=True)
-    row = [x for x in s.split("\n") if x.startswith("│wgt9") and " alice " in x]
-    check("display, live: g pings the peers that are up (here on the loopback) and shows how long they take",
-          (True, True), ("Ping" in s, bool(row) and (row[0].rstrip("│ ").endswith("ms") or "ping:" in s.split("\n")[0])))
+    if wide_loop:
+        s = screen(["--keys", "g", "--snapshot-after", "2.6"], live=True)
+        row = [x for x in s.split("\n") if x.startswith("│wgt9") and " alice " in x]
+        check("display, live: g pings the peers that are up (here on the loopback) and shows how long they take",
+              (True, True), ("Ping" in s, bool(row) and (row[0].rstrip("│ ").endswith("ms") or "ping:" in s.split("\n")[0])))
+    else:
+        print("skip  pinging stand-in peers on the loopback: only 127.0.0.1 answers on this system")
     s = screen(["--keys", "xy"], live=True)
     check("display, live: x then y suspends the peer: in the file, and out of the running tunnel",
           (True, True, True, False),
@@ -3520,7 +3669,7 @@ if have_screen:
     write(os.path.join(BIN, "ssh"), """#!/bin/sh
 while [ "${1#-}" != "$1" ]; do shift; [ "$1" = BatchMode=yes ] || [ "${1#ConnectTimeout}" != "$1" ] || [ "${1#ServerAlive}" != "$1" ] && shift; done
 host=$1; shift
-[ "$host" = flood ] && { head -c 5000000 /dev/zero | tr '\\0' x; sleep 20; exit 0; }
+[ "$host" = flood ] && { dd if=/dev/zero bs=1000 count=5000 2>/dev/null | tr '\\0' x; sleep 20; exit 0; }
 [ "$host" = evil ] && { printf '\\033[2J\\033[31mowned\\007\\n' >&2; exit 1; }
 [ -d "$HOSTS/$host" ] || { echo "ssh: connect to host $host port 22: No route to host" >&2; exit 255; }
 WG_FAKE="$HOSTS/$host" WGTRAF_DIR="$HOSTS/$host/wireguard" exec sh -c "$*"
@@ -3539,7 +3688,7 @@ WG_FAKE="$HOSTS/$host" WGTRAF_DIR="$HOSTS/$host/wireguard" exec sh -c "$*"
                                     str(int(time.time()) - 5), "1000", "2000", "off"]))
         write(os.path.join(HOSTS, host, "dump"), "\n".join(rows) + "\n")
         write(os.path.join(HOSTS, host, "up"), "wgt9\n")
-    far_env = dict(os.environ, WGTRAF_DIR=LIVE, WG_FAKE=FAKE, HOSTS=HOSTS, TZ="UTC",
+    far_env = dict(os.environ, WGTRAF_DIR=LIVE, WG_FAKE=FAKE, HOSTS=HOSTS, TZ="UTC", WGTRAF_OS="linux",
                    PATH=BIN + os.pathsep + os.environ.get("PATH", ""))
 
     def far_run(*argv):
@@ -3566,7 +3715,7 @@ WG_FAKE="$HOSTS/$host" WGTRAF_DIR="$HOSTS/$host/wireguard" exec sh -c "$*"
     rc, out, err = far_run("status", "--host", "osaka,evil", "--seconds", "0")
     check("hosts: escape sequences in what a host says do not reach the terminal",
           (True, False, False), ("evil: [2J[31mowned" in err, "\x1b" in err + out, "\x07" in err + out))
-    if times is not None:
+    if times is not None and wide_loop:
         rc, out, err = far_run("status", "--host", "osaka", "--ping", "--seconds", "2.5", "--json")
         pings = [p["ping"] for p in json.loads(out)["tunnels"][0]["peers"]] if rc == 0 else []
         check("hosts: --ping has each host ping its own peers (here on the loopback) and report, in "
@@ -3713,7 +3862,8 @@ if have_screen:
     check("display: without a terminal it says what to use instead", (1, True),
           (p.returncode, b"needs a terminal" in p.stderr))
     running_now()
-    env = dict(os.environ, WGTRAF_DIR=LIVE, WG_FAKE=FAKE, PATH=BIN + os.pathsep + os.environ.get("PATH", ""), TZ="UTC")
+    env = dict(os.environ, WGTRAF_DIR=LIVE, WG_FAKE=FAKE, PATH=BIN + os.pathsep + os.environ.get("PATH", ""), TZ="UTC",
+               WGTRAF_OS="linux")
     p = subprocess.Popen([sys.executable, TOOL, "watch", "--interval", "0.3"], stdout=subprocess.PIPE,
                          stderr=subprocess.PIPE, env=env, universal_newlines=True)
     time.sleep(1.5)

@@ -613,6 +613,54 @@ To settle on a real machine, each by asking it and not the documentation:
 7. A live test: a VNET jail and an epair where Linux uses a namespace.
 8. Then rate limits on dummynet and NAT on pf, each measured as on Linux.
 
+## Other systems: OpenBSD (run on 8.0)
+
+`class OpenBSD(FreeBSD)`. What it inherits unchanged was checked on the box:
+`sysctl net.inet.ip.forwarding`, `pfctl -s info`, `route -n get`. What is its
+own, each seen there before it was written down:
+
+- **The tunnel's name is not the interface's.** OpenBSD cannot rename an
+  interface, so wg-quick takes the first free `wgN` (from `wg show
+  interfaces`) and sets `description "wg-quick: NAME"`; it finds its tunnel
+  again by reading `ifconfig`. `wg` itself only knows `wgN`. So the OS object
+  has `real(iface)`, `named(reals)` and `dump_named(text)`: identities on
+  Linux and FreeBSD, a look at `ifconfig` here. They are called in the eight
+  places `wg` is run and nowhere else; everything above that speaks of
+  tunnels by name. A tunnel `wg0` can run on `wg1` while `office` holds
+  `wg0`: tested on the box, peers went to the right one. Not handled: an
+  interface made by hand (`hostname.wgN`, no description) whose name is also
+  a wg-quick tunnel's; the tunnel wins.
+- **`wg-quick up` does not let go of its output.** It backgrounds a route
+  monitor (`route -n monitor` in a subshell) that still holds the script's
+  descriptor 3, a copy of stderr. `subprocess.run` with pipes waits for the
+  end of a pipe that never ends. `run()` gives wg-quick files instead, on
+  every system, since FreeBSD's script does the same.
+- **At boot.** The package brings no rc.d script. `/etc/rc.local` is what the
+  system offers for this and runs last, when the network is up:
+  `/usr/local/bin/wg-quick up NAME  # wgtraf`, one line a tunnel, by full
+  path since rc's PATH has no `/usr/local/bin`. Only wgtraf's own lines are
+  ever touched, the file's mode is kept, and it is made (0644) where there
+  was none.
+- **Routes.** `route -q -n add -inet NET -iface ADDR`, where ADDR is the
+  tunnel's own first address of that family, read from `ifconfig wgN`
+  (never the link-local one): what wg-quick does. `netstat -rn` shortens
+  networks (`192.168.77/24`), so a route is looked up with `route -n get`
+  and taken for the network's own only if destination and mask are exactly
+  it. A route is deleted only while it is the tunnel's.
+- **Priorities.** `route add` gives 8 (static); a network the machine is on
+  has 4 (connected). Another interface's route at 8: `route add` says "File
+  exists", wg-quick takes the tunnel down again, as on Linux. At 4: both
+  stand, the tunnel comes up, and the connected one is used. `route_clash()`
+  words the two, and Linux keeps its own sentence.
+- **The receive time of a packet.** `SO_TIMESTAMP` is 0x800 (Python does not
+  know it there), and the time arrives as a message of kind 4
+  (`SCM_TIMESTAMP`), not of the option's number as on Linux. Asked of the
+  kernel with a datagram to itself. FreeBSD's 2 is from its header only.
+- **Not done:** rate limits (pf queues), NAT (a `nat-to` rule in an anchor
+  of wgtraf's own), `doctor` reading pf's rules, a cron line for `due`, a
+  package. The loopback answers on 127.0.0.1 alone, so the three tests that
+  ping stand-in peers at 127.9.0.x are skipped there.
+
 ## What the real kernel taught
 
 Stand-ins for `wg` and `tc` check that wgtraf asks for the right thing; only

@@ -125,8 +125,14 @@ EVENT_KINDS = ("tun-up", "tun-dn", "up", "down", "idle", "rekey", "roam", "added
 NOTIFY_DEFAULT = tuple(k for k in EVENT_KINDS if k not in ("rekey", "idle"))    # those two are routine
 URGENT = ("tun-dn", "down", "rate", "loss")
 # The kernel's receive time with each packet. Python does not always know the number: 29 on Linux,
-# 0x400 on the BSDs.
-SO_TIMESTAMP = getattr(socket, "SO_TIMESTAMP", 0x400 if "bsd" in sys.platform else 29)
+# 0x400 on FreeBSD, 0x800 on OpenBSD (its sys/socket.h).
+SO_TIMESTAMP = getattr(socket, "SO_TIMESTAMP", 0x800 if sys.platform.startswith("openbsd") else
+                       0x400 if "bsd" in sys.platform else 29)
+# The time then comes in a message beside the packet. On Linux its kind is the option's own
+# number; the BSDs have another for it: 4 on OpenBSD (asked of its kernel), 2 on FreeBSD (its
+# sys/socket.h, not yet asked of a kernel).
+SCM_TIMESTAMP = (4 if sys.platform.startswith("openbsd") else 2 if sys.platform.startswith("freebsd")
+                 else SO_TIMESTAMP)
 
 # The display's themes. For each part of the screen: foreground, background, and "b" for bold, "r"
 # for reverse, "u" for underline. A theme with no colours at all works on any terminal. "green/28"
@@ -990,8 +996,18 @@ def run(argv, mutate=False, check=True, stdin=None):
         emit("+ " + " ".join(argv))
         return 0, ""
     try:
-        p = subprocess.run(argv, input=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                           universal_newlines=True)
+        if argv[0] == "wg-quick":
+            # On the BSDs 'wg-quick up' leaves a route monitor running behind it, which keeps what
+            # it was given to write to open: a pipe would never come to its end, and wgtraf would
+            # wait for it for ever (seen on OpenBSD 8.0). A file has no end to wait for.
+            with tempfile.TemporaryFile("w+") as out, tempfile.TemporaryFile("w+") as err:
+                p = subprocess.run(argv, input=stdin, stdout=out, stderr=err, universal_newlines=True)
+                out.seek(0)
+                err.seek(0)
+                p.stdout, p.stderr = out.read(), err.read()
+        else:
+            p = subprocess.run(argv, input=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               universal_newlines=True)
     except OSError as e:
         if check:
             hint = " (install wireguard-tools)" if argv[0] in ("wg", "wg-quick") else ""
@@ -1019,6 +1035,19 @@ class Linux:
     conf_dir = "/etc/wireguard"
     boot_by = "systemd's wg-quick@ unit"
     can_shape = can_nat = True
+
+    # -- the kernel's name for a tunnel: the tunnel's own, except where wg-quick cannot give it that
+    def real(self, iface):
+        """The interface wg and the kernel know the tunnel by."""
+        return iface
+
+    def named(self, reals):
+        """The tunnels' names for these interfaces, in their order."""
+        return list(reals)
+
+    def dump_named(self, text):
+        """'wg show all dump' with the tunnel's name at the start of each line."""
+        return text
 
     # -- at boot, and the service that then runs the tunnel
     def unit(self, iface):
@@ -1061,6 +1090,12 @@ class Linux:
             if dev and dev != iface and metric in ("0", "1024" if net.version == 6 else "0"):
                 return clean(dev)
         return None
+
+    def route_clash(self, net, iface, table=()):
+        """What follows from another device having the route route_owner() found, in words that
+        fit after the tunnel's name: 'wg-quick will not bring wg0 up ...'."""
+        return ("wg-quick will not bring %s up while that route is there (its 'ip route add' fails, and the "
+                "tunnel is taken down again), and a tunnel that is up sends nothing for that network" % iface)
 
     def route_add(self, net, iface, table=()):
         run(["ip", "-%d" % net.version, "route", "replace", str(net), "dev", iface] + list(table),
@@ -1301,7 +1336,170 @@ class FreeBSD(Linux):
         pass
 
 
-OS = FreeBSD() if sys.platform.startswith("freebsd") else Linux()
+class OpenBSD(FreeBSD):
+    """OpenBSD 6.8 and later, with the wireguard-tools package: the same wg and wg-quick, the files
+    in /etc/wireguard. Two things are its own. wg-quick cannot give an interface the tunnel's name
+    here: the tunnel runs on the first free wgN, which carries the name in its description
+    ("wg-quick: NAME"), and wg is asked by that wgN. And nothing starts a tunnel at boot, so wgtraf
+    keeps a line of its own in /etc/rc.local. Holding a peer to a rate and NAT are not done here
+    yet: each is refused in words, never half done."""
+    name = "OpenBSD"
+    conf_dir = "/etc/wireguard"
+    boot_by = "a line in /etc/rc.local"
+    can_shape = can_nat = False
+    RC_LOCAL = "/etc/rc.local"
+
+    # -- the kernel's name for a tunnel, read as wg-quick itself reads it: from ifconfig
+    def _ifaces(self):
+        """{wgN: tunnel} for the tunnels wg-quick brought up."""
+        rc, out = run(["ifconfig"], check=False)
+        found, real = {}, None
+        for line in out.splitlines() if rc == 0 else ():
+            m = re.match(r"^([a-z]+[0-9]+): ", line)
+            if m:
+                real = m.group(1)
+                continue
+            m = re.match(r"^\tdescription: wg-quick: (.+)$", line)
+            if m and real and real.startswith("wg") and IFACE_RE.match(m.group(1)):
+                found[real] = m.group(1)
+        return found
+
+    def real(self, iface):
+        for real, name in self._ifaces().items():
+            if name == iface:
+                return real
+        return iface            # one made by hand (hostname.wgN) is its own name
+
+    def named(self, reals):
+        names = self._ifaces()
+        return [names.get(r, r) for r in reals]
+
+    def dump_named(self, text):
+        names = self._ifaces()
+        if not names:
+            return text
+        out = []
+        for line in text.split("\n"):
+            head, tab, rest = line.partition("\t")
+            out.append(names.get(head, head) + tab + rest)
+        return "\n".join(out)
+
+    # -- at boot: /etc/rc.local, which the system runs last; one line a tunnel, marked as wgtraf's
+    def _boot_line(self, iface):
+        return "/usr/local/bin/wg-quick up %s  # wgtraf" % iface
+
+    def _rc_local(self):
+        try:
+            return read_text(self.RC_LOCAL).split("\n")
+        except OSError:
+            return []
+
+    def at_boot(self, d, iface):
+        return is_default(d) and self._boot_line(iface) in self._rc_local()
+
+    def set_boot(self, iface, on, check=True):
+        line, was = self._boot_line(iface), self._rc_local()
+        now = [x for x in was if x != line]
+        while now and not now[-1].strip():
+            now.pop()
+        if on:
+            now.append(line)
+        if [x for x in was if x.strip()] == [x for x in now if x.strip()]:
+            return
+        if DRY:
+            emit("%s %s: %s" % ("+ into" if on else "+ out of", self.RC_LOCAL, line))
+            return
+        try:
+            mode = os.stat(self.RC_LOCAL).st_mode & 0o777
+        except OSError:
+            mode = 0o644
+        write_private(self.RC_LOCAL, "\n".join(now) + "\n")
+        os.chmod(self.RC_LOCAL, mode)
+
+    # -- routes: route(8) is given the tunnel's own address as the interface, as wg-quick gives it
+    @staticmethod
+    def _rtable(table):
+        return ["-T", str(table[1])] if len(table) > 1 and str(table[1]).isdigit() else []
+
+    def _addr(self, real, version):
+        rc, out = run(["ifconfig", real], check=False)
+        for line in out.splitlines() if rc == 0 else ():
+            words = line.split()
+            if len(words) > 1 and words[0] == ("inet" if version == 4 else "inet6") and not words[1].startswith("fe80:"):
+                return words[1].split("%")[0]
+        return None
+
+    def _route(self, net, table):
+        """What the routing table holds for exactly this network: (interface, True), or (the
+        interface of the route that would carry it, False), or (None, False)."""
+        rc, out = run(["route", "-n"] + self._rtable(table) + ["get", self._family(net), str(net)], check=False)
+        got = dict(re.findall(r"^\s*(destination|mask|interface):\s*(\S+)", out, re.M)) if rc == 0 else {}
+        dev, dest, mask = got.get("interface"), got.get("destination", ""), got.get("mask")
+        if not dev:
+            return None, False
+        if dest == "default":
+            return dev, net.prefixlen == 0
+        try:
+            bits = bin(int(ipaddress.ip_address(mask))).count("1") if mask else net.max_prefixlen
+            return dev, ipaddress.ip_address(dest) == net.network_address and bits == net.prefixlen
+        except ValueError:
+            return dev, False
+
+    def route_owner(self, net, iface, table=()):
+        dev, exact = self._route(net, table)
+        if not exact or dev == self.real(iface):
+            return None
+        return clean(self._ifaces().get(dev, dev))
+
+    def route_clash(self, net, iface, table=()):
+        """Routes have a priority here. One of another interface's at the priority route(8) gives
+        ours (8, static) is in the way as on Linux: 'route add' fails and wg-quick takes the tunnel
+        down again. A better one (4: a network the machine is itself on) is not: both stand, the
+        tunnel comes up, and the other is the one used. Both seen on OpenBSD 8.0."""
+        rc, out = run(["route", "-n"] + self._rtable(table) + ["get", self._family(net), str(net)], check=False)
+        m = re.search(r"^\s*priority:\s*(\d+)", out, re.M) if rc == 0 else None
+        if m and int(m.group(1)) < 8:
+            return ("%s comes up all the same, with a route of its own beside that one, but that one is "
+                    "preferred: nothing for that network goes through the tunnel while it is there" % iface)
+        return ("wg-quick will not bring %s up while that route is there (its 'route add' fails, and the "
+                "tunnel is taken down again), and a tunnel that is up sends nothing for that network" % iface)
+
+    def route_add(self, net, iface, table=()):
+        addr = self._addr(self.real(iface), net.version)
+        if not addr:
+            emit("note: %s has no IPv%d address of its own, and a route here is given one: no route for %s"
+                 % (iface, net.version, net))
+            return
+        run(["route", "-q", "-n"] + self._rtable(table) + ["add", self._family(net), str(net), "-iface", addr],
+            mutate=True, check=False)
+
+    def route_del(self, net, iface, table=()):
+        dev, exact = self._route(net, table)
+        if exact and dev == self.real(iface):       # the tunnel's own, and no other's
+            run(["route", "-q", "-n"] + self._rtable(table) + ["delete", self._family(net), str(net)],
+                mutate=True, check=False)
+
+    def route_dev(self, host):
+        dev = FreeBSD.route_dev(self, host)
+        return self._ifaces().get(dev, dev) if dev else None
+
+    def need_shaper(self):
+        raise Fail("holding a peer to a rate is not done on OpenBSD yet (on Linux the kernel's tc does it; here "
+                   "it will be pf's queues). A quota can still suspend a peer that is over it: --over suspend")
+
+    def shape_show(self, iface):
+        return ["no rate limits are put in place on OpenBSD yet"]
+
+    def need_nat(self):
+        raise Fail("--nat is not done on OpenBSD yet (on Linux nftables does it; here it will be pf). The "
+                   "tunnel itself works without it: give pf a nat-to rule for the tunnel's network by hand")
+
+
+# WGTRAF_OS names another than this machine's: for the tests, whose stand-in commands play a
+# Linux system on whatever machine runs them.
+OS = {"linux": Linux, "freebsd": FreeBSD, "openbsd": OpenBSD}.get(
+    os.environ.get("WGTRAF_OS", ""),
+    OpenBSD if sys.platform.startswith("openbsd") else FreeBSD if sys.platform.startswith("freebsd") else Linux)()
 DEFAULT_DIR = OS.conf_dir
 
 
@@ -1543,7 +1741,7 @@ def save(d, iface, conf, keep=True):
 
 def up_ifaces():
     rc, out = run(["wg", "show", "interfaces"], check=False)
-    return out.split() if rc == 0 else []
+    return OS.named(out.split()) if rc == 0 else []
 
 
 def unit(iface):
@@ -1708,7 +1906,7 @@ def sync_text(iface, conf):
             ("PrivateKey", "private-key", lambda v: key_bytes(v) is not None)):
         if it is None or it.get(key):
             continue
-        rc, out = run(["wg", "show", iface, what], check=False)
+        rc, out = run(["wg", "show", OS.real(iface), what], check=False)
         if rc == 0 and ok(out.strip()):
             have.append("%s = %s" % (key, out.strip()))
     if have and "[Interface]\n" in text:
@@ -1724,11 +1922,12 @@ def drop_psks(iface, conf):
             if not p.suspended and p.get("PublicKey") and not p.get("PresharedKey")}
     if not bare:
         return
-    rc, out = run(["wg", "show", iface, "preshared-keys"], check=False)
+    real = OS.real(iface)
+    rc, out = run(["wg", "show", real, "preshared-keys"], check=False)
     for line in out.splitlines() if rc == 0 else ():
         key, _, psk = line.partition("\t")
         if key in bare and psk.strip() not in ("", "(none)"):
-            run(["wg", "set", iface, "peer", key, "preshared-key", os.devnull], mutate=True)
+            run(["wg", "set", real, "peer", key, "preshared-key", os.devnull], mutate=True)
 
 
 def route_owner(net, iface, table=()):
@@ -1747,7 +1946,7 @@ def apply(d, iface, conf, old=None):
         try:
             with os.fdopen(fd, "w") as f:
                 f.write(text)
-            run(["wg", "syncconf", iface, tmp], mutate=True)
+            run(["wg", "syncconf", OS.real(iface), tmp], mutate=True)
         finally:
             os.unlink(tmp)
         drop_psks(iface, conf)
@@ -1758,9 +1957,8 @@ def apply(d, iface, conf, old=None):
         if other:
             # 'ip route replace' would take the route away from whoever has it: a network this
             # machine is itself on, say. That is not this command's to do.
-            emit("note: %s already has a route by %s, which is left as it is: nothing for %s goes through %s, "
-                 "and wg-quick will not bring %s up again while both are there. Take that route away, or the "
-                 "network out of the peer's AllowedIPs" % (n, other, n, iface, iface))
+            emit("note: %s already has a route by %s, which is left as it is. %s. Take that route away, or "
+                 "the network out of the peer's AllowedIPs" % (n, other, OS.route_clash(n, iface, table)))
             continue
         OS.route_add(n, iface, table)
     for n in sorted(was - new, key=str):
@@ -2029,7 +2227,7 @@ def account(d, now=None, act=True):
     now = time.time() if now is None else now
     confs = load_all(d)
     rc, out = run(["wg", "show", "all", "dump"], check=False)
-    dump = parse_dump(out) if rc == 0 else {}
+    dump = parse_dump(OS.dump_named(out)) if rc == 0 else {}
     data = load_usage(d)
     before = json.dumps(data, sort_keys=True)
     todo, known, said = [], set(), []
@@ -2136,7 +2334,7 @@ def due(d, now=None):
 def live_dump():
     """The output of 'wg show all dump'. It carries private keys: parse_dump drops them."""
     try:
-        return run(["wg", "show", "all", "dump"])[1]
+        return OS.dump_named(run(["wg", "show", "all", "dump"])[1])
     except Fail as e:
         root = hasattr(os, "geteuid") and os.geteuid() != 0
         raise Fail("%s%s" % (e, " (wgtraf needs root)" if root else ""))
@@ -2660,7 +2858,7 @@ class Prober:
                     break
                 when = None                 # when the kernel received it: the only time worth having, since
                 for level, kind, cdata in anc:      # we read up to a whole round after it arrived
-                    if level == socket.SOL_SOCKET and kind == SO_TIMESTAMP and len(cdata) >= struct.calcsize("ll"):
+                    if level == socket.SOL_SOCKET and kind == SCM_TIMESTAMP and len(cdata) >= struct.calcsize("ll"):
                         sec, usec = struct.unpack("ll", cdata[:struct.calcsize("ll")])
                         when = sec + usec / 1e6
                 if version == 4 and got[1] and data and data[0] >> 4 == 4:
@@ -5898,7 +6096,7 @@ def doctor(d, iface, ident=None):
         say("fail", "%s is down" % iface, "'wgtraf up %s' brings it up" % iface)
         return out
     rc, text = run(["wg", "show", "all", "dump"], check=False)
-    live = parse_dump(text).get(iface) if rc == 0 else None
+    live = parse_dump(OS.dump_named(text)).get(iface) if rc == 0 else None
     if live is None:
         say("fail", "wg does not show %s although it is up" % iface)
         return out
@@ -6112,11 +6310,9 @@ def check_conf(d, name, conf, ports):
     for n in sorted(routes(conf), key=str):
         other = route_owner(n, name, table)
         if other:
-            out.append(("warning", "%s, an AllowedIP of %s, already has a route by %s. wg-quick will not bring "
-                                   "%s up while that route is there (its 'ip route add' fails, and the tunnel is "
-                                   "taken down again), and a tunnel that is up sends nothing for that network. "
+            out.append(("warning", "%s, an AllowedIP of %s, already has a route by %s. %s. "
                                    "Take the route away, or the network out of the AllowedIPs"
-                        % (n, nets.get(str(n), "a peer"), other, name)))
+                        % (n, nets.get(str(n), "a peer"), other, OS.route_clash(n, name, table))))
     if len([p for p in conf.peers if not p.suspended]) > 1 and it.get("ListenPort"):
         for fam in (4, 6):
             if any(i.version == fam for i in iface_networks(conf)) and OS.forwarding(fam) is False:

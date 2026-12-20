@@ -19,6 +19,42 @@ All notable changes to wgtraf. The format follows
   FreeBSD itself**: `docs/design.md` lists what a real machine has to
   settle.
 
+- **OpenBSD, running.** Built on the same object as FreeBSD, and run on
+  OpenBSD 8.0 with wireguard-tools 1.0.20210914 and Python 3.14: adding,
+  changing, suspending and removing tunnels and peers, routes, preshared
+  keys, `check`, `doctor`, ping, `status`, and starting at boot.
+  - A tunnel's name is not its interface there. wg-quick runs tunnel
+    `office` on the first free `wgN` and writes the name into that
+    interface's description; `wg` knows only the `wgN`. wgtraf reads the
+    descriptions as wg-quick does and asks `wg` by the kernel's name, so a
+    tunnel called `wg0` that runs on `wg1` is still `wg0` everywhere in
+    wgtraf.
+  - Nothing on OpenBSD starts a wg-quick tunnel at boot, so `--boot` and
+    `enable` keep a line of their own in `/etc/rc.local`.
+  - Routes go in as wg-quick puts them: by the tunnel's own address.
+    Routes have a priority there, and what a route in a tunnel's way means
+    goes by it: at the tunnel's own priority the tunnel will not start, at
+    a better one (a network the machine is on) it starts and the other
+    route is the one used. `check` says which.
+  - Rate limits, quotas that hold to a rate, and `--nat` are refused in
+    words until they are built on pf.
+
+### Fixed
+- **`wg-quick up` could leave wgtraf waiting for ever.** On the BSDs
+  wg-quick leaves a route monitor running behind it, which keeps the pipe
+  it was given open; wgtraf waited for the pipe's end. wg-quick's output
+  is now collected in a file. Found on OpenBSD; Linux was never affected.
+- **Ping never timed an answer on the BSDs.** The kernel's receive time
+  comes in a message whose kind is the option's own number on Linux and
+  another on the BSDs (4 on OpenBSD, asked of its kernel). Answers
+  arrived and were all counted as untimed.
+
+### Tests
+- The suite runs on OpenBSD itself. It begins as on Linux whatever machine
+  runs it; commands only GNU has (`head -c`) are gone from it; the checks
+  that ping stand-in peers on 127.9.0.x are skipped where the loopback
+  answers on 127.0.0.1 alone.
+
 ## [0.17.4] - 2026-12-20
 
 ### Added
