@@ -13,7 +13,7 @@ Python 3 standard library only.
   tunnel.
 
 ```
- wgtraf 0.17.2  WireGuard tunnels                                                   replay  10:14:50
+ wgtraf 0.17.3  WireGuard tunnels                                                   replay  10:14:50
 ┌─ Overall flow ───────────────────────────────────────────────────────────────────────────────────┐
 │Rx now               31.9 Mb/s   Rx history, full scale 44.2 Mb/s                                 │
 │Tx now               14.0 Mb/s      ## ###   ##       #     # #   #  #  #     ####      #    #  # │
@@ -198,7 +198,8 @@ do not tell colours apart).
 - **Bell** rings the terminal, or flashes it, when a tunnel goes down, a
   peer stops answering although it should, or one goes over its quota.
 
-What is chosen is remembered in `~/.config/wgtraf/options.json`. For a single
+What is chosen is remembered in `~/.config/wgtraf/options.json` (yours, also
+when the display was run with `sudo`). For a single
 run, `--theme NAME`, `--rates bits|bytes`, `--private` and
 `--bell off|bell|flash` set them without changing what is saved; `--rates`
 and `--private` also work with `status` and `top`.

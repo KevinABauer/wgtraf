@@ -6,6 +6,41 @@ All notable changes to wgtraf. The format follows
 
 ## [Unreleased]
 
+## [0.17.3] - 2026-12-20
+
+### Fixed
+- **`peer set --no-psk` did not take the preshared key out of a running
+  tunnel.** `wg syncconf` leaves a peer the key it has where the file gives
+  it none (wireguard-tools 1.0.20210914, the current release; confirmed on
+  the kernel). The file said no key, the kernel still asked for one, and
+  the peer could not connect until a restart. The key is now taken away by
+  name after every sync, for any peer whose file has none.
+- **A route that another device already had was taken from it.** A peer
+  whose AllowedIPs name a network this machine is itself on got that
+  network's route by `ip route replace`, and the machine lost its way to
+  its own network. Such a route is now left where it is, and the command
+  says so. A route to the same network at another metric is not in the
+  way and is added as before.
+- **Options saved under `sudo` belonged to root.** Where sudo keeps the
+  caller's HOME, the display run as root wrote `options.json` into the
+  caller's home as root's file, and the caller could no longer change
+  their own options. The file, and any directory made for it, now belong
+  to the owner of the directory they are put in. The owner is set on the
+  new file before it has its name, and a link is never followed.
+- **The copy kept for `undo` was not a copy.** A file with Windows line
+  ends was kept, and put back, with Unix ones. The copy is now the file
+  byte for byte, and `undo` puts back just that.
+- **The `blue` theme on a terminal with eight colours** showed trouble as
+  red on blue, which cannot be read. It is white on red there, and a
+  question or an error on the status line is a red bar.
+
+### Tests
+- A terminal with eight colours, one with none, and one with too few
+  colour pairs for a theme (made with `tic`) are each drawn for real.
+  The fallback to the theme without colours had never been run.
+- On the kernel: a preshared key given and taken away again without a
+  restart, and a route that belongs to another device left with it.
+
 ## [0.17.2] - 2026-12-19
 
 ### Added

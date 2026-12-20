@@ -532,6 +532,35 @@ knows a rekey by `rekeyed()`: a peer in each version of the file whose lines
 are the same but for `PublicKey`, with exactly one candidate. Anything
 looser would hand one person's count to another after a remove and an add.
 
+## What 0.17.3 put right
+
+- **`wg syncconf` adds and replaces, it does not take away, a peer's
+  preshared key.** Like the port and the mark in 0.17.0, found by asking the
+  kernel and not the documentation. `drop_psks()` runs after every sync:
+  one `wg show IFACE preshared-keys`, and a `wg set ... preshared-key
+  /dev/null` for each running peer that has a key the file does not.
+- **`ip route replace` is not `add` that cannot fail.** It replaces the
+  route of the same prefix and metric whoever has it. `route_owner()` asks
+  first (`ip route show exact`), and a route by another device at our
+  metric (0, or 1024 for IPv6) is left alone with a note. Refusing the
+  whole command was the other choice; but `apply()` runs after the file is
+  saved, from a dozen commands and the timer, and a note is what each of
+  them can deliver.
+- **Root writing into a directory that is not root's** is the one place
+  wgtraf does that (`sudo` that keeps HOME, and the options file). The file
+  is given to the directory's owner with `fchown` on the descriptor of the
+  new file, before the rename, and a directory just made through a
+  descriptor opened with `O_NOFOLLOW` and only while it is still root's:
+  a path is never chowned, since whoever owns the directory decides what a
+  path there means by the time root gets to it.
+- **A copy is bytes.** `read_text()` reads with universal newlines and
+  `write_private()` writes `\n`; fine for a file wgtraf is changing anyway,
+  wrong for the copy of the one it was. `.bak` and `undo` move bytes.
+- **The eight plain colours have one background that carries an alarm:
+  red.** A theme's second choice can now be a name as well as a number
+  (`"red/blue"`: red where there are eight colours, the theme's blue where
+  203 is to be had for the letters).
+
 ## What the real kernel taught
 
 Stand-ins for `wg` and `tc` check that wgtraf asks for the right thing; only

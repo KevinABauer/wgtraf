@@ -16,6 +16,7 @@ import copy
 import importlib.machinery
 import importlib.util
 import io
+import ipaddress
 import json
 import os
 import re
@@ -61,6 +62,7 @@ class System:
         self.clock = "yes"      # what timedatectl says of the clock being synchronised
         self.running = {}       # what 'wg show TUNNEL fwmark' and the like say: {(tunnel, what): value}
         self.fail = None        # the start of a command that is to fail
+        self.routes = {}        # what 'ip route show exact NET' says: {net: text}
 
     def __call__(self, argv, mutate=False, check=True, stdin=None):
         if mutate and wt.DRY:
@@ -74,6 +76,8 @@ class System:
             return 0, value + "\n" if value else ""
         if argv[:3] == ["wg", "show", "interfaces"]:
             return 0, " ".join(sorted(self.up)) + "\n"
+        if argv[0] == "ip" and "exact" in argv:
+            return 0, self.routes.get(argv[argv.index("exact") + 1], "")
         if argv[:4] == ["wg", "show", "all", "dump"]:
             return 0, self.dump
         if argv[0] == "timedatectl":
@@ -105,7 +109,7 @@ class System:
     def take(self):
         calls, self.calls = self.calls, []
         return [" ".join(c) for c in calls if c[:2] != ["wg", "show"] and c[0] != "timedatectl"
-                and c[:3] != ["ip", "-o", "route"]
+                and c[:3] != ["ip", "-o", "route"] and not (c[0] == "ip" and "exact" in c)
                 and c[:2] not in (["systemctl", "is-enabled"], ["systemctl", "is-active"])]
 
 
@@ -2600,6 +2604,87 @@ fresh(BASE)
 sysm.up.discard("wgr1")
 sysm.running, sysm.fail, sysm.dump = {}, None, ""
 
+# ------------------- what 0.17.3 put right: keys, routes, copies, owners
+
+PSK = wt.gen_psk()
+fresh(BASE + rpeer(1, "a", "10.50.0.2/32", "PresharedKey = %s\n" % PSK) + rpeer(2, "b", "10.50.0.3/32"))
+sysm.running[("wgr1", "preshared-keys")] = "%s\t%s\n%s\t(none)" % (RP[1], PSK, RP[2])
+rc, out, err = rwg("peer", "set", "wgr1", "a", "--no-psk")
+calls = sysm.take()
+check("peer set --no-psk: the running peer's preshared key is taken away by name, since wg syncconf leaves it; "
+      "a peer that has none is not touched",
+      (0, True, False, False),
+      (rc, "wg set wgr1 peer %s preshared-key %s" % (RP[1], os.devnull) in calls,
+       any(c.startswith("wg set wgr1 peer %s" % RP[2]) for c in calls), "PresharedKey" in read(RCONF)))
+fresh(BASE + rpeer(1, "a", "10.50.0.2/32", "PresharedKey = %s\n" % PSK))
+sysm.running[("wgr1", "preshared-keys")] = "%s\t%s" % (RP[1], PSK)
+rwg("peer", "set", "wgr1", "a", "--keepalive", "25")
+check("a peer whose file gives it a preshared key keeps it", False,
+      any("preshared-key" in c for c in sysm.take()))
+
+fresh(BASE + rpeer(1, "a", "10.50.0.2/32"))
+sysm.routes = {"192.168.60.0/24": "192.168.60.0/24 dev eth0 proto kernel scope link src 192.168.60.5 \n",
+               "192.168.61.0/24": "192.168.61.0/24 dev eth0 proto dhcp scope link src 192.168.61.5 metric 100 \n",
+               "192.168.62.0/24": "192.168.62.0/24 dev wgr1 scope link \n"}
+rc, out, err = rwg("peer", "set", "wgr1", "a", "--allowed-ips", "10.50.0.2/32,192.168.60.0/24,192.168.61.0/24,192.168.62.0/24")
+calls = sysm.take()
+check("a route another device already has is left to it, and said; one at another metric, or the tunnel's own, "
+      "is no hindrance",
+      (0, False, True, True, True),
+      (rc, any("192.168.60.0/24" in c for c in calls), "ip -4 route replace 192.168.61.0/24 dev wgr1" in calls,
+       "ip -4 route replace 192.168.62.0/24 dev wgr1" in calls,
+       "192.168.60.0/24 already has a route by eth0" in out and "192.168.61" not in out))
+sysm.routes = {"fd00:60::/64": "fd00:60::/64 dev eth0 proto kernel metric 256 pref medium\n",
+               "fd00:61::/64": "fd00:61::/64 dev eth0 metric 1024 pref medium\n"}
+check("the same for IPv6, where a route with no metric given has 1024", (None, "eth0"),
+      (wt.route_owner(ipaddress.ip_network("fd00:60::/64"), "wgr1"),
+       wt.route_owner(ipaddress.ip_network("fd00:61::/64"), "wgr1")))
+sysm.routes = {}
+
+crlf = (BASE + rpeer(1, "a", "10.50.0.2/32")).replace("\n", "\r\n").encode()
+fresh(BASE)
+with open(RCONF, "wb") as f:
+    f.write(crlf)
+rc, out, err = rwg("peer", "set", "wgr1", "a", "--keepalive", "25")
+with open(RCONF + ".bak", "rb") as f:
+    kept_copy = f.read()
+rc2, out2, err2 = rwg("undo", "wgr1")
+with open(RCONF, "rb") as f:
+    put_back = f.read()
+check("the copy kept for undo is the file byte for byte, line ends and all, and undo puts back just that",
+      (0, 0, crlf, crlf), (rc, rc2, kept_copy, put_back))
+
+if os.name == "posix" and os.geteuid() == 0:
+    kept_xdg = os.environ.get("XDG_CONFIG_HOME")
+    home = os.path.join(TMP, "somebody")
+    os.mkdir(home)
+    os.chown(home, 65534, 65534)
+    os.environ["XDG_CONFIG_HOME"] = os.path.join(home, ".config")
+    wt.save_options({"theme": "dark"})
+    owners = [os.stat(os.path.join(home, *x)).st_uid for x in ((".config",), (".config", "wgtraf"),
+                                                              (".config", "wgtraf", "options.json"))]
+    wt.save_options({"theme": "light"})
+    owners.append(os.stat(os.path.join(home, ".config", "wgtraf", "options.json")).st_uid)
+    os.environ["XDG_CONFIG_HOME"] = os.path.join(TMP, "roots", ".config")
+    os.mkdir(os.path.join(TMP, "roots"))
+    wt.save_options({"theme": "dark"})
+    owners.append(os.stat(os.path.join(TMP, "roots", ".config", "wgtraf", "options.json")).st_uid)
+    os.symlink("/etc", os.path.join(TMP, "decoy"))
+    wt.hand_over_dir(os.path.join(TMP, "decoy"), (65534, 65534))
+    owners.append(os.stat("/etc").st_uid)
+    if kept_xdg is None:
+        del os.environ["XDG_CONFIG_HOME"]
+    else:
+        os.environ["XDG_CONFIG_HOME"] = kept_xdg
+    check("options saved by root into somebody's home (sudo that keeps HOME) are that somebody's, with the "
+          "directories made for them; in root's own home they are root's; a link is never followed",
+          [65534, 65534, 65534, 65534, 0, 0], owners)
+else:
+    print("skip  who the saved options belong to: needs root on a Unix")
+fresh(BASE)
+sysm.up.discard("wgr1")
+sysm.running, sysm.fail, sysm.dump = {}, None, ""
+
 # ------------------------------------------------- names beyond ASCII
 
 YAMADA = "\u5c71\u7530\u30ce\u30fc\u30c8"          # a name in Japanese: five characters, ten columns
@@ -2637,8 +2722,9 @@ COLOURS = {"black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"
 check("themes: five of them, each saying how every part of the screen looks, in colours curses has",
       (["blue", "dark", "light", "green", "mono"], True, True),
       (list(wt.THEMES), all(sorted(roles) == sorted(wt.THEME_ROLES) for _, roles in wt.THEMES.values()),
-       all(((fg is None and bg is None) or (fg.partition("/")[0] in COLOURS and bg in COLOURS
-                                             and (fg.partition("/")[2] or "16").isdigit())) and set(how) <= set("bru")
+       all(((fg is None and bg is None) or (fg.partition("/")[0] in COLOURS and bg.partition("/")[0] in COLOURS
+                                             and (fg.partition("/")[2] or "16").isdigit()
+                                             and (bg.partition("/")[2] or "red") in COLOURS)) and set(how) <= set("bru")
            for _, roles in wt.THEMES.values() for fg, bg, how in roles.values())))
 check("themes: within one, what is up, what is down and what is a warning never look the same",
       True, all(len({roles[r] for r in ("ok", "err", "warn")}) == 3 for name, (_, roles) in wt.THEMES.items()
@@ -2652,6 +2738,9 @@ check("themes: bold black, which terminals draw grey, is never asked for: colour
 check("themes: a colour of the 256 is used where the terminal has them, and its plain name where not",
       ((28, "white", ""), ("green", "white", ""), (None, None, "bu")),
       (wt.theme_plan("light", True)["ok"], wt.theme_plan("light", False)["ok"], wt.theme_plan("mono", True)["err"]))
+check("themes: blue with eight colours shows trouble as white on red, since red on blue cannot be read; with 256 "
+      "it is a red that can", (("white", "red", "b"), (203, "blue", "b")),
+      (wt.theme_plan("blue", False)["err"], wt.theme_plan("blue", True)["err"]))
 check("themes: in the two without colours to tell by, a row that is down is not drawn like the row under the cursor",
       [True, True], [wt.THEMES[n][1]["err"][2] != wt.THEMES[n][1]["sel"][2] and "r" not in wt.THEMES[n][1]["err"][2]
                      for n in ("green", "mono")])
@@ -3352,6 +3441,26 @@ if have_screen:
     os.replace(lfar, lfile)
     check("display, live: a tunnel's file that is a symbolic link is said on the status line as it opens",
           (True, True), ("wgt9.conf is a symbolic link to" in s.rstrip("\n").split("\n")[-1], "│wgt9 " in s))
+    s = screen(["--theme", "blue", "--keys", "tx"], env_more={"TERM": "xterm"})
+    check("display, eight colours: the blue theme draws, and trouble (here a question) is on a red background, "
+          "not red on blue", (0, True, True, False),
+          (RCODE[0], s.rstrip("\n").split("\n")[-1].startswith(" Suspend alice on wg0?"),
+           bool(re.search(rb"\x1b\[[0-9;]*41m", RAW[0])), bool(re.search(rb"\x1b\[(1;)?31(;44)?m", RAW[0]))))
+    s = screen(["--theme", "blue"], env_more={"TERM": "vt100"})
+    check("display, a terminal with no colours: the theme without is used, and nothing is asked for in colour",
+          (0, True, False), (RCODE[0], "│wg0 " in s, bool(re.search(rb"\x1b\[[0-9;]*[34][0-7]m", RAW[0]))))
+    if shutil.which("tic"):
+        few = os.path.join(TMP, "terminfo")
+        os.mkdir(few)
+        write(os.path.join(TMP, "few.ti"), "wgtraf-few|xterm with four colour pairs,\n\tpairs#4, use=xterm,\n")
+        made = subprocess.run(["tic", "-x", "-o", few, os.path.join(TMP, "few.ti")], stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE)
+        s = screen(["--theme", "blue"], env_more={"TERM": "wgtraf-few", "TERMINFO": few})
+        check("display, a terminal with too few colour pairs for a theme: it falls back to the theme without, "
+              "and draws", (0, 0, True, True),
+              (made.returncode, RCODE[0], "│wg0 " in s, "─ Peers by name ─" in s))
+    else:
+        print("skip  a terminal with too few colour pairs: no tic here to make one")
     before = set(os.listdir(TMP))
     s = screen(["--snapshot-after", "2.5"], feed=[(1.2, b"\x1bOQ")])
     new = [f for f in set(os.listdir(TMP)) - before if f.startswith("wgtraf-monitor-")]

@@ -54,6 +54,7 @@ cleanup() {
   for c in "$TMP"/wgtc0.conf "$TMP"/wgtd0.conf; do [ -f "$c" ] && client_down "$c"; done
   "$W" remove $T --purge >/dev/null 2>&1
   ip link del $T 2>/dev/null
+  ip link del wgtdum 2>/dev/null
   systemctl disable wg-quick@$T.service >/dev/null 2>&1
   rm -f /etc/wireguard/$T.conf /etc/wireguard/$T.conf.bak
   nft delete table inet wgtraf_$T 2>/dev/null
@@ -255,6 +256,10 @@ if [ ! -e /etc/wireguard/wgt8.conf ] && ! ip link show wgt8 >/dev/null 2>&1; the
   ip link add wgt8 type wireguard && wg set wgt8 private-key "$TMP/k8" listen-port 51991 fwmark 51820 \
     && ip addr add 10.98.0.1/24 dev wgt8 && ip link set wgt8 up
   check "a peer is added to a tunnel whose port and mark are not in its file" sh -c "'$W' peer add wgt8 far --public-key \"\$(wg genkey | wg pubkey)\" >/dev/null && [ \"\$(wg show wgt8 peers | wc -l)\" = 1 ]"
+  FAR=$(wg show wgt8 peers | head -1)
+  # 'wg syncconf' leaves a peer the preshared key it has where the file gives it none.
+  check "peer set --new-psk: the running peer has a preshared key" sh -c "'$W' peer set wgt8 far --new-psk >/dev/null && wg show wgt8 preshared-keys | grep -F '$FAR' | grep -qv '(none)'"
+  check "peer set --no-psk: and none again, without a restart" sh -c "'$W' peer set wgt8 far --no-psk >/dev/null && wg show wgt8 preshared-keys | grep -F '$FAR' | grep -q '(none)'"
   check "the port it listens on is as it was" sh -c "[ \"\$(wg show wgt8 listen-port)\" = 51991 ]"
   check "and the mark on its own packets" sh -c "[ \"\$(wg show wgt8 fwmark)\" = 0xca6c ]"
   check "and its key" sh -c "[ \"\$(wg show wgt8 public-key)\" = \"\$(wg pubkey < '$TMP/k8')\" ]"
@@ -277,6 +282,12 @@ PY
   FARKEY=$(python3 "$TMP/far.py" 12345 | cut -d' ' -f1)
   check "peer rekey: what the peer has used goes with it to the new key" sh -c "'$W' peer rekey wgt8 far --server-endpoint 192.0.2.1:51991 -o '$TMP/far.conf' >/dev/null && [ \"\$(python3 '$TMP/far.py' | cut -d' ' -f2)\" = 12345 ] && ! wg show wgt8 peers | grep -qF '$FARKEY'"
   check "undo after it: the old key is back in the kernel, and the count is still the peer's" sh -c "'$W' undo wgt8 >/dev/null && [ \"\$(python3 '$TMP/far.py')\" = '$FARKEY 12345' ] && wg show wgt8 peers | grep -qF '$FARKEY'"
+  # A network this machine is itself on has its route by another device: that route is not taken.
+  if ip link add wgtdum type dummy 2>/dev/null; then
+    ip addr add 10.96.5.1/24 dev wgtdum && ip link set wgtdum up
+    check "a peer for a network that already has a route by another device: said, and the route left where it is" sh -c "'$W' peer add wgt8 lan --public-key \"\$(wg genkey | wg pubkey)\" --allowed-ips 10.96.5.0/24 | grep -q '10.96.5.0/24 already has a route by wgtdum' && ip route show exact 10.96.5.0/24 | grep -q 'dev wgtdum' && ! ip route show exact 10.96.5.0/24 | grep -q 'dev wgt8'"
+    ip link del wgtdum 2>/dev/null
+  fi
   # A file that is a symbolic link: said as a command opens, and said again by the change that
   # puts a file in the link's place.
   mv /etc/wireguard/wgt8.conf "$TMP/real8.conf" && ln -s "$TMP/real8.conf" /etc/wireguard/wgt8.conf
