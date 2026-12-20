@@ -1,4 +1,4 @@
-.TH WGTRAF 1 "2026-12-20" "wgtraf 0.17.4" "User Commands"
+.TH WGTRAF 1 "2026-12-21" "wgtraf 0.18.0" "User Commands"
 .SH NAME
 wgtraf \- WireGuard tunnel manager and live monitor
 .SH SYNOPSIS
@@ -54,7 +54,10 @@ It works on the ordinary
 files in
 .I /etc/wireguard
 (on FreeBSD,
-.IR /usr/local/etc/wireguard )
+.IR /usr/local/etc/wireguard ;
+on OpenBSD,
+.I /etc/wireguard
+as on Linux)
 and keeps what it needs to know (peer names, expiry dates, quotas, rate
 limits, suspended peers) in comments in those files, which
 .BR wg (8)
@@ -82,6 +85,19 @@ unit. Rate limits
 a quota that holds to a rate) and
 .B \-\-nat
 are not done there yet and are refused; a quota can suspend.
+.PP
+On OpenBSD a tunnel's name is not its interface's:
+.BR wg\-quick (8)
+runs the tunnel on the first free
+.BI wg N
+and writes the name into that interface's description.
+.B wgtraf
+speaks of a tunnel by its name everywhere. A tunnel is started at boot by a
+line of its own in
+.IR /etc/rc.local .
+Rate limits and
+.B \-\-nat
+are refused there as on FreeBSD.
 .SH COMMANDS
 .SS Watching
 .TP

@@ -1,0 +1,32 @@
+ wgtraf 0.18.0  WireGuard tunnels on 3 hosts                                                           up 0:00:07  15:22:44
+┌─ Tunnels ────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│Tunnel               State      Port   Peers   Rx b/s   Tx b/s   Rx total   Tx total Rx session Tx session                │
+│freebsd:wgl1         up        51820     1/1    43.3M     1.4M    628 MiB    589 MiB   30.5 MiB   1.01 MiB                │
+│freebsd:wgl2         up        51821     1/1      925     1.0k   2.55 KiB   2.87 KiB      696 B      768 B                │
+│local:wgl1           up        51820     1/1     1.4M    41.8M    589 MiB    632 MiB   1.19 MiB   35.8 MiB                │
+│local:wgl3           up        51821     1/1     5.1k     5.1k   13.6 KiB   13.7 KiB   4.38 KiB   4.38 KiB                │
+│openbsd:office       up        51820     0/1        0        0        0 B        0 B        0 B        0 B                │
+│openbsd:wg0          up        51821     0/1        0        0        0 B        0 B        0 B        0 B                │
+│openbsd:wgl2         up        51822     1/1      994      994   2.73 KiB   2.92 KiB      768 B      768 B                │
+└─────────────────────────────────────────────────────────────────────────────────────────────────────────────── 1-7 of 8 ─┘
+┌─ Peers by name ──────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│Tunnel         Peer         Endpoint              Handshk   Rx b/s   Tx b/s State Allowed IPs           Rx total  Tx total│
+│freebsd:wgl1   guest        (hidden)               1m 26s    43.3M     1.4M up    (hidden)               628 MiB   589 MiB│
+│freebsd:wgl2   openbsd      (hidden)                   6s      925     1.0k up    (hidden)              2.55 KiB  2.87 KiB│
+│local:wgl1     freebsd      (hidden)               1m 27s     1.4M    41.8M up    (hidden)               589 MiB   632 MiB│
+│local:wgl3     openbsd      (hidden)                   8s     5.1k     5.1k up    (hidden)              13.6 KiB  13.7 KiB│
+│openbsd:office site         -                       never        0        0 never (hidden)                   0 B       0 B│
+│openbsd:wg0    p1           -                       never        0        0 never (hidden)                   0 B       0 B│
+│openbsd:wgl2   freebsd      (hidden)                   6s      994      994 up    (hidden)              2.73 KiB  2.92 KiB│
+│openbsd:wgl3   guest        (hidden)                   7s     5.0k     5.0k up    (hidden)              13.4 KiB  13.5 KiB│
+│                                                                                                                          │
+│                                                                                                                          │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+┌─ Events ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│                                                                                                                          │
+│                                                                                                                          │
+│                                                                                                                          │
+│                                                                                                                          │
+│                                                                                                                          │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+ q quit  ? keys  t traffic  Tab tunnels  d detail  x suspend  a add  e change  D remove  u up/down  U undo  g ping  s sort

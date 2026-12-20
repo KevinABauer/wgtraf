@@ -2086,9 +2086,9 @@ check("feed: a line of a dump that is not one of wg's two shapes is not sent on"
 
 
 check("hosts: a long host name gives way to the tunnel's name, and the login name is not shown",
-      ["wg0", "osaka:wg0", "158.247.235.211:wgt0", "158.247.~:wgt0", "1~:averylongname"],
-      [wt.tunnel_label("wg0", 7), wt.tunnel_label("osaka:wg0", 13), wt.tunnel_label("root@158.247.235.211:wgt0", 20),
-       wt.tunnel_label("root@158.247.235.211:wgt0", 14), wt.tunnel_label("root@158.247.235.211:averylongname", 10)])
+      ["wg0", "osaka:wg0", "198.51.100.211:wgt0", "198.51.1~:wgt0", "1~:averylongname"],
+      [wt.tunnel_label("wg0", 7), wt.tunnel_label("osaka:wg0", 13), wt.tunnel_label("root@198.51.100.211:wgt0", 20),
+       wt.tunnel_label("root@198.51.100.211:wgt0", 14), wt.tunnel_label("root@198.51.100.211:averylongname", 10)])
 
 
 class Args:
@@ -3290,7 +3290,6 @@ except ImportError:
 if have_screen:
     import fcntl
     import select
-    import struct
     import termios
 
     RAW = [b""]
@@ -3713,6 +3712,12 @@ WG_FAKE="$HOSTS/$host" WGTRAF_DIR="$HOSTS/$host/wireguard" exec sh -c "$*"
     check("hosts: status over ssh shows every host's tunnels, each under its host's name",
           (0, ["osaka:wgt9", "toronto:wgt9"], [["alice", "bob"], ["carol"]], ["up", "up"]),
           (rc, [t["name"] for t in seen], [[p["name"] for p in t["peers"]] for t in seen], [t["state"] for t in seen]))
+    named = []
+    for only in ("wgt9", "toronto:wgt9", "wgt8"):
+        rc, out, err = far_run("status", "--host", "osaka,toronto", "--json", "--seconds", "0", "--interface", only)
+        named.append((rc, [t["name"] for t in json.loads(out)["tunnels"]] if rc == 0 and out.startswith("{") else out[:40]))
+    check("hosts: --interface with a bare name is that tunnel on every host, with HOST:TUNNEL the one, and no other",
+          [(0, ["osaka:wgt9", "toronto:wgt9"]), (0, ["toronto:wgt9"]), (0, [])], named)
     rc, out, err = far_run("status", "--host", "osaka,nowhere", "--seconds", "0")
     check("hosts: one that cannot be reached is said so, and the others are still shown",
           (0, True, True), (rc, "nowhere: ssh: connect to host nowhere" in err, "osaka:wgt9" in out))

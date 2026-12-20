@@ -6,6 +6,10 @@ All notable changes to wgtraf. The format follows
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-21
+
+The first release that runs on three systems: Linux, FreeBSD and OpenBSD.
+
 ### Added
 - **FreeBSD.** wgtraf runs on FreeBSD 13.2 and later with the
   wireguard-tools package: tunnels and peers, the display, `watch`,
@@ -38,7 +42,19 @@ All notable changes to wgtraf. The format follows
   - Rate limits, quotas that hold to a rate, and `--nat` are refused in
     words until they are built on pf.
 
+- **Three systems in one deployment.** `tests/wgtraf-mesh.sh A B C` joins
+  three machines in a triangle with three `wgtraf link` commands over SSH,
+  checks handshakes, pings, a preshared key, suspend and resume, and the
+  figures `status --host` and `top --host` give, and takes it apart again.
+  Run with a Linux, a FreeBSD and an OpenBSD server: 24 checks, none
+  failing. `docs/three-systems.md` is the record of it, with a diagram and
+  what was measured; the README has OpenBSD's own section.
+
 ### Fixed
+- **`--interface` with `--host` showed nothing.** With several hosts a
+  tunnel is `HOST:TUNNEL`, and the name asked for was compared with that.
+  A bare name now means that tunnel on every host (the two ends of a link);
+  `HOST:TUNNEL` means the one. Found by the three-system run.
 - **The display ends when its terminal has gone.** Where that is told by
   a signal it always did. FreeBSD only lets the reading of keys come back
   empty, and the display took that for nobody typing: closing its window,

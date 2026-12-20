@@ -1,0 +1,98 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 940 580" width="940" height="580" role="img"
+     aria-labelledby="t d" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace">
+  <title id="t">Three servers joined in a triangle by wgtraf</title>
+  <desc id="d">A Linux, a FreeBSD and an OpenBSD server. Each pair is joined by a WireGuard tunnel that
+  wgtraf link made: wgl1 between Linux and FreeBSD, wgl2 between FreeBSD and OpenBSD, wgl3 between
+  OpenBSD and Linux. The Linux server reaches the other two over SSH to make and to watch the tunnels.</desc>
+
+  <rect x="1" y="1" width="938" height="578" rx="12" fill="#f7f6f1" stroke="#d8d5ca"/>
+
+  <!-- SSH from the control point -->
+  <g stroke="#8b8b86" stroke-width="1.5" stroke-dasharray="6 5" fill="none">
+    <line x1="430" y1="152" x2="270" y2="388"/>
+    <line x1="510" y1="152" x2="670" y2="388"/>
+  </g>
+  <g fill="#6a6a65" font-size="11.5" text-anchor="middle">
+    <text x="470" y="262">SSH from the Linux server</text>
+    <text x="470" y="279">wgtraf link A B</text>
+    <text x="470" y="296">wgtraf --host a,b,c</text>
+  </g>
+
+  <!-- the three tunnels -->
+  <g stroke="#17705c" stroke-width="3.5" stroke-linecap="round" fill="none">
+    <line x1="360" y1="152" x2="150" y2="388"/>
+    <line x1="580" y1="152" x2="790" y2="388"/>
+    <line x1="352" y1="458" x2="588" y2="458"/>
+  </g>
+  <g fill="#17705c">
+    <circle cx="360" cy="152" r="5"/><circle cx="150" cy="388" r="5"/>
+    <circle cx="580" cy="152" r="5"/><circle cx="790" cy="388" r="5"/>
+    <circle cx="352" cy="458" r="5"/><circle cx="588" cy="458" r="5"/>
+  </g>
+
+  <g font-size="12" fill="#1d1d1b">
+    <g text-anchor="end">
+      <text x="236" y="205" font-weight="700" fill="#17705c">wgl1</text>
+      <text x="236" y="222">10.90.0.0/30</text>
+      <text x="236" y="239">preshared key</text>
+      <text x="236" y="256" fill="#55554f">0.45 / 0.49 ms</text>
+      <text x="236" y="273" fill="#55554f">816 / 888 Mbit/s</text>
+    </g>
+    <g text-anchor="start">
+      <text x="704" y="222" font-weight="700" fill="#17705c">wgl3</text>
+      <text x="704" y="239">10.90.0.8/30</text>
+      <text x="704" y="256" fill="#55554f">0.52 / 0.91 ms</text>
+    </g>
+    <g text-anchor="middle">
+      <text x="470" y="432" font-weight="700" fill="#17705c">wgl2</text>
+      <text x="470" y="449">10.90.0.4/30</text>
+      <text x="470" y="480" fill="#55554f">0.35 / 0.76 ms</text>
+    </g>
+  </g>
+
+  <!-- Linux -->
+  <g>
+    <rect x="310" y="28" width="320" height="124" rx="8" fill="#ffffff" stroke="#1d1d1b" stroke-width="1.5"/>
+    <text x="328" y="56" font-size="17" font-weight="700" fill="#1d1d1b">Linux</text>
+    <text x="612" y="56" font-size="11.5" text-anchor="end" fill="#55554f">Debian 13, kernel 6.12</text>
+    <text x="328" y="82" font-size="12" fill="#1d1d1b">wgl1 10.90.0.1</text>
+    <text x="478" y="82" font-size="12" fill="#1d1d1b">wgl3 10.90.0.10</text>
+    <text x="328" y="104" font-size="11" fill="#55554f">/etc/wireguard</text>
+    <text x="328" y="120" font-size="11" fill="#55554f">at boot: systemd, wg-quick@</text>
+    <text x="328" y="140" font-size="11" fill="#17705c">the tunnels are made and watched from here</text>
+  </g>
+
+  <!-- FreeBSD -->
+  <g>
+    <rect x="30" y="388" width="320" height="140" rx="8" fill="#ffffff" stroke="#1d1d1b" stroke-width="1.5"/>
+    <text x="48" y="416" font-size="17" font-weight="700" fill="#1d1d1b">FreeBSD</text>
+    <text x="332" y="416" font-size="11.5" text-anchor="end" fill="#55554f">15.1</text>
+    <text x="48" y="442" font-size="12" fill="#1d1d1b">wgl1 10.90.0.2</text>
+    <text x="198" y="442" font-size="12" fill="#1d1d1b">wgl2 10.90.0.5</text>
+    <text x="48" y="464" font-size="11" fill="#55554f">/usr/local/etc/wireguard</text>
+    <text x="48" y="480" font-size="11" fill="#55554f">at boot: rc.conf, the wireguard service</text>
+    <text x="48" y="496" font-size="11" fill="#55554f">routes: route(8), FIBs</text>
+    <text x="48" y="512" font-size="11" fill="#55554f">wg in the base system, wg-quick a package</text>
+  </g>
+
+  <!-- OpenBSD -->
+  <g>
+    <rect x="590" y="388" width="320" height="140" rx="8" fill="#ffffff" stroke="#1d1d1b" stroke-width="1.5"/>
+    <text x="608" y="416" font-size="17" font-weight="700" fill="#1d1d1b">OpenBSD</text>
+    <text x="892" y="416" font-size="11.5" text-anchor="end" fill="#55554f">8.0</text>
+    <text x="608" y="442" font-size="12" fill="#1d1d1b">wgl2 10.90.0.6</text>
+    <text x="758" y="442" font-size="12" fill="#1d1d1b">wgl3 10.90.0.9</text>
+    <text x="608" y="464" font-size="11" fill="#55554f">/etc/wireguard</text>
+    <text x="608" y="480" font-size="11" fill="#55554f">at boot: a line in /etc/rc.local</text>
+    <text x="608" y="496" font-size="11" fill="#55554f">routes: route(8), priorities</text>
+    <text x="608" y="512" font-size="11" fill="#55554f">a tunnel runs on the kernel's wgN</text>
+  </g>
+
+  <!-- legend -->
+  <g font-size="11" fill="#55554f">
+    <line x1="48" y1="556" x2="84" y2="556" stroke="#17705c" stroke-width="3.5" stroke-linecap="round"/>
+    <text x="94" y="560">WireGuard tunnel, made at both ends by one wgtraf link</text>
+    <line x1="520" y1="556" x2="556" y2="556" stroke="#8b8b86" stroke-width="1.5" stroke-dasharray="6 5"/>
+    <text x="566" y="560">SSH from the Linux server to the other two</text>
+  </g>
+</svg>

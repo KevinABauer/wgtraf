@@ -76,8 +76,8 @@ try:
 except ImportError:          # not a Unix: no locking, and no tunnels to manage either
     fcntl = None
 
-VERSION = "0.17.4"
-RELEASED = "2026-12-20"
+VERSION = "0.18.0"
+RELEASED = "2026-12-21"
 
 DEFAULT_DIR = "/etc/wireguard"      # where this system keeps the tunnel files: set again below, once it is known
 ALIVE = 180               # seconds after a handshake during which a peer counts as up
@@ -3129,8 +3129,12 @@ class Monitor:
         if first:
             self.started = now
         if self.only:
-            dump = {k: v for k, v in dump.items() if k == self.only}
-            confs = {k: v for k, v in confs.items() if k == self.only}
+            # With --host a tunnel is HOST:TUNNEL. A bare name then means that tunnel on every host
+            # (the two ends of a link have one name); HOST:TUNNEL means the one.
+            def wanted(k, only=self.only):
+                return k == only or (":" not in only and k.rpartition(":")[2] == only)
+            dump = {k: v for k, v in dump.items() if wanted(k)}
+            confs = {k: v for k, v in confs.items() if wanted(k)}
         all_rx = all_tx = 0
         met = set()
         for name in sorted(set(dump) | set(confs) | set(self.tunnels)):

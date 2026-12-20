@@ -51,13 +51,13 @@ with podman and about 2 GB free for images; they are not kept.
 ## Status
 
 Last release: v0.13.1 (tag, tarball, single file and checksums on GitHub).
-The files here are at 0.17.4, which is ready to be tagged: `SUBMIT.md` has
+The files here are at 0.18.0, which is ready to be tagged: `SUBMIT.md` has
 the steps for the signed tag, the release and COPR. The repository is
 private, so the spec and the PKGBUILD cannot fetch the tarball by themselves
 yet: `test-build.sh` is given it directly, and COPR is given a source
 package.
 
-Built and install-tested at 0.17.4, from a tarball of the commit, with
+Built and install-tested at 0.18.0, from a tarball of the commit, with
 `test-build.sh` on Debian 13 with podman 5.4: Fedora 45 (rpmlint: only
 spelling complaints about names), AlmaLinux 9 and 10 for the `epel-9` and
 `epel-10` chroots, Debian stable (lintian: `initial-upload-closes-no-bugs`,

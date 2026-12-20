@@ -711,6 +711,29 @@ own, each seen there before it was written down:
   package. The loopback answers on 127.0.0.1 alone, so the three tests that
   ping stand-in peers at 127.9.0.x are skipped there.
 
+## Three systems at once
+
+`tests/wgtraf-mesh.sh` is the test across machines: three hosts, three
+`link` commands, a triangle. It is a shell script and not part of the suite
+because it needs three machines and their SSH; it runs on any Unix that
+reaches them, and `local` may be one of the three. `docs/three-systems.md`
+is the record of the run that used a Linux, a FreeBSD and an OpenBSD server,
+with the figures.
+
+- **It uses only what a user would type**: `link`, `status --host`,
+  `suspend`, `resume`, `check`, `top --host`, `remove --purge`. Nothing in it
+  knows which system an end is; where the three print differently (ping's
+  last line) it reads what they have in common.
+- **`--interface` with `--host`** was compared with `HOST:TUNNEL` and so
+  matched nothing. A bare name is now that tunnel on every host: the two
+  ends of a link share a name, and that is the question asked of them.
+- **`local` for the machine the test is on.** Reaching it by SSH from itself
+  works, but a public server's sshd refuses connections at random while
+  password guessers hold its `MaxStartups` places, and the test then fails
+  for a reason that is not wgtraf's.
+- **No firewall rule was added.** Each end calls the other, so a host that
+  lets nothing in (the Linux one, by ufw) links to hosts that do.
+
 ## What the real kernel taught
 
 Stand-ins for `wg` and `tc` check that wgtraf asks for the right thing; only
