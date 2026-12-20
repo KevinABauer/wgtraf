@@ -79,7 +79,7 @@ except ImportError:          # not a Unix: no locking, and no tunnels to manage 
 VERSION = "0.17.4"
 RELEASED = "2026-12-20"
 
-DEFAULT_DIR = "/etc/wireguard"
+DEFAULT_DIR = "/etc/wireguard"      # where this system keeps the tunnel files: set again below, once it is known
 ALIVE = 180               # seconds after a handshake during which a peer counts as up
 HIST = 600                # samples of rate history kept (per peer, and overall)
 OVER_DEFAULT = "1M"       # the rate a peer over its quota is held to, unless its file says otherwise
@@ -124,7 +124,9 @@ EVENT_KINDS = ("tun-up", "tun-dn", "up", "down", "idle", "rekey", "roam", "added
                "resume", "rate", "rate-ok", "loss", "reply", "more", "quota")
 NOTIFY_DEFAULT = tuple(k for k in EVENT_KINDS if k not in ("rekey", "idle"))    # those two are routine
 URGENT = ("tun-dn", "down", "rate", "loss")
-SO_TIMESTAMP = getattr(socket, "SO_TIMESTAMP", 29)      # Linux: the kernel's receive time with each packet
+# The kernel's receive time with each packet. Python does not always know the number: 29 on Linux,
+# 0x400 on the BSDs.
+SO_TIMESTAMP = getattr(socket, "SO_TIMESTAMP", 0x400 if "bsd" in sys.platform else 29)
 
 # The display's themes. For each part of the screen: foreground, background, and "b" for bold, "r"
 # for reverse, "u" for underline. A theme with no colours at all works on any terminal. "green/28"
@@ -894,9 +896,7 @@ def is_host(net):
 
 
 def need_tc():
-    if not shutil.which("tc"):
-        raise Fail("holding a peer to a rate needs the tc program, which is not installed (the iproute-tc "
-                   "package on Fedora, RHEL and their kin; iproute2 elsewhere)")
+    OS.need_shaper()
 
 
 @contextlib.contextmanager
@@ -1005,6 +1005,304 @@ def run(argv, mutate=False, check=True, stdin=None):
 
 def is_default(d):
     return os.path.normpath(d) == os.path.normpath(DEFAULT_DIR)
+
+
+# ------------------------------------------------------- the system underneath
+
+class Linux:
+    """What is not the same on every system: where the tunnel files are, how a tunnel is started at
+    boot, routes, forwarding, the firewall, and the two things the kernel is asked to do for a peer
+    besides WireGuard itself (hold it to a rate, let it out to the Internet). Everything else in
+    wgtraf goes through wg, wg-quick and the files, which are the same everywhere. One object, OS,
+    is asked; FreeBSD below answers differently where it must."""
+    name = "Linux"
+    conf_dir = "/etc/wireguard"
+    boot_by = "systemd's wg-quick@ unit"
+    can_shape = can_nat = True
+
+    # -- at boot, and the service that then runs the tunnel
+    def unit(self, iface):
+        return "wg-quick@%s.service" % iface     # the suffix, or a tunnel called x.service would mean tunnel x
+
+    def _unit_is(self, what, d, iface):
+        return is_default(d) and run(["systemctl", what, "--quiet", self.unit(iface)], check=False)[0] == 0
+
+    def at_boot(self, d, iface):
+        """Whether the tunnel is started at boot. Only ever for the directory the system reads."""
+        return self._unit_is("is-enabled", d, iface)
+
+    def set_boot(self, iface, on, check=True):
+        run(["systemctl", "enable" if on else "disable", self.unit(iface)], mutate=True, check=check)
+
+    def up(self, d, iface):
+        if self.at_boot(d, iface):          # then through systemd, which is to know that it runs
+            run(["systemctl", "start", self.unit(iface)], mutate=True)
+        else:
+            run(["wg-quick", "up", quick_arg(d, iface)], mutate=True)
+
+    def down(self, d, iface):
+        if self._unit_is("is-active", d, iface):
+            run(["systemctl", "stop", self.unit(iface)], mutate=True)
+        else:
+            run(["wg-quick", "down", quick_arg(d, iface)], mutate=True)
+
+    # -- routes. table: ["table", NAME] where the file names one, as apply() and check_conf() pass it.
+    def route_owner(self, net, iface, table=()):
+        """The device that already has a route to exactly this network, at the metric ours would have,
+        where that is not the tunnel: the one 'ip route replace' would take it from. None otherwise.
+        A route to the same network at another metric is beside ours, not in its way."""
+        rc, out = run(["ip", "-%d" % net.version, "-o", "route", "show", "exact", str(net)] + list(table),
+                      check=False)
+        for line in out.splitlines() if rc == 0 else ():
+            words = line.split()
+            dev = words[words.index("dev") + 1] if "dev" in words[:-1] else None
+            metric = words[words.index("metric") + 1] if "metric" in words[:-1] else "0"
+            # IPv6 routes have a metric of 1024 where none is given, ours as well as theirs.
+            if dev and dev != iface and metric in ("0", "1024" if net.version == 6 else "0"):
+                return clean(dev)
+        return None
+
+    def route_add(self, net, iface, table=()):
+        run(["ip", "-%d" % net.version, "route", "replace", str(net), "dev", iface] + list(table),
+            mutate=True, check=False)
+
+    def route_del(self, net, iface, table=()):
+        run(["ip", "-%d" % net.version, "route", "del", str(net), "dev", iface] + list(table),
+            mutate=True, check=False)
+
+    def route_dev(self, host):
+        """The device packets for an address leave by, or None where that cannot be told."""
+        rc, text = run(["ip", "-o", "route", "get", host], check=False)
+        via = re.search(r"\bdev (\S+)", text)
+        return via.group(1) if rc == 0 and via else None
+
+    # -- forwarding
+    def forwarding(self, version):
+        """Whether this host forwards packets of that IP version; None where it cannot be told."""
+        try:
+            return read_text("/proc/sys/net/ipv4/ip_forward" if version == 4
+                             else "/proc/sys/net/ipv6/conf/all/forwarding").strip() != "0"
+        except OSError:
+            return None
+
+    # -- what doctor looks at besides WireGuard: [(level, text, a line of advice...)]
+    def firewall(self, iface, port, nat):
+        rc, text = run(["ufw", "status"], check=False)
+        if rc != 0 or "Status: active" not in text:
+            return []
+        out, rules = [], [x for x in text.split("\n") if "ALLOW" in x]
+        if port and not any(re.search(r"\b%s(/udp)?\b" % port, x.split("ALLOW")[0]) for x in rules):
+            out.append(("warn", "ufw is active and has no rule for UDP port %s: peers cannot reach this tunnel" % port,
+                        "'ufw allow %s/udp' opens it" % port))
+        if not any(re.search(r"\bon %s\b" % re.escape(iface), x) or "Anywhere on %s" % iface in x for x in rules):
+            out.append(("note", "ufw is active and has no rule for traffic arriving from %s: peers reach nothing on "
+                                "this host but what other rules allow" % iface,
+                        "'ufw allow in on %s' lets them in" % iface))
+        if nat and not any("FWD" in x and iface in x for x in rules):
+            out.append(("warn", "ufw is active and does not forward from %s: its peers cannot get out through this "
+                                "host, NAT or not" % iface, "'ufw route allow in on %s' lets them" % iface))
+        return out
+
+    def clock_ok(self):
+        """False where the system says its clock is not synchronised; None where it does not say."""
+        rc, text = run(["timedatectl", "show", "-p", "NTPSynchronized", "--value"], check=False)
+        return None if rc != 0 or text.strip() not in ("yes", "no") else text.strip() == "yes"
+
+    # -- holding a peer to a rate
+    def need_shaper(self):
+        if not shutil.which("tc"):
+            raise Fail("holding a peer to a rate needs the tc program, which is not installed (the iproute-tc "
+                       "package on Fedora, RHEL and their kin; iproute2 elsewhere)")
+
+    def shape_cmds(self, iface, conf):
+        """The tc commands that put the tunnel's rate limits in place, from nothing.
+
+        The kernel does the limiting (a policer per peer and direction on the tunnel's clsact hook);
+        wgtraf only sets it up. A peer's addresses and networks share its two policers, by index.
+        mtu 65535: the tunnel hands tc packets already merged by GRO/GSO, far larger than one packet.
+        """
+        cmds = [["tc", "qdisc", "del", "dev", iface, "clsact"]]
+        todo = limits(conf)
+        if not todo:
+            return cmds
+        cmds.append(["tc", "qdisc", "add", "dev", iface, "clsact"])
+        rows, limited = [], []
+        for p, down, up in todo:
+            for a in p.values("AllowedIPs"):
+                try:
+                    net = ipaddress.ip_network(a, strict=False)
+                except ValueError:
+                    continue
+                rows.append((net, p, down, up))
+                limited.append(net)
+        # A packet is done with at the first filter it matches. So the filters are asked longest prefix
+        # first, as routing is; and a peer with no limit whose address lies inside a limited peer's
+        # network (a client beside a peer that routes everything) gets a filter that lets it through.
+        for p in conf.peers:
+            if p.suspended or rate_of(p):
+                continue
+            for a in p.values("AllowedIPs"):
+                try:
+                    net = ipaddress.ip_network(a, strict=False)
+                except ValueError:
+                    continue
+                if any(n.version == net.version and net.subnet_of(n) for n in limited):
+                    rows.append((net, p, None, None))
+        rows.sort(key=lambda r: (r[0].version, -r[0].prefixlen))       # within one length, the order they were in
+        for pref, (net, p, down, up) in enumerate(rows, 1):
+            for hook, match, rate, tag in (("egress", "dst_ip", down, "d"), ("ingress", "src_ip", up, "u")):
+                head = ["tc", "filter", "add", "dev", iface, hook, "pref", str(pref), "protocol",
+                        "ip" if net.version == 4 else "ipv6", "flower", match, str(net), "action"]
+                if rate is None:
+                    cmds.append(head + ["ok"])
+                    continue
+                index = (zlib.crc32(("%s/%s/%s" % (iface, p.get("PublicKey"), tag)).encode()) & 0x7fffffff) or 1
+                cmds.append(head + ["police", "index", str(index), "rate", "%dbit" % rate, "burst",
+                                    str(max(65536, rate // 32)), "mtu", "65535", "conform-exceed", "drop"])
+        return cmds
+
+    def shape_show(self, iface):
+        return [run(["tc", "-s", "filter", "show", "dev", iface, hook])[1].rstrip("\n")
+                for hook in ("egress", "ingress")]
+
+    # -- letting a tunnel's peers out to the Internet
+    def need_nat(self):
+        if not shutil.which("nft"):
+            raise Fail("--nat needs nftables (the nft command)")
+
+    def nat_lines(self, conf, iface):
+        """The lines that let the tunnel's peers out through this host: forwarding switched on, and
+        an nftables table of the tunnel's own that masquerades what comes in from the tunnel and
+        leaves by any other interface. wg-quick runs them at up and down."""
+        table = nat_table(iface)
+        knobs = ["net.ipv4.ip_forward=1"] if any(i.version == 4 for i in iface_networks(conf)) else []
+        if any(i.version == 6 for i in iface_networks(conf)):
+            knobs.append("net.ipv6.conf.all.forwarding=1")
+        new = ["PostUp = sysctl -q -w %s  %s" % (" ".join(knobs), NAT_MARK)] if knobs else []
+        new.append("PostUp = nft 'add table inet %s; flush table inet %s; add chain inet %s post "
+                   "{ type nat hook postrouting priority 100; }; add rule inet %s post iifname \"%%i\" "
+                   "oifname != \"%%i\" masquerade'  %s" % (table, table, table, table, NAT_MARK))
+        new.append("PostDown = nft delete table inet %s  %s" % (table, NAT_MARK))
+        return new
+
+    def nat_off(self, iface):
+        run(["nft", "delete", "table", "inet", nat_table(iface)], mutate=True, check=False)
+
+
+class FreeBSD(Linux):
+    """FreeBSD 13.2 and later, with the wireguard-tools package: the same wg and wg-quick, the
+    files in /usr/local/etc/wireguard, and rc.conf where Linux has systemd. Holding a peer to a
+    rate and NAT are not done here yet: each is asked for in words, never half done."""
+    name = "FreeBSD"
+    conf_dir = "/usr/local/etc/wireguard"
+    boot_by = "the wireguard service of rc.conf"
+    can_shape = can_nat = False
+
+    # -- at boot: the tunnels named in wireguard_interfaces, when wireguard_enable is YES
+    def _listed(self):
+        rc, out = run(["sysrc", "-n", "wireguard_interfaces"], check=False)
+        return out.split() if rc == 0 else []
+
+    def _enabled(self):
+        rc, out = run(["sysrc", "-n", "wireguard_enable"], check=False)
+        return rc == 0 and out.strip().lower() in ("yes", "true", "on", "1")
+
+    def at_boot(self, d, iface):
+        return is_default(d) and iface in self._listed() and self._enabled()
+
+    def set_boot(self, iface, on, check=True):
+        # The whole list is written, not added to: what sysrc's += puts between two names has not
+        # been the same in every release.
+        names = [n for n in self._listed() if n != iface] + ([iface] if on else [])
+        run(["sysrc", "wireguard_interfaces=%s" % " ".join(names)], mutate=True, check=check)
+        if on:
+            run(["sysrc", "wireguard_enable=YES"], mutate=True, check=check)
+
+    def up(self, d, iface):
+        run(["wg-quick", "up", quick_arg(d, iface)], mutate=True)
+
+    def down(self, d, iface):
+        run(["wg-quick", "down", quick_arg(d, iface)], mutate=True)
+
+    # -- routes: one routing table per FIB, no metric to tell two routes to one network apart
+    @staticmethod
+    def _family(net):
+        return "-inet" if net.version == 4 else "-inet6"
+
+    @staticmethod
+    def _fib(table):
+        return ["-fib", table[1]] if len(table) > 1 and str(table[1]).isdigit() else []
+
+    def route_owner(self, net, iface, table=()):
+        """The interface that already has a route to exactly this network, where that is not the
+        tunnel: 'route add' would fail on it. Read from netstat's table: Destination, Gateway,
+        Flags, Netif."""
+        fib = ["-F", table[1]] if self._fib(table) else []
+        rc, out = run(["netstat", "-rn", "-f", "inet" if net.version == 4 else "inet6"] + fib, check=False)
+        wanted = {str(net)}
+        if net.prefixlen == net.max_prefixlen:
+            wanted.add(str(net.network_address))        # a route to one address is listed without its /32
+        if net.prefixlen == 0:
+            wanted.add("default")
+        for line in out.splitlines() if rc == 0 else ():
+            words = line.split()
+            if len(words) >= 4 and words[0] in wanted and words[3] != iface:
+                return clean(words[3])
+        return None
+
+    def route_add(self, net, iface, table=()):
+        run(["route", "-q", "-n", "add", self._family(net), str(net), "-interface", iface] + self._fib(table),
+            mutate=True, check=False)
+
+    def route_del(self, net, iface, table=()):
+        run(["route", "-q", "-n", "delete", self._family(net), str(net), "-interface", iface] + self._fib(table),
+            mutate=True, check=False)
+
+    def route_dev(self, host):
+        family = "-inet6" if ":" in host else "-inet"
+        rc, text = run(["route", "-n", "get", family, host], check=False)
+        via = re.search(r"^\s*interface:\s*(\S+)", text, re.M)
+        return via.group(1) if rc == 0 and via else None
+
+    def forwarding(self, version):
+        rc, out = run(["sysctl", "-n", "net.inet.ip.forwarding" if version == 4 else "net.inet6.ip6.forwarding"],
+                      check=False)
+        return None if rc != 0 or not out.strip() else out.strip() != "0"
+
+    def firewall(self, iface, port, nat):
+        rc, text = run(["pfctl", "-s", "info"], check=False)
+        if rc != 0 or "Status: Enabled" not in text:
+            return []
+        return [("note", "pf is on, and wgtraf does not read its rules: they must let %speers' traffic on %s "
+                         "through" % ("UDP port %s in and " % port if port else "", iface),
+                 "'pfctl -sr' shows them")]
+
+    def clock_ok(self):
+        return None                 # there is no one command here that says
+
+    def need_shaper(self):
+        raise Fail("holding a peer to a rate is not done on FreeBSD yet (on Linux the kernel's tc does it; here "
+                   "it will be dummynet). A quota can still suspend a peer that is over it: --over suspend")
+
+    def shape_cmds(self, iface, conf):
+        return []
+
+    def shape_show(self, iface):
+        return ["no rate limits are put in place on FreeBSD yet"]
+
+    def need_nat(self):
+        raise Fail("--nat is not done on FreeBSD yet (on Linux nftables does it; here it will be pf). The "
+                   "tunnel itself works without it: give pf a nat rule for the tunnel's network by hand")
+
+    def nat_lines(self, conf, iface):
+        return []
+
+    def nat_off(self, iface):
+        pass
+
+
+OS = FreeBSD() if sys.platform.startswith("freebsd") else Linux()
+DEFAULT_DIR = OS.conf_dir
 
 
 def conf_path(d, iface):
@@ -1249,12 +1547,7 @@ def up_ifaces():
 
 
 def unit(iface):
-    return "wg-quick@%s.service" % iface     # the suffix, or a tunnel called x.service would mean tunnel x
-
-
-def unit_is(what, d, iface):
-    """systemd's view of the tunnel: what is 'is-enabled' or 'is-active'. Only for /etc/wireguard."""
-    return is_default(d) and run(["systemctl", what, "--quiet", unit(iface)], check=False)[0] == 0
+    return OS.unit(iface)
 
 
 def route_table(conf):
@@ -1311,56 +1604,17 @@ def limits(conf, held=False):
 
 
 def shape_cmds(iface, conf):
-    """The tc commands that put the tunnel's rate limits in place, from nothing.
-
-    The kernel does the limiting (a policer per peer and direction on the tunnel's clsact hook);
-    wgtraf only sets it up. A peer's addresses and networks share its two policers, by index.
-    mtu 65535: the tunnel hands tc packets already merged by GRO/GSO, far larger than one packet.
-    """
-    cmds = [["tc", "qdisc", "del", "dev", iface, "clsact"]]
-    todo = limits(conf)
-    if not todo:
-        return cmds
-    cmds.append(["tc", "qdisc", "add", "dev", iface, "clsact"])
-    rows, limited = [], []
-    for p, down, up in todo:
-        for a in p.values("AllowedIPs"):
-            try:
-                net = ipaddress.ip_network(a, strict=False)
-            except ValueError:
-                continue
-            rows.append((net, p, down, up))
-            limited.append(net)
-    # A packet is done with at the first filter it matches. So the filters are asked longest prefix
-    # first, as routing is; and a peer with no limit whose address lies inside a limited peer's
-    # network (a client beside a peer that routes everything) gets a filter that lets it through.
-    for p in conf.peers:
-        if p.suspended or rate_of(p):
-            continue
-        for a in p.values("AllowedIPs"):
-            try:
-                net = ipaddress.ip_network(a, strict=False)
-            except ValueError:
-                continue
-            if any(n.version == net.version and net.subnet_of(n) for n in limited):
-                rows.append((net, p, None, None))
-    rows.sort(key=lambda r: (r[0].version, -r[0].prefixlen))       # within one length, the order they were in
-    for pref, (net, p, down, up) in enumerate(rows, 1):
-        for hook, match, rate, tag in (("egress", "dst_ip", down, "d"), ("ingress", "src_ip", up, "u")):
-            head = ["tc", "filter", "add", "dev", iface, hook, "pref", str(pref), "protocol",
-                    "ip" if net.version == 4 else "ipv6", "flower", match, str(net), "action"]
-            if rate is None:
-                cmds.append(head + ["ok"])
-                continue
-            index = (zlib.crc32(("%s/%s/%s" % (iface, p.get("PublicKey"), tag)).encode()) & 0x7fffffff) or 1
-            cmds.append(head + ["police", "index", str(index), "rate", "%dbit" % rate, "burst",
-                                str(max(65536, rate // 32)), "mtu", "65535", "conform-exceed", "drop"])
-    return cmds
+    return OS.shape_cmds(iface, conf)
 
 
 def shape(iface, conf, old=None, force=False):
     """Set the rate limits of a running tunnel up again, if it has or had any. Returns how many peers."""
     if not (force or limits(conf) or limits(old)):
+        return 0
+    if not OS.can_shape:
+        if limits(conf):
+            emit("note: %d of %s's peers have a rate in the file, which is not put in place on %s yet: they "
+                 "are not held to it" % (len(limits(conf)), iface, OS.name))
         return 0
     cmds = shape_cmds(iface, conf)
     run(cmds[0], mutate=True, check=False)
@@ -1429,23 +1683,12 @@ def has_nat(conf):
 
 def set_nat(conf, iface, on):
     """Put in, or take out, the lines that let the tunnel's peers out to the Internet through this
-    host: forwarding switched on, and an nftables table of the tunnel's own that masquerades what
-    comes in from the tunnel and leaves by any other interface. wg-quick runs them at up and down."""
+    host. What they are is the system's to say; wg-quick runs them at up and down."""
     it = conf.interface
     it.lines = [line for line in it.lines if NAT_MARK not in line]
-    if not on:
-        return
-    table = nat_table(iface)
-    knobs = ["net.ipv4.ip_forward=1"] if any(i.version == 4 for i in iface_networks(conf)) else []
-    if any(i.version == 6 for i in iface_networks(conf)):
-        knobs.append("net.ipv6.conf.all.forwarding=1")
-    new = ["PostUp = sysctl -q -w %s  %s" % (" ".join(knobs), NAT_MARK)] if knobs else []
-    new.append("PostUp = nft 'add table inet %s; flush table inet %s; add chain inet %s post "
-               "{ type nat hook postrouting priority 100; }; add rule inet %s post iifname \"%%i\" "
-               "oifname != \"%%i\" masquerade'  %s" % (table, table, table, table, NAT_MARK))
-    new.append("PostDown = nft delete table inet %s  %s" % (table, NAT_MARK))
-    at = it._end()
-    it.lines[at:at] = new
+    if on:
+        at = it._end()
+        it.lines[at:at] = OS.nat_lines(conf, iface)
 
 
 def sync_text(iface, conf):
@@ -1489,18 +1732,7 @@ def drop_psks(iface, conf):
 
 
 def route_owner(net, iface, table=()):
-    """The device that already has a route to exactly this network, at the metric ours would have,
-    where that is not the tunnel: the one 'ip route replace' would take it from. None otherwise.
-    A route to the same network at another metric is beside ours, not in its way."""
-    rc, out = run(["ip", "-%d" % net.version, "-o", "route", "show", "exact", str(net)] + list(table), check=False)
-    for line in out.splitlines() if rc == 0 else ():
-        words = line.split()
-        dev = words[words.index("dev") + 1] if "dev" in words[:-1] else None
-        metric = words[words.index("metric") + 1] if "metric" in words[:-1] else "0"
-        # IPv6 routes have a metric of 1024 where none is given, ours as well as theirs.
-        if dev and dev != iface and metric in ("0", "1024" if net.version == 6 else "0"):
-            return clean(dev)
-    return None
+    return OS.route_owner(net, iface, table)
 
 
 def apply(d, iface, conf, old=None):
@@ -1530,9 +1762,9 @@ def apply(d, iface, conf, old=None):
                  "and wg-quick will not bring %s up again while both are there. Take that route away, or the "
                  "network out of the peer's AllowedIPs" % (n, other, n, iface, iface))
             continue
-        run(["ip", "-%d" % n.version, "route", "replace", str(n), "dev", iface] + table, mutate=True, check=False)
+        OS.route_add(n, iface, table)
     for n in sorted(was - new, key=str):
-        run(["ip", "-%d" % n.version, "route", "del", str(n), "dev", iface] + table, mutate=True, check=False)
+        OS.route_del(n, iface, table)
     if old is not None and has_default(conf) != has_default(old):
         emit("note: a default route (/0) changed; 'wgtraf restart %s' applies it" % iface)
     shape(iface, conf, old)
@@ -1550,10 +1782,7 @@ def tunnel_up(d, iface, conf=None):
     if iface in up_ifaces():
         emit("%s is already up" % iface)
         return
-    if unit_is("is-enabled", d, iface):
-        run(["systemctl", "start", unit(iface)], mutate=True)
-    else:
-        run(["wg-quick", "up", quick_arg(d, iface)], mutate=True)
+    OS.up(d, iface)
     emit("%s is up" % iface)
 
 
@@ -1562,10 +1791,7 @@ def tunnel_down(d, iface, quiet=False):
         if not quiet:
             emit("%s is already down" % iface)
         return
-    if unit_is("is-active", d, iface):
-        run(["systemctl", "stop", unit(iface)], mutate=True)
-    else:
-        run(["wg-quick", "down", quick_arg(d, iface)], mutate=True)
+    OS.down(d, iface)
     if not quiet:
         emit("%s is down" % iface)
 
@@ -1573,8 +1799,8 @@ def tunnel_down(d, iface, quiet=False):
 def tunnel_boot(d, iface, on):
     load(d, iface)
     if not is_default(d):
-        raise Fail("starting at boot uses systemd's wg-quick@ unit, which only reads %s" % DEFAULT_DIR)
-    run(["systemctl", "enable" if on else "disable", unit(iface)], mutate=True)
+        raise Fail("starting at boot uses %s, which only reads %s" % (OS.boot_by, DEFAULT_DIR))
+    OS.set_boot(iface, on)
     emit("%s %s at boot" % (iface, "starts" if on else "no longer starts"))
 
 
@@ -1602,13 +1828,13 @@ def suspend(d, iface, ident=None, until=None, why=None, held=None):
         return
     ends = " until %s" % local(until) if until else ""
     if whole:
-        boot = unit_is("is-enabled", d, iface)
+        boot = OS.at_boot(d, iface)
         tunnel_down(d, iface, quiet=True)       # first: if it will not go down, the file must not say it is
         s.cset("Suspended", "boot" if boot else "yes")
         s.cset("Resume", stamp)
         save(d, iface, conf)
         if boot:
-            run(["systemctl", "disable", unit(iface)], mutate=True)
+            OS.set_boot(iface, False)
         emit("%s suspended: down%s%s" % (iface, ", not started at boot" if boot else "",
                                          ends or " until 'wgtraf resume %s'" % iface))
         return
@@ -1635,12 +1861,12 @@ def resume(d, iface, ident=None):
         # resolve yet, a port taken), it is still suspended, and a timed resume is tried again.
         boot = mark == "boot" and is_default(d)
         if boot:
-            run(["systemctl", "enable", unit(iface)], mutate=True)
+            OS.set_boot(iface, True)
         try:
             tunnel_up(d, iface, conf)
         except Fail:
             if boot:        # not to be started at boot while its file says it is suspended
-                run(["systemctl", "disable", unit(iface)], mutate=True, check=False)
+                OS.set_boot(iface, False, check=False)
             raise
         save(d, iface, conf)
         return
@@ -1688,8 +1914,10 @@ def quota_hold(d, iface, key):
     conf = load(d, iface)
     p = conf.find_peer(key)
     who, over = p.name or key[:10], over_of(p)
-    if over is None:
-        suspend(d, iface, key, why="is over its quota, so suspended", held="quota")
+    if over is None or not OS.can_shape:
+        # Where nothing can hold it to a rate, a quota that says "a rate" would be no quota at all.
+        suspend(d, iface, key, held="quota", why="is over its quota, so suspended" + (
+            "" if over is None else " (it cannot be held to a rate on %s yet)" % OS.name))
         return
     old = conf.copy()
     p.cset("Held", "throttle")
@@ -4785,7 +5013,7 @@ def cmd_list(a):
         peers = conf.peers if conf else []
         held = sum(1 for p in peers if p.suspended)
         state = "up" if name in up else "suspended" if it is not None and it.cget("Suspended") else "down"
-        rows.append([name, state, "yes" if unit_is("is-enabled", a.dir, name) else "no",
+        rows.append([name, state, "yes" if OS.at_boot(a.dir, name) else "no",
                      (it.get("ListenPort") if it is not None else None) or "-",
                      ", ".join(it.values("Address")) if it is not None else "(no file here)",
                      "%d%s" % (len(peers) - held, " (+%d suspended)" % held if held else "")])
@@ -4818,9 +5046,9 @@ def cmd_add(a):
         while port in used:
             port += 1
     if a.boot and not is_default(a.dir):
-        raise Fail("--boot uses systemd's wg-quick@ unit, which only reads %s" % DEFAULT_DIR)
-    if a.nat and not shutil.which("nft"):
-        raise Fail("--nat needs nftables (the nft command)")
+        raise Fail("--boot uses %s, which only reads %s" % (OS.boot_by, DEFAULT_DIR))
+    if a.nat:
+        OS.need_nat()
     private = gen_private()
     it = Section("interface", ["[Interface]"])
     if a.client_dns:
@@ -4843,7 +5071,7 @@ def cmd_add(a):
     if port:
         emit("listening on UDP port %d" % port)
     if a.boot:
-        run(["systemctl", "enable", unit(iface)], mutate=True)
+        OS.set_boot(iface, True)
         emit("%s starts at boot" % iface)
     if a.up:
         tunnel_up(a.dir, iface, conf)
@@ -4865,7 +5093,7 @@ def cmd_import(a):
                    "down (%s). Import it with --allow-hooks only if you trust where it came from and have "
                    "read them" % (a.file, "; ".join(hooks)[:300]))
     if a.boot and not is_default(a.dir):
-        raise Fail("--boot uses systemd's wg-quick@ unit, which only reads %s" % DEFAULT_DIR)
+        raise Fail("--boot uses %s, which only reads %s" % (OS.boot_by, DEFAULT_DIR))
     dropped = []
     for s in conf.sections:     # notes that would have wgtraf bring the tunnel or a peer up by itself, later
         for note in ("Suspended", "Resume", "Held"):
@@ -4884,7 +5112,7 @@ def cmd_import(a):
     if held:
         emit("note: %d of its peers are suspended blocks, and stay suspended until resumed" % held)
     if a.boot:
-        run(["systemctl", "enable", unit(iface)], mutate=True)
+        OS.set_boot(iface, True)
         emit("%s starts at boot" % iface)
     if a.up:
         tunnel_up(a.dir, iface, conf)
@@ -4895,8 +5123,8 @@ def cmd_remove(a):
     load(a.dir, a.iface)
     path = conf_path(a.dir, a.iface)
     tunnel_down(a.dir, a.iface, quiet=True)
-    if unit_is("is-enabled", a.dir, a.iface):
-        run(["systemctl", "disable", unit(a.iface)], mutate=True)
+    if OS.at_boot(a.dir, a.iface):
+        OS.set_boot(a.iface, False)
     if a.purge:
         if DRY:
             emit("+ delete %s" % path)
@@ -4946,15 +5174,15 @@ def cmd_set(a):
     if a.client_dns is not None:
         it.cset("ClientDNS", None if cleared(a.client_dns) else parse_dns(a.client_dns, "--client-dns"))
     if a.nat is not None:
-        if a.nat == "on" and not shutil.which("nft"):
-            raise Fail("--nat needs nftables (the nft command)")
+        if a.nat == "on":
+            OS.need_nat()
         had = has_nat(conf)
         set_nat(conf, a.iface, a.nat == "on")
         restart = restart or a.nat == "on"
         if had and a.nat == "off" and a.iface in up_ifaces():
             # The line that would have removed the table at the next 'down' has just left the file:
             # take the table away now, or the tunnel goes on masquerading with nothing to stop it.
-            run(["nft", "delete", "table", "inet", nat_table(a.iface)], mutate=True, check=False)
+            OS.nat_off(a.iface)
     if not save(a.dir, a.iface, conf):
         emit("%s: nothing to change" % a.iface)
         return 0
@@ -5057,8 +5285,8 @@ def cmd_usage(a):
 def cmd_limits(a):
     conf = load(a.dir, a.iface)
     if a.show:
-        for hook in ("egress", "ingress"):
-            emit(run(["tc", "-s", "filter", "show", "dev", a.iface, hook])[1].rstrip("\n"))
+        for text in OS.shape_show(a.iface):
+            emit(text)
         return 0
     if a.iface not in up_ifaces():
         emit("%s is down: its limits are put in place when it comes up" % a.iface)
@@ -5683,20 +5911,9 @@ def doctor(d, iface, ident=None):
     if live["port"]:
         say("note", "UDP port %s must be open in this host's firewall, and forwarded to it if it is behind "
                     "NAT (not something wgtraf can see)" % live["port"])
-    rc, text = run(["ufw", "status"], check=False)
-    if rc == 0 and "Status: active" in text:
-        rules = [x for x in text.split("\n") if "ALLOW" in x]
-        if live["port"] and not any(re.search(r"\b%s(/udp)?\b" % live["port"], x.split("ALLOW")[0]) for x in rules):
-            say("warn", "ufw is active and has no rule for UDP port %s: peers cannot reach this tunnel" % live["port"],
-                "'ufw allow %s/udp' opens it" % live["port"])
-        if not any(re.search(r"\bon %s\b" % re.escape(iface), x) or "Anywhere on %s" % iface in x for x in rules):
-            say("note", "ufw is active and has no rule for traffic arriving from %s: peers reach nothing on this "
-                        "host but what other rules allow" % iface, "'ufw allow in on %s' lets them in" % iface)
-        if has_nat(conf) and not any("FWD" in x and iface in x for x in rules):
-            say("warn", "ufw is active and does not forward from %s: its peers cannot get out through this host, "
-                        "NAT or not" % iface, "'ufw route allow in on %s' lets them" % iface)
-    rc, text = run(["timedatectl", "show", "-p", "NTPSynchronized", "--value"], check=False)
-    if rc == 0 and text.strip() == "no":
+    for finding in OS.firewall(iface, live["port"], has_nat(conf)):
+        say(*finding)
+    if OS.clock_ok() is False:
         say("warn", "this host's clock is not synchronised",
             "if it ever jumps backwards, peers refuse this side's handshakes until it has caught up")
     running = {r["key"]: r for r in live["peers"]}
@@ -5777,12 +5994,11 @@ def doctor(d, iface, ident=None):
             "if this side must be able to reach it at any time, it needs PersistentKeepalive = 25 on its side")
     host = next((n.split("/")[0] for n in nets if is_host(n)), None)
     if host:
-        rc, text = run(["ip", "-o", "route", "get", host], check=False)
-        via = re.search(r"\bdev (\S+)", text)
-        if rc == 0 and via and via.group(1) != iface:
-            say("fail", "packets for %s leave by %s, not %s" % (host, via.group(1), iface),
+        via = OS.route_dev(host)
+        if via and via != iface:
+            say("fail", "packets for %s leave by %s, not %s" % (host, via, iface),
                 "another route covers that address, or this tunnel has Table = off")
-        elif rc == 0 and via:
+        elif via:
             say("ok", "packets for %s are routed into %s" % (host, iface))
         if age <= ALIVE:
             times = ping(host)
@@ -5902,15 +6118,10 @@ def check_conf(d, name, conf, ports):
                                    "Take the route away, or the network out of the AllowedIPs"
                         % (n, nets.get(str(n), "a peer"), other, name)))
     if len([p for p in conf.peers if not p.suspended]) > 1 and it.get("ListenPort"):
-        for proc, fam in (("/proc/sys/net/ipv4/ip_forward", 4), ("/proc/sys/net/ipv6/conf/all/forwarding", 6)):
-            if not any(i.version == fam for i in iface_networks(conf)):
-                continue
-            try:
-                if read_text(proc).strip() == "0":
-                    out.append(("warning", "IPv%d forwarding is off: peers cannot reach each other or "
-                                           "anything beyond this host" % fam))
-            except OSError:
-                pass
+        for fam in (4, 6):
+            if any(i.version == fam for i in iface_networks(conf)) and OS.forwarding(fam) is False:
+                out.append(("warning", "IPv%d forwarding is off: peers cannot reach each other or "
+                                       "anything beyond this host" % fam))
     return out
 
 
