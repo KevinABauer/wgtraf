@@ -16,7 +16,7 @@ Website: <https://wgtraf.net>
   tunnel.
 
 ```
- wgtraf 0.18.0  WireGuard tunnels                                                   replay  10:14:50
+ wgtraf 0.18.1  WireGuard tunnels                                                   replay  10:14:50
 ┌─ Overall flow ───────────────────────────────────────────────────────────────────────────────────┐
 │Rx now               31.9 Mb/s   Rx history, full scale 44.2 Mb/s                                 │
 │Tx now               14.0 Mb/s      ## ###   ##       #     # #   #  #  #     ####      #    #  # │
@@ -81,7 +81,10 @@ sudo dnf install wgtraf
 Package descriptions for RPM, Debian and Arch are in
 [packaging/](packaging/README.md). Releases are signed: the tag, the tarball
 and the checksums, with the key
-`8730 C721 CCDE 11DE B523 9B0D 9860 2E44 BE60 6DF2`.
+`8730 C721 CCDE 11DE B523 9B0D 9860 2E44 BE60 6DF2`, whose public half is
+[docs/wgtraf-release-key.asc](docs/wgtraf-release-key.asc).
+[SECURITY.md](SECURITY.md) has the lines that verify one, and where to report
+a vulnerability.
 
 ### FreeBSD
 
@@ -192,7 +195,7 @@ when the peer is removed or suspended, as wg-quick would do at start.
 | `wgtraf status` | Tunnels and peers with state and throughput, as text; `--json`. |
 | `wgtraf top` | The top users, as text; `--sort rate\|session\|total\|handshake`, `--json`. |
 | `wgtraf list` | The tunnels configured here: state, boot, port, address, peers. |
-| `wgtraf check [TUNNEL]` | Problems in the files: shared ports and addresses, bad keys, loose permissions. |
+| `wgtraf check [TUNNEL]` | Problems in the files: shared ports and addresses, bad keys, loose permissions, files of removed tunnels that still hold keys. |
 | `wgtraf doctor TUNNEL [PEER]` | Why a tunnel, or one peer, is not working. |
 | `wgtraf apply TUNNEL` | Bring a running tunnel in line with its file, without a restart. |
 | `wgtraf add TUNNEL --address A/P` | A new tunnel with a new key. `--port`, `--client`, `--endpoint`, `--dns`, `--mtu`, `--up`, `--boot`. |
@@ -202,7 +205,7 @@ when the peer is removed or suspended, as wg-quick would do at start.
 | `wgtraf undo TUNNEL` | Put the tunnel's file, and the running tunnel, back as before the last change. Again redoes it. |
 | `wgtraf rekey TUNNEL` | A new key for the tunnel itself; prints the public key every peer must then be given. |
 | `wgtraf stale [TUNNEL]` | Peers that have not connected for `--days` (default 90), or never. `--suspend` suspends them. |
-| `wgtraf remove TUNNEL` | Take it down and set its file aside as `TUNNEL.conf.removed-DATE`. `--purge` deletes it. |
+| `wgtraf remove TUNNEL` | Take it down and set its file aside as `TUNNEL.conf.removed-DATE`, private key and all. `--purge` deletes it. |
 | `wgtraf up\|down\|restart TUNNEL` | Now. |
 | `wgtraf enable\|disable TUNNEL` | At boot (systemd's `wg-quick@`). |
 | `wgtraf suspend TUNNEL [PEER]` | Suspend a tunnel, or one peer of it. `--for 2h` brings it back by itself. |
@@ -575,6 +578,10 @@ when the tunnel goes down, which drops the names and the suspended peers.
   wgtraf note in it that would bring the tunnel or a peer up by itself later.
 - **Private keys.** A tunnel's key is only ever in its file (mode 600), its
   `.bak`, and briefly a `.tmp` beside them while a change is applied. A
+  change that retires a key or a preshared key leaves no `.bak`. `remove`
+  keeps the tunnel's file, key included, as `TUNNEL.conf.removed-DATE`
+  until you delete it (`--purge` keeps nothing) and takes the `.bak` away;
+  `check` names every such file that is still there. A
   peer's key made by `peer add` or `peer rekey` is shown or written once and
   kept nowhere; in the display it is cleared from the screen after five
   minutes if nobody has left the page. `--dry-run` hides key values, also in commented-out lines.

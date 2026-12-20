@@ -5,8 +5,9 @@ export PREFIX = /usr
 %:
 	dh $@
 
-override_dh_auto_install:
-	$(MAKE) install install-units DESTDIR=$(CURDIR)/debian/wgtraf PREFIX=/usr
+# The Makefile's install puts the program and its manual page in place; the systemd units follow.
+execute_after_dh_auto_install:
+	$(MAKE) install-units DESTDIR=$(CURDIR)/debian/wgtraf
 
 # The units are there to be enabled by whoever wants them: see their comments.
 override_dh_installsystemd:

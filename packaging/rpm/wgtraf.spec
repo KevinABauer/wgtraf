@@ -1,13 +1,11 @@
 Name:           wgtraf
-Version:        0.18.0
-Release:        2%{?dist}
+Version:        0.18.1
+Release:        1%{?dist}
 Summary:        WireGuard tunnel manager and live monitor in the style of iptraf-ng
 
 License:        MIT
 URL:            https://wgtraf.net
 Source0:        https://github.com/KevinABauer/wgtraf/releases/download/v%{version}/%{name}-%{version}.tar.gz
-# In 0.18.0's suite two checks ping when the builder may not; gone with the next release.
-Patch0:         wgtraf-0.18.0-ping-test.patch
 
 BuildArch:      noarch
 BuildRequires:  make
@@ -59,6 +57,9 @@ sed -i '1s|^#!.*|#!/usr/bin/python3|' %{buildroot}%{_bindir}/wgtraf
 %{_unitdir}/wgtraf-watch.service
 
 %changelog
+* Mon Dec 21 2026 Kevin Bauer <kevin@bauer.jp> - 0.18.1-1
+- New release: the test fix of 0.18.0-2 is in the tarball
+
 * Mon Dec 21 2026 Kevin Bauer <kevin@bauer.jp> - 0.18.0-2
 - The suite's two checks that ping are left out where the builder may not ping
 

@@ -1,13 +1,12 @@
 Source: wgtraf
 Section: net
-Priority: optional
 Maintainer: Kevin Bauer <kevin@bauer.jp>
 Build-Depends:
- debhelper-compat (= 13),
+ debhelper-compat (= 14),
  dh-sequence-python3,
+ dh-sequence-single-binary,
  python3,
-Standards-Version: 4.7.0
-Rules-Requires-Root: no
+Standards-Version: 4.7.4
 Homepage: https://wgtraf.net
 Vcs-Browser: https://github.com/KevinABauer/wgtraf
 Vcs-Git: https://github.com/KevinABauer/wgtraf.git
@@ -17,8 +16,6 @@ Architecture: all
 Depends:
  iproute2,
  wireguard-tools,
- ${misc:Depends},
- ${python3:Depends},
 Recommends:
  openssh-client,
  qrencode,

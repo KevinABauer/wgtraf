@@ -5,6 +5,7 @@
 # for an event when one peer stays above 50 Mb/s for half a minute.
 [Unit]
 Description=wgtraf: WireGuard tunnel events
+Documentation=man:wgtraf(1)
 After=network-online.target time-sync.target
 Wants=network-online.target
 

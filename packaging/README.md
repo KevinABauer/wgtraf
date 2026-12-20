@@ -57,10 +57,16 @@ spec and the PKGBUILD fetch the release's tarball by themselves. RPMs for
 Fedora and for RHEL 9 and 10 with EPEL are built in COPR:
 `dnf copr enable kevinabauer/wgtraf && dnf install wgtraf`.
 
-Built and install-tested at 0.18.0, from a tarball of the commit, with
+Built and install-tested at 0.18.1, from a tarball of the commit, with
 `test-build.sh` on Debian 13 with podman 5.4: Fedora 45 (rpmlint: only
 spelling complaints about names), AlmaLinux 9 and 10 for the `epel-9` and
-`epel-10` chroots, Debian stable (lintian: `initial-upload-closes-no-bugs`,
-which is right for a package not in Debian), and Arch (namcap: the usual
-notes about dependencies it cannot see being used). The whole test suite
-passes inside each build.
+`epel-10` chroots, Debian unstable, and Arch (namcap: the usual notes about
+dependencies it cannot see being used). The whole test suite passes inside
+each build. The Debian build is the source package with debhelper 14, and
+is held to `lintian -I --pedantic` (one tag left:
+`initial-upload-closes-no-bugs`, until the package has a bug to close),
+`wrap-and-sort -bast` (nothing to change), `uscan` and `autopkgtest`.
+
+The suite is also run once as an ordinary user who may not ping, which is
+how COPR's and Debian's builders run it and how the builds here do not:
+`docs/design.md`, "What the first COPR build taught", has the line.

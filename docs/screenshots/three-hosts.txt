@@ -1,4 +1,4 @@
- wgtraf 0.18.0  WireGuard tunnels on 3 hosts                                                           up 0:00:07  15:22:44
+ wgtraf 0.18.1  WireGuard tunnels on 3 hosts                                                           up 0:00:07  15:22:44
 ┌─ Tunnels ────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
 │Tunnel               State      Port   Peers   Rx b/s   Tx b/s   Rx total   Tx total Rx session Tx session                │
 │freebsd:wgl1         up        51820     1/1    43.3M     1.4M    628 MiB    589 MiB   30.5 MiB   1.01 MiB                │

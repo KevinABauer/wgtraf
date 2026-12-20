@@ -3,6 +3,7 @@
 # Not needed where "wgtraf watch" runs as a service: it does the same.
 [Unit]
 Description=wgtraf: look for what is due, every minute
+Documentation=man:wgtraf(1)
 
 [Timer]
 OnCalendar=minutely

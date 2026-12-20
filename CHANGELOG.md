@@ -6,13 +6,41 @@ All notable changes to wgtraf. The format follows
 
 ## [Unreleased]
 
+## [0.18.1] - 2026-12-21
+
+### Security
+- **A removed tunnel left a second copy of its keys behind.** `remove`
+  without `--purge` sets the file aside as `TUNNEL.conf.removed-DATE`, as
+  it says; it also left `TUNNEL.conf.bak`, which nothing would ever look at
+  again. That copy is now deleted with the tunnel, and `remove` says that
+  the file it keeps holds the private key.
+- **`check` names what is left of tunnels that are gone**: every
+  `.conf.removed-DATE` file and every `.conf.bak` without its tunnel, with
+  what it still holds (the private key, how many preshared keys) and
+  whether others can read it.
+- **A release can be verified from the repository.** The public half of the
+  signing key is `docs/wgtraf-release-key.asc`; `SECURITY.md` has the
+  fingerprint, the lines that verify a tarball and a tag, and where to
+  report a vulnerability.
+
 ### Tests
 - **Two checks pinged where the suite may not.** The checks of hosts
   pinging their peers were to be left out where the process may not ping,
   but the name that said so had come to mean something else further up the
   suite, so they ran, and failed, wherever an unprivileged build may not
-  send an echo: COPR's builders. They ask afresh now. 0.18.0's packages
-  carry this as a patch (`0.18.0-2`); the program itself is unchanged.
+  send an echo: COPR's builders, and Debian's. They ask afresh now. The RPM
+  of 0.18.0 carried this as a patch (`0.18.0-2`).
+
+### Packaging
+- **Debian:** debhelper 14 with the single-binary sequence (the Makefile installs, and
+  the `Depends` debhelper works out are no longer written by hand), policy
+  4.7.4 without `Priority` and `Rules-Requires-Root`, a version 5
+  `debian/watch` on the GitHub template, `debian/upstream/metadata`, the
+  files laid out as `wrap-and-sort -bast` leaves them, and the changelog
+  installed once. `test-build.sh` builds the source package on unstable
+  and holds it to pedantic lintian, uscan, wrap-and-sort and autopkgtest.
+- RPMs are in COPR (`kevinabauer/wgtraf`) for Fedora and EPEL 9 and 10.
+- The systemd units name their manual page (`Documentation=`).
 
 ## [0.18.0] - 2026-12-21
 

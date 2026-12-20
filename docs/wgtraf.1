@@ -1,4 +1,4 @@
-.TH WGTRAF 1 "2026-12-21" "wgtraf 0.18.0" "User Commands"
+.TH WGTRAF 1 "2026-12-21" "wgtraf 0.18.1" "User Commands"
 .SH NAME
 wgtraf \- WireGuard tunnel manager and live monitor
 .SH SYNOPSIS
@@ -254,7 +254,10 @@ tunnel is restarted, and wgtraf says so.
 .TP
 .BI remove " tunnel"
 Take it down and set its file aside as
-.IB tunnel .conf.removed\- date\fR.\fP
+.IB tunnel .conf.removed\- date\fR,\fP
+with the tunnel's private key still in it; the copy kept for
+.B undo
+is deleted.
 .B \-\-purge
 deletes the file instead, private key included.
 .TP
@@ -504,8 +507,9 @@ from now, or a date in local time
 Problems in the files: shared ports and addresses, bad keys, loose
 permissions, forwarding switched off, lines it does not understand,
 .BR SaveConfig ,
-a file that is a symbolic link, and a peer's network that another device
-already has a route to: wg\-quick would not bring the tunnel up.
+a file that is a symbolic link, a peer's network that another device
+already has a route to (wg\-quick would not bring the tunnel up), and files
+of tunnels that are no longer here but still hold their keys.
 Exit status 1 if it found an error.
 .TP
 .BI doctor " tunnel \fR[\fPpeer\fR]\fP"
@@ -888,7 +892,10 @@ puts back. Not kept after a change that retired a key.
 .TP
 .IB tunnel .conf.removed\- date
 A tunnel's file set aside by
-.BR remove .
+.BR remove ,
+with its private key and preshared keys. Nothing reads it again;
+.B check
+names it until it is deleted.
 .TP
 .I /etc/wireguard/.wgtraf\-usage.json
 What each peer has used, and when it last connected.

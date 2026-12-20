@@ -734,6 +734,28 @@ with the figures.
 - **No firewall rule was added.** Each end calls the other, so a host that
   lets nothing in (the Linux one, by ufw) links to hosts that do.
 
+## What a review of 0.18.0 said about keys left behind
+
+Three things were said; two were so.
+
+- **`remove` left `TUNNEL.conf.bak`.** The file set aside as
+  `.conf.removed-DATE` is the decision the user made; the `.bak` beside it
+  was nobody's decision, and with the tunnel gone `undo` can never use it.
+  It goes with the tunnel. `check` now looks at files that are no tunnel's
+  (`set_aside()`): removed files and orphaned copies are warnings, not
+  errors, since keeping a removed tunnel's file is allowed; what matters is
+  that somebody is told it is there.
+- **The signature could not be checked by anyone else.** The key was on no
+  keyserver in a form gpg would take and not in the repository. The public
+  key is now a file here, tested by importing it into an empty keyring and
+  verifying a released tarball with it.
+- **Not so: "`peer rekey` leaves a retired key in `.bak`".** What `peer
+  rekey` retires is the peer's key pair, and the server only ever had its
+  public half. The `.bak` holds the old public key, and the tunnel's private
+  key that the live file holds as well. It is kept on purpose: `undo` after
+  a `peer rekey` is a tested path (0.17.2). `keep=False` is for changes that
+  retire a secret this side holds: the tunnel's own key, a preshared key.
+
 ## What the first COPR build taught
 
 0.18.0 passed in five package builds here and failed in all five of COPR's.
@@ -750,8 +772,8 @@ podman run --rm --sysctl "net.ipv4.ping_group_range=1 0" --user 1000 -e HOME=/tm
 ```
 
 (not with `--network host`, which does not let a container have its own
-sysctls). A released tarball is not changed: the spec carries the two-line
-cure as a patch until the next release.
+sysctls). A released tarball is not changed: the RPM of 0.18.0 carried the
+two-line cure as a patch, and 0.18.1 has it in the tarball.
 
 ## What the real kernel taught
 

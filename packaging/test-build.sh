@@ -86,20 +86,34 @@ build_el9() { build_el 9; }
 build_el10() { build_el 10; }
 
 build_debian() {
-  run docker.io/library/debian:stable '
+  # Debian unstable, where a new package is uploaded: the source package, lintian at its most
+  # particular, the watch file asked for the release, the files'
+  # layout held to 'wrap-and-sort -bast', and the package's own test run against what was installed.
+  run docker.io/library/debian:sid '
 set -e
 export DEBIAN_FRONTEND=noninteractive
-apt-get -qq update >/dev/null && apt-get -qq -y install build-essential debhelper dh-python python3 lintian >/dev/null 2>&1
-mkdir /b && tar -xzf /w/wgtraf-$V.tar.gz -C /b && cp -r /w/debian /b/wgtraf-$V/
-cd /b/wgtraf-$V
-dpkg-buildpackage -us -uc -b > /out/deb-build.log 2>&1 || { tail -30 /out/deb-build.log; exit 1; }
+apt-get update -qq && apt-get install -y -qq --no-install-recommends \
+  build-essential debhelper dh-python python3 python3-debian lintian devscripts libwww-perl man-db >/dev/null 2>&1
+mkdir /b && cd /b
+cp /w/wgtraf-$V.tar.gz wgtraf_$V.orig.tar.gz && tar -xzf wgtraf_$V.orig.tar.gz
+cp -r /w/debian wgtraf-$V/debian
+cd wgtraf-$V
+dpkg-buildpackage -us -uc > /out/deb-build.log 2>&1 || { tail -30 /out/deb-build.log; exit 1; }
 grep -E "passed, [0-9]+ failed" /out/deb-build.log | tail -1
-cp ../*.deb /out/
-echo "--- lintian"; lintian ../*.deb 2>&1 | tee /out/deb-lint.txt | tail -12 || true
-echo "--- files"; dpkg -c ../*.deb | awk "{print \$6}" | grep -v "/$"
-dpkg -c ../*.deb | grep -q "man1/wgtraf.1"
-apt-get -qq -y install ../*.deb >/dev/null 2>&1
-bash -c "$SMOKE"'
+cd /b && cp *.deb *.dsc *.debian.tar.* /out/
+echo "--- lintian"; lintian -I --pedantic --profile debian *.changes 2>&1 | tee /out/deb-lint.txt
+echo "--- wrap-and-sort -bast"; mkdir -p /tmp/s && cp -r /w/debian /tmp/s/debian && (cd /tmp/s && wrap-and-sort -bast)
+if diff -ru /w/debian /tmp/s/debian; then echo "nothing to change"; else echo "wrap-and-sort would change the lines above"; exit 1; fi
+echo "--- uscan"; (cd wgtraf-$V && uscan --report-status --no-download 2>&1 | tail -3) || true
+echo "--- files"; dpkg -c wgtraf_*_all.deb | awk "{print \$6}" | grep -v "/$"
+dpkg -c wgtraf_*_all.deb | grep -q "man1/wgtraf.1"
+apt-get install -y -qq ./wgtraf_*_all.deb >/dev/null 2>&1
+bash -c "$SMOKE"
+echo "--- autopkgtest"
+apt-get install -y -qq --no-install-recommends autopkgtest >/dev/null 2>&1
+cd /b && autopkgtest ./wgtraf_*_all.deb ./wgtraf-$V -- null > /out/deb-autopkgtest.log 2>&1 ||
+  { tail -30 /out/deb-autopkgtest.log; exit 1; }
+grep -E "^offline +PASS|passed, [0-9]+ failed" /out/deb-autopkgtest.log | tail -2'
 }
 
 build_arch() {

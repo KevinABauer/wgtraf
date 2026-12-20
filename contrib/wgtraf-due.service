@@ -2,6 +2,7 @@
 # timed suspensions. Started every minute by wgtraf-due.timer.
 [Unit]
 Description=wgtraf: expiries and timed suspensions
+Documentation=man:wgtraf(1)
 # Quotas are counted by the calendar: not before the clock is right.
 After=time-sync.target
 

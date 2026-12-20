@@ -76,7 +76,7 @@ try:
 except ImportError:          # not a Unix: no locking, and no tunnels to manage either
     fcntl = None
 
-VERSION = "0.18.0"
+VERSION = "0.18.1"
 RELEASED = "2026-12-21"
 
 DEFAULT_DIR = "/etc/wireguard"      # where this system keeps the tunnel files: set again below, once it is known
@@ -5374,9 +5374,16 @@ def cmd_remove(a):
     kept = "%s.removed-%s" % (path, time.strftime("%Y%m%d-%H%M%S"))
     if DRY:
         emit("+ rename %s to %s" % (path, kept))
+        if os.path.lexists(path + ".bak"):
+            emit("+ delete %s.bak" % path)
         return 0
     os.replace(path, kept)
-    emit("%s removed; its file is kept as %s" % (a.iface, kept))
+    # The copy kept for undo goes: there is no tunnel left to undo a change of, and it would be a
+    # second file with the tunnel's keys in it that nothing ever looks at again.
+    if os.path.lexists(path + ".bak"):
+        os.unlink(path + ".bak")
+    emit("%s removed; its file is kept as %s, with the tunnel's private key in it: delete it once "
+         "it is not wanted" % (a.iface, kept))
     return 0
 
 
@@ -6360,14 +6367,52 @@ def check_conf(d, name, conf, ports):
     return out
 
 
+def set_aside(d, only=None):
+    """Files that are no tunnel's any more and still hold what one held: the file of a removed
+    tunnel, and a copy kept for undo whose tunnel is gone. As (file name, what to say of it)."""
+    out = []
+    try:
+        names = sorted(os.listdir(d))
+    except OSError:
+        return out
+    for n in names:
+        tunnel, removed, _ = n.partition(".conf.removed-")
+        orphan = n.endswith(".conf.bak") and not os.path.lexists(os.path.join(d, n[:-4]))
+        if not removed and not orphan:
+            continue
+        if orphan:
+            tunnel = n[:-len(".conf.bak")]
+        if only and tunnel != only:
+            continue
+        path = os.path.join(d, n)
+        try:
+            text = read_text(path)
+            loose = os.name == "posix" and os.stat(path).st_mode & 0o077
+        except (OSError, UnicodeError):
+            continue
+        holds = (["its private key"] if re.search(r"(?i)private\s*key\s*=", text) else [])
+        psks = len(re.findall(r"(?i)preshared\s*key\s*=", text))
+        if psks:
+            holds.append("%d preshared key%s" % (psks, "" if psks == 1 else "s"))
+        out.append((n, "%s%s%s. Delete it once it is not wanted" % (
+            "the file of a removed tunnel" if removed else "a copy kept for undo, of a tunnel that is no longer here",
+            ", still holding %s" % " and ".join(holds) if holds else "",
+            ", and others than its owner can read it" if loose else "")))
+    return out
+
+
 def cmd_check(a):
     confs = load_all(a.dir)
     if a.iface:
         load(a.dir, a.iface)
+    ports, errors, warnings = {}, 0, 0
+    aside = set_aside(a.dir, a.iface)
+    for n, text in aside:
+        emit("%s: warning: %s" % (n, text))
+        warnings += 1
     if not confs:
         emit("No tunnels in %s." % a.dir)
         return 0
-    ports, errors, warnings = {}, 0, 0
     if os.name == "posix":
         try:
             st = os.stat(a.dir)

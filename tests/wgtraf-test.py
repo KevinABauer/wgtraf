@@ -538,10 +538,26 @@ check("check: finds a shared port, SaveConfig, a repeated key and address, a bad
                                "peer three has no AllowedIPs")]))
 os.unlink(os.path.join(D, "bad.conf"))
 
+wg("set", "wg2", "--mtu", "1380")       # a change, so that there is a copy kept for undo
+had_bak = os.path.exists(os.path.join(D, "wg2.conf.bak"))
 rc, out, err = wg("remove", "wg2")
 kept = [f for f in os.listdir(D) if f.startswith("wg2.conf.removed-")]
 check("remove: the file is set aside, not deleted", (0, 1, False),
       (rc, len(kept), os.path.exists(os.path.join(D, "wg2.conf"))))
+check("remove: the copy kept for undo goes with the tunnel, and what is kept is said to hold the key",
+      (True, False, True), (had_bak, os.path.exists(os.path.join(D, "wg2.conf.bak")), "private key in it" in out))
+with open(os.path.join(D, "gone.conf.bak"), "w") as f:
+    f.write("[Interface]\nPrivateKey = %s\n[Peer]\nPublicKey = %s\nPresharedKey = %s\n" % (wt.gen_private(), wt.public_of(wt.gen_private()), wt.gen_private()))
+rc, out, err = wg("check")
+check("check: a removed tunnel's file and an orphaned copy are named, with what they still hold",
+      (0, True, True, True),
+      (rc, "%s: warning: the file of a removed tunnel, still holding its private key" % kept[0] in out if kept else False,
+       "gone.conf.bak: warning: a copy kept for undo, of a tunnel that is no longer here, still holding its private "
+       "key and 1 preshared key" in out, "wg0.conf.bak" not in out))
+rc, out, err = wg("check", "wg0")
+check("check TUNNEL: only that tunnel's leftovers are its business", False, "removed tunnel" in out or "gone.conf.bak" in out)
+for f in kept + ["gone.conf.bak"]:
+    os.unlink(os.path.join(D, f))
 rc, out, err = wg("remove", "office", "--purge")
 check("remove --purge: the file is deleted", (0, False), (rc, os.path.exists(os.path.join(D, "office.conf"))))
 
