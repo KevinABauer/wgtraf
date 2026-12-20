@@ -635,6 +635,15 @@ What FreeBSD 15.1 taught, each by asking it:
   has instead of assuming.
 - **Only 127.0.0.1 answers on the loopback**, not all of 127/8: the tests
   that ping stand-in peers there are for Linux.
+- **A terminal that goes away says so by end of input, not always by a
+  signal.** Ending a tmux session left the display running: no SIGHUP
+  came, reads of the keyboard returned nothing at once, and the loop
+  treated that as nobody typing (it only made sure not to spin). A display
+  does what `due` does, so thirty-nine left behind by screenshots
+  suspended a test's peer for its quota before the test's own `due` could:
+  the test said "Nothing is due" and was right. `terminal_gone()` ends the
+  display when input is ready and yet empty. The lesson for a test box
+  as well: look for one's own processes by name before saying it is clean.
 - **Start at boot was proven by a reboot.** A tunnel made with `--boot` was
   up fifteen seconds after the machine came back, brought up by the
   package's service from the list wgtraf keeps in rc.conf.

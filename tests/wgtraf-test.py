@@ -3864,6 +3864,28 @@ if have_screen:
             print("skip  a terminal with too few colour pairs: tic here cannot build on its xterm")
     else:
         print("skip  a terminal with too few colour pairs: no tic here to make one")
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+    gone_env = dict(os.environ, TERM="xterm-256color", TZ="UTC", LC_ALL="C.UTF-8", PYTHONUTF8="1",
+                    XDG_CONFIG_HOME=os.path.join(TMP, "config"))
+    p = subprocess.Popen([sys.executable, TOOL, "monitor", "--replay", REPLAY, "--dir", M],
+                         stdin=slave, stdout=slave, stderr=slave, env=gone_env)
+    os.close(slave)
+    until = time.time() + 1.5
+    while time.time() < until:              # it draws, and what it draws is read, as a terminal would
+        if select.select([master], [], [], 0.1)[0]:
+            try:
+                os.read(master, 65536)
+            except OSError:
+                break
+    os.close(master)                        # and then the terminal is gone, with no signal to say so
+    try:
+        ended = p.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        p.wait()
+        ended = "still running"
+    check("display: when its terminal goes away and no signal says so, it ends by itself", 0, ended)
     before = set(os.listdir(TMP))
     s = screen(["--snapshot-after", "2.5"], feed=[(1.2, b"\x1bOQ")])
     new = [f for f in set(os.listdir(TMP)) - before if f.startswith("wgtraf-monitor-")]
