@@ -35,7 +35,9 @@ check() {
   want "debian/changelog" "$(sed -n '1s/^wgtraf (\(.*\)-[0-9]*).*/\1/p' debian/changelog)" "$V"
   want "README.md's screen" "$(sed -n 's/^ wgtraf \([0-9.]*\)  WireGuard.*/\1/p' README.md | head -1)" "$V"
   say "wgtraf $V of $D, the same in every file that says it"
-  out=$(${PYTHON:-python3} -I tests/wgtraf-test.py 2>&1 | tail -1)
+  say "running the tests: about two minutes, and nothing is shown meanwhile"
+  # '|| true': a suite that fails must get as far as saying so, not end the script without a word.
+  out=$(${PYTHON:-python3} -I tests/wgtraf-test.py 2>&1 < /dev/null | tail -1) || true
   case $out in *" 0 failed") say "tests: $out";; *) die "tests: $out";; esac
   if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
     say "$TAG exists already: $(git tag -v "$TAG" >/dev/null 2>&1 && echo "signed, and the signature is good" || echo "NOT signed by a key known here")"
@@ -54,6 +56,7 @@ sign() {
   check || die "no key to sign with"
   git rev-parse -q --verify "refs/tags/$TAG" >/dev/null && die "$TAG exists already: a tag is not moved. Sign the files of it with 'release.sh files'"
   GPG_TTY=$(tty 2>/dev/null || true); export GPG_TTY
+  say "signing $TAG: gpg asks for the key's passphrase now"
   git tag -s ${KEY:+-u "$KEY"} "$TAG" -m "wgtraf $V"
   git tag -v "$TAG" 2>&1 | grep -E "Good signature|gpg: Signature made" || die "the tag's signature does not verify"
   files
