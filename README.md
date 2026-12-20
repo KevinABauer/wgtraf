@@ -67,8 +67,19 @@ sudo systemctl enable --now wgtraf-due.timer    # expiry, quotas, timed suspensi
 ```
 
 or copy the single file `wgtraf` anywhere on the path. `man wgtraf` has
-everything on one page. Package descriptions for RPM, Debian and Arch are in
-[packaging/](packaging/README.md).
+everything on one page.
+
+On Fedora, and on RHEL 9 or 10 and their kin with EPEL, there is a package:
+
+```sh
+sudo dnf copr enable kevinabauer/wgtraf
+sudo dnf install wgtraf
+```
+
+Package descriptions for RPM, Debian and Arch are in
+[packaging/](packaging/README.md). Releases are signed: the tag, the tarball
+and the checksums, with the key
+`8730 C721 CCDE 11DE B523 9B0D 9860 2E44 BE60 6DF2`.
 
 ### FreeBSD
 
