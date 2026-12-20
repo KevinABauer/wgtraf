@@ -565,6 +565,152 @@ looser would hand one person's count to another after a remove and an add.
   (`"red/blue"`: red where there are eight colours, the theme's blue where
   203 is to be had for the letters).
 
+## Other systems: FreeBSD
+
+wgtraf talks to `wg`, `wg-quick` and the tunnel files, which FreeBSD has as
+Linux does (kernel WireGuard since 13.2; `wg` in the base system, `wg-quick`
+from the wireguard-tools package). What is not the same sits behind one
+object, `OS`: a `Linux` class holding what used to be spread over twenty call
+sites, and a `FreeBSD` class that overrides where it must. `WGTRAF_OS` in the
+environment names the system to be, for the tests only: the offline suite
+plays Linux's commands on any machine, and has a section that puts a
+`FreeBSD` in `OS`'s place and plays `sysrc`, `route`, `netstat`, `sysctl` and
+`pfctl`. `tests/wgtraf-live-freebsd.sh` is the real thing, with a VNET jail
+and an epair where the Linux one has a namespace and a veth.
+
+| | Linux | FreeBSD |
+| --- | --- | --- |
+| tunnel files | `/etc/wireguard` | `/usr/local/etc/wireguard` |
+| at boot | `systemctl enable wg-quick@X` | `sysrc wireguard_interfaces=...`, `wireguard_enable=YES` |
+| up, down | through systemd where enabled, else wg-quick | wg-quick |
+| routes | `ip route replace/del/show exact` | `route -q -n add/delete`, `netstat -rn` |
+| forwarding | `/proc/sys/net/...` | `sysctl net.inet.ip.forwarding` |
+| doctor's firewall | ufw's rules | pf: only that it is on |
+| doctor's clock | `timedatectl` | not asked |
+| rate limits | tc policers | refused (to be dummynet) |
+| NAT | nftables table per tunnel | refused (to be pf) |
+
+Decisions:
+
+- **Refuse, never half do.** `--limit`, a quota whose `Over` is a rate, and
+  `--nat` fail before anything is written. A file brought from Linux that
+  already says them is not rejected: a peer over a quota that says "a rate"
+  is suspended instead and told why (a quota nothing enforces is none), and
+  a `# Limit` is said not to be in place at every apply.
+- **The whole list is written to rc.conf**, read first and set again, not
+  appended to with `sysrc +=`.
+- **Up and down by wg-quick, not the service.** `service wireguard start`
+  and `stop` act on every tunnel in the list at once.
+
+What FreeBSD 15.1 taught, each by asking it:
+
+- **`wg-quick up` never lets go of its output.** It leaves `route -n
+  monitor` running for as long as the tunnel is up, with the descriptors it
+  was started with. `run()` read a command's output from pipes and so
+  waited for ever: the first `wgtraf up` would have hung. A command that
+  may leave a process behind is now run `loose`: its output goes to a file.
+  The same holds for anything that wraps wgtraf: FreeBSD's `timeout`
+  waits for every descendant, and a `$(...)` waits for the pipe.
+- **`wg syncconf` is as on Linux.** It sets the port and the mark to
+  nothing where the file has none, and leaves a preshared key the file no
+  longer has. There is a firewall mark here too. `sync_text()` and
+  `drop_psks()` are needed as they are.
+- **A route that exists stops a tunnel here as well.** `route add` says
+  "File exists", wg-quick destroys the interface and exits 1. There is no
+  metric to put two routes side by side: any route by another interface is
+  in the way. A loopback address does not make a route to its network; a
+  static route or a real interface does.
+- **`Table = N` is FIB N**, passed as `-fib N` after the family. With
+  `net.fibs` at 1, a file that names table 1 does not come up at all.
+- **netstat** lists a route to one address without its `/32`, and this
+  host's own addresses as routes by `lo0`.
+- **The time of a packet's arrival is asked for by one number and comes
+  labelled with another**: `SO_TIMESTAMP` is 0x400 and what arrives is
+  `SCM_TIMESTAMP`, 2. On Linux both are 29, which hid the difference.
+  Python knows neither number here. Only a raw socket can ping; the
+  datagram kind Linux gives to users does not exist.
+- **No terminfo, and a termcap whose xterm has neither a flash nor a second
+  screen.** `--bell flash` rings, and the display leaves its last screen on
+  the terminal when it ends. The tests ask the terminal database what it
+  has instead of assuming.
+- **Only 127.0.0.1 answers on the loopback**, not all of 127/8: the tests
+  that ping stand-in peers there are for Linux.
+- **A terminal that goes away says so by end of input, not always by a
+  signal.** Ending a tmux session left the display running: no SIGHUP
+  came, reads of the keyboard returned nothing at once, and the loop
+  treated that as nobody typing (it only made sure not to spin). A display
+  does what `due` does, so thirty-nine left behind by screenshots
+  suspended a test's peer for its quota before the test's own `due` could:
+  the test said "Nothing is due" and was right. `terminal_gone()` ends the
+  display when input is ready and yet empty. The lesson for a test box
+  as well: look for one's own processes by name before saying it is clean.
+- **Start at boot was proven by a reboot.** A tunnel made with `--boot` was
+  up fifteen seconds after the machine came back, brought up by the
+  package's service from the list wgtraf keeps in rc.conf.
+- **Replies leave from the address the peer called.** With two more
+  addresses on the same interface and a Linux client pointed at each in
+  turn, the packets on the wire (tcpdump) answered from that address, not
+  from the host's first one. A tunnel can be offered on any address the
+  host has; an address the provider routes to the host still has to be put
+  on an interface first.
+- **A Linux client against a FreeBSD server**, both by wgtraf (`peer add
+  -o` there, `import --up` here, `peer set --endpoint` to move it): a
+  handshake at once, 0.4 ms through the tunnel, 25 Mb/s each way for
+  minutes with the quota counting it, `--ping` timing it from the FreeBSD
+  side.
+
+Still to do: rate limits on dummynet and NAT on pf, each measured as on
+Linux; an rc.d script for `watch` and a cron line for `due`; a port.
+
+## Other systems: OpenBSD (run on 8.0)
+
+`class OpenBSD(FreeBSD)`. What it inherits unchanged was checked on the box:
+`sysctl net.inet.ip.forwarding`, `pfctl -s info`, `route -n get`. What is its
+own, each seen there before it was written down:
+
+- **The tunnel's name is not the interface's.** OpenBSD cannot rename an
+  interface, so wg-quick takes the first free `wgN` (from `wg show
+  interfaces`) and sets `description "wg-quick: NAME"`; it finds its tunnel
+  again by reading `ifconfig`. `wg` itself only knows `wgN`. So the OS object
+  has `real(iface)`, `named(reals)` and `dump_named(text)`: identities on
+  Linux and FreeBSD, a look at `ifconfig` here. They are called in the eight
+  places `wg` is run and nowhere else; everything above that speaks of
+  tunnels by name. A tunnel `wg0` can run on `wg1` while `office` holds
+  `wg0`: tested on the box, peers went to the right one. Not handled: an
+  interface made by hand (`hostname.wgN`, no description) whose name is also
+  a wg-quick tunnel's; the tunnel wins.
+- **`wg-quick up` does not let go of its output.** It backgrounds a route
+  monitor (`route -n monitor` in a subshell) that still holds the script's
+  descriptor 3, a copy of stderr. `subprocess.run` with pipes waits for the
+  end of a pipe that never ends. Found here and on FreeBSD on the same day;
+  `run(..., loose=True)` (the FreeBSD branch's form of the cure) takes the
+  command's output from a file, and `up` and `down` use it on every system.
+- **At boot.** The package brings no rc.d script. `/etc/rc.local` is what the
+  system offers for this and runs last, when the network is up:
+  `/usr/local/bin/wg-quick up NAME  # wgtraf`, one line a tunnel, by full
+  path since rc's PATH has no `/usr/local/bin`. Only wgtraf's own lines are
+  ever touched, the file's mode is kept, and it is made (0644) where there
+  was none.
+- **Routes.** `route -q -n add -inet NET -iface ADDR`, where ADDR is the
+  tunnel's own first address of that family, read from `ifconfig wgN`
+  (never the link-local one): what wg-quick does. `netstat -rn` shortens
+  networks (`192.168.77/24`), so a route is looked up with `route -n get`
+  and taken for the network's own only if destination and mask are exactly
+  it. A route is deleted only while it is the tunnel's.
+- **Priorities.** `route add` gives 8 (static); a network the machine is on
+  has 4 (connected). Another interface's route at 8: `route add` says "File
+  exists", wg-quick takes the tunnel down again, as on Linux. At 4: both
+  stand, the tunnel comes up, and the connected one is used. `route_clash()`
+  words the two, and Linux keeps its own sentence.
+- **The receive time of a packet.** `SO_TIMESTAMP` is 0x800 (Python does not
+  know it there), and the time arrives as a message of kind 4
+  (`SCM_TIMESTAMP`), not of the option's number as on Linux. Asked of the
+  kernel with a datagram to itself. FreeBSD's 2 is from its header only.
+- **Not done:** rate limits (pf queues), NAT (a `nat-to` rule in an anchor
+  of wgtraf's own), `doctor` reading pf's rules, a cron line for `due`, a
+  package. The loopback answers on 127.0.0.1 alone, so the three tests that
+  ping stand-in peers at 127.9.0.x are skipped there.
+
 ## What the real kernel taught
 
 Stand-ins for `wg` and `tc` check that wgtraf asks for the right thing; only
