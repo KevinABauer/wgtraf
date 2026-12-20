@@ -10,9 +10,9 @@ depends=('python' 'wireguard-tools' 'iproute2')
 optdepends=('qrencode: QR codes for new peers'
             'openssh: several servers in one screen')
 source=("https://github.com/KevinABauer/wgtraf/releases/download/v$pkgver/$pkgname-$pkgver.tar.gz")
-# Not released yet. Zeros match no tarball, so this cannot be built from a download until the
-# released tarball's checksum (dist/SHA256SUMS) is put here, in a commit after the tag.
-sha256sums=('0000000000000000000000000000000000000000000000000000000000000000')
+# The released tarball's checksum (dist/SHA256SUMS), put here in a commit after the tag. Until
+# then it is zeros, which match no tarball: a version not yet released cannot be built from a download.
+sha256sums=('64719ac024f9bdeb6c370b3d84e8d524c7df5cdbedae4dfdcf650e17e96a6dd1')
 
 check() {
   cd "$pkgname-$pkgver"

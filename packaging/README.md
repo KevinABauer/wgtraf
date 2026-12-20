@@ -50,7 +50,7 @@ with podman and about 2 GB free for images; they are not kept.
 
 ## Status
 
-Last release: v0.18.0, the first with a signed tag (tag, tarball, single
+Last release: v0.18.1. Tags are signed since v0.18.0 (tag, tarball, single
 file, checksums and their signatures on GitHub). `SUBMIT.md` has the steps
 for the signed tag, the release and COPR. The repository is public, so the
 spec and the PKGBUILD fetch the release's tarball by themselves. RPMs for

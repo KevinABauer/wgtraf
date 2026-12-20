@@ -74,6 +74,7 @@ git remote add signbox ssh://root@SIGNBOX/root/wgtraf.git
 # each release
 git push signbox master
 ssh -t root@SIGNBOX 'cd ~/wgtraf-release && git pull -q && packaging/release.sh sign'
+ssh root@SIGNBOX 'git -C ~/wgtraf-release push -q origin v0.18.1'    # from the clone to the bare repository beside it
 git fetch signbox tag v0.18.1
 scp -r root@SIGNBOX:wgtraf-release/dist .
 git push origin v0.18.1         # and gh release create, as above
