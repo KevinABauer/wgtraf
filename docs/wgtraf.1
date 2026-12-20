@@ -53,6 +53,8 @@ It works on the ordinary
 .BR wg\-quick (8)
 files in
 .I /etc/wireguard
+(on FreeBSD,
+.IR /usr/local/etc/wireguard )
 and keeps what it needs to know (peer names, expiry dates, quotas, rate
 limits, suspended peers) in comments in those files, which
 .BR wg (8)
@@ -68,6 +70,18 @@ and the options under
 .B OPTIONS
 below. Options are written out in full: an abbreviation is not accepted.
 Changing anything needs root.
+.PP
+On FreeBSD a tunnel is started at boot through
+.I rc.conf
+.RB ( wireguard_interfaces ,
+.BR wireguard_enable )
+and the wireguard service, where Linux has systemd's
+.B wg\-quick@
+unit. Rate limits
+.RB ( \-\-limit ,
+a quota that holds to a rate) and
+.B \-\-nat
+are not done there yet and are refused; a quota can suspend.
 .SH COMMANDS
 .SS Watching
 .TP

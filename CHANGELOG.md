@@ -7,17 +7,23 @@ All notable changes to wgtraf. The format follows
 ## [Unreleased]
 
 ### Added
-- **FreeBSD, begun.** Everything that differs between systems is now asked
-  of one object (`OS`): where the files are, how a tunnel starts at boot,
-  routes, forwarding, the firewall `doctor` looks at, rate limits and NAT.
-  Linux answers as before; nothing it does has changed. FreeBSD answers
-  with `/usr/local/etc/wireguard`, `rc.conf` (`wireguard_interfaces`,
-  `wireguard_enable`) through `sysrc`, `route` and `netstat`, `sysctl`
-  and `pf`. Rate limits, quotas that hold to a rate, and `--nat` are
-  refused there in words until they are built on dummynet and pf; a quota
-  can suspend. **This has only been run against a stand-in so far, not on
-  FreeBSD itself**: `docs/design.md` lists what a real machine has to
-  settle.
+- **FreeBSD.** wgtraf runs on FreeBSD 13.2 and later with the
+  wireguard-tools package: tunnels and peers, the display, `watch`,
+  `status`, `top`, events and metrics, usage and quotas that suspend,
+  `doctor`, `check`, `undo`, start at boot through `rc.conf`. The files
+  are in `/usr/local/etc/wireguard`. Not done there yet, and refused in
+  words: `--limit`, a quota that holds to a rate, and `--nat`.
+  Everything that differs between systems is asked of one object;
+  nothing Linux does has changed. Tested on FreeBSD 15.1:
+  the offline suite, and `tests/wgtraf-live-freebsd.sh` against the
+  kernel with a real client in a jail.
+
+### Fixed
+- On Linux too, `up` and `down` no longer wait on wg-quick's output
+  through a pipe: a `PostUp` line that left a process running would have
+  made wgtraf wait for it for ever, as FreeBSD's own wg-quick did.
+- When wg-quick fails, the error shown is what went wrong and not the
+  last command it ran to undo the tunnel.
 
 ## [0.17.4] - 2026-12-20
 

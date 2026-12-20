@@ -127,6 +127,8 @@ URGENT = ("tun-dn", "down", "rate", "loss")
 # The kernel's receive time with each packet. Python does not always know the number: 29 on Linux,
 # 0x400 on the BSDs.
 SO_TIMESTAMP = getattr(socket, "SO_TIMESTAMP", 0x400 if "bsd" in sys.platform else 29)
+# What the time then arrives labelled as: the same number on Linux, 2 on the BSDs (seen on FreeBSD 15).
+SCM_TIMESTAMP = getattr(socket, "SCM_TIMESTAMP", 2 if "bsd" in sys.platform else SO_TIMESTAMP)
 
 # The display's themes. For each part of the screen: foreground, background, and "b" for bold, "r"
 # for reverse, "u" for underline. A theme with no colours at all works on any terminal. "green/28"
@@ -984,12 +986,27 @@ def same_allowed(conf, nets, skip=None):
 
 # -------------------------------------------------------------------- system
 
-def run(argv, mutate=False, check=True, stdin=None):
-    """Run a command; returns (exit status, stdout). With --dry-run a changing command is only shown."""
+def run(argv, mutate=False, check=True, stdin=None, loose=False):
+    """Run a command; returns (exit status, stdout). With --dry-run a changing command is only shown.
+
+    loose: the command may leave a process of its own behind (wg-quick on FreeBSD leaves a route
+    monitor running for as long as the tunnel is up). What it says is then taken from a file: a pipe
+    would stay open while that process lives, and the wait for the end of it would never end."""
     if mutate and DRY:
         emit("+ " + " ".join(argv))
         return 0, ""
     try:
+        if loose:
+            with tempfile.TemporaryFile() as said:
+                rc = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=said, stderr=subprocess.STDOUT).returncode
+                said.seek(0)
+                out = said.read().decode("utf-8", "replace")
+            if check and rc:
+                # wg-quick shows each command it runs, the one that undoes the tunnel last: what
+                # went wrong is the last line that is not one of those.
+                lines = [x for x in out.strip().splitlines() if not x.startswith(("[#]", "[+]"))]
+                raise Fail("%s: %s" % (" ".join(argv[:3]), clean(lines[-1]) if lines else "exit status %d" % rc))
+            return rc, out
         p = subprocess.run(argv, input=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                            universal_newlines=True)
     except OSError as e:
@@ -1038,13 +1055,13 @@ class Linux:
         if self.at_boot(d, iface):          # then through systemd, which is to know that it runs
             run(["systemctl", "start", self.unit(iface)], mutate=True)
         else:
-            run(["wg-quick", "up", quick_arg(d, iface)], mutate=True)
+            run(["wg-quick", "up", quick_arg(d, iface)], mutate=True, loose=True)
 
     def down(self, d, iface):
         if self._unit_is("is-active", d, iface):
             run(["systemctl", "stop", self.unit(iface)], mutate=True)
         else:
-            run(["wg-quick", "down", quick_arg(d, iface)], mutate=True)
+            run(["wg-quick", "down", quick_arg(d, iface)], mutate=True, loose=True)
 
     # -- routes. table: ["table", NAME] where the file names one, as apply() and check_conf() pass it.
     def route_owner(self, net, iface, table=()):
@@ -1219,19 +1236,20 @@ class FreeBSD(Linux):
             run(["sysrc", "wireguard_enable=YES"], mutate=True, check=check)
 
     def up(self, d, iface):
-        run(["wg-quick", "up", quick_arg(d, iface)], mutate=True)
+        # Not through 'service wireguard', which starts and stops every tunnel in the list at once.
+        run(["wg-quick", "up", quick_arg(d, iface)], mutate=True, loose=True)
 
     def down(self, d, iface):
-        run(["wg-quick", "down", quick_arg(d, iface)], mutate=True)
+        run(["wg-quick", "down", quick_arg(d, iface)], mutate=True, loose=True)
 
     # -- routes: one routing table per FIB, no metric to tell two routes to one network apart
     @staticmethod
-    def _family(net):
-        return "-inet" if net.version == 4 else "-inet6"
-
-    @staticmethod
     def _fib(table):
+        """Table = N in a tunnel's file is routing table (FIB) N here; wg-quick passes it as -fib N."""
         return ["-fib", table[1]] if len(table) > 1 and str(table[1]).isdigit() else []
+
+    def _where(self, net, table):
+        return ["-inet" if net.version == 4 else "-inet6"] + self._fib(table)
 
     def route_owner(self, net, iface, table=()):
         """The interface that already has a route to exactly this network, where that is not the
@@ -1251,11 +1269,11 @@ class FreeBSD(Linux):
         return None
 
     def route_add(self, net, iface, table=()):
-        run(["route", "-q", "-n", "add", self._family(net), str(net), "-interface", iface] + self._fib(table),
+        run(["route", "-q", "-n", "add"] + self._where(net, table) + [str(net), "-interface", iface],
             mutate=True, check=False)
 
     def route_del(self, net, iface, table=()):
-        run(["route", "-q", "-n", "delete", self._family(net), str(net), "-interface", iface] + self._fib(table),
+        run(["route", "-q", "-n", "delete"] + self._where(net, table) + [str(net), "-interface", iface],
             mutate=True, check=False)
 
     def route_dev(self, host):
@@ -1301,7 +1319,14 @@ class FreeBSD(Linux):
         pass
 
 
-OS = FreeBSD() if sys.platform.startswith("freebsd") else Linux()
+def this_system():
+    """The object for the system wgtraf runs on. WGTRAF_OS names another, for the tests: they play
+    one system's commands on whatever machine they are run on."""
+    name = (os.environ.get("WGTRAF_OS") or sys.platform).lower()
+    return FreeBSD() if name.startswith("freebsd") else Linux()
+
+
+OS = this_system()
 DEFAULT_DIR = OS.conf_dir
 
 
@@ -2660,7 +2685,7 @@ class Prober:
                     break
                 when = None                 # when the kernel received it: the only time worth having, since
                 for level, kind, cdata in anc:      # we read up to a whole round after it arrived
-                    if level == socket.SOL_SOCKET and kind == SO_TIMESTAMP and len(cdata) >= struct.calcsize("ll"):
+                    if level == socket.SOL_SOCKET and kind == SCM_TIMESTAMP and len(cdata) >= struct.calcsize("ll"):
                         sec, usec = struct.unpack("ll", cdata[:struct.calcsize("ll")])
                         when = sec + usec / 1e6
                 if version == 4 and got[1] and data and data[0] >> 4 == 4:
