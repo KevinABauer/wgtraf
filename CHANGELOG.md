@@ -7,17 +7,16 @@ All notable changes to wgtraf. The format follows
 ## [Unreleased]
 
 ### Added
-- **FreeBSD, begun.** Everything that differs between systems is now asked
-  of one object (`OS`): where the files are, how a tunnel starts at boot,
-  routes, forwarding, the firewall `doctor` looks at, rate limits and NAT.
-  Linux answers as before; nothing it does has changed. FreeBSD answers
-  with `/usr/local/etc/wireguard`, `rc.conf` (`wireguard_interfaces`,
-  `wireguard_enable`) through `sysrc`, `route` and `netstat`, `sysctl`
-  and `pf`. Rate limits, quotas that hold to a rate, and `--nat` are
-  refused there in words until they are built on dummynet and pf; a quota
-  can suspend. **This has only been run against a stand-in so far, not on
-  FreeBSD itself**: `docs/design.md` lists what a real machine has to
-  settle.
+- **FreeBSD.** wgtraf runs on FreeBSD 13.2 and later with the
+  wireguard-tools package: tunnels and peers, the display, `watch`,
+  `status`, `top`, events and metrics, usage and quotas that suspend,
+  `doctor`, `check`, `undo`, start at boot through `rc.conf`. The files
+  are in `/usr/local/etc/wireguard`. Not done there yet, and refused in
+  words: `--limit`, a quota that holds to a rate, and `--nat`.
+  Everything that differs between systems is asked of one object;
+  nothing Linux does has changed. Tested on FreeBSD 15.1:
+  the offline suite, and `tests/wgtraf-live-freebsd.sh` against the
+  kernel with a real client in a jail.
 
 - **OpenBSD, running.** Built on the same object as FreeBSD, and run on
   OpenBSD 8.0 with wireguard-tools 1.0.20210914 and Python 3.14: adding,
@@ -40,20 +39,21 @@ All notable changes to wgtraf. The format follows
     words until they are built on pf.
 
 ### Fixed
-- **`wg-quick up` could leave wgtraf waiting for ever.** On the BSDs
-  wg-quick leaves a route monitor running behind it, which keeps the pipe
-  it was given open; wgtraf waited for the pipe's end. wg-quick's output
-  is now collected in a file. Found on OpenBSD; Linux was never affected.
+- On Linux too, `up` and `down` no longer wait on wg-quick's output
+  through a pipe: a `PostUp` line that left a process running would have
+  made wgtraf wait for it for ever, as FreeBSD's own wg-quick did.
+- When wg-quick fails, the error shown is what went wrong and not the
+  last command it ran to undo the tunnel.
 - **Ping never timed an answer on the BSDs.** The kernel's receive time
   comes in a message whose kind is the option's own number on Linux and
-  another on the BSDs (4 on OpenBSD, asked of its kernel). Answers
-  arrived and were all counted as untimed.
+  another on the BSDs: 2 on FreeBSD, 4 on OpenBSD, each asked of its
+  kernel. Answers arrived and were all counted as untimed.
 
 ### Tests
-- The suite runs on OpenBSD itself. It begins as on Linux whatever machine
-  runs it; commands only GNU has (`head -c`) are gone from it; the checks
-  that ping stand-in peers on 127.9.0.x are skipped where the loopback
-  answers on 127.0.0.1 alone.
+- The suite runs on FreeBSD and on OpenBSD themselves. It begins as on
+  Linux whatever machine runs it; commands only GNU has (`head -c`) are
+  gone from it; the checks that ping stand-in peers on 127.9.0.x are
+  left out where the loopback answers on 127.0.0.1 alone.
 
 ## [0.17.4] - 2026-12-20
 

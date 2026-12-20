@@ -38,11 +38,6 @@ loader = importlib.machinery.SourceFileLoader("wgtraf", TOOL)
 spec = importlib.util.spec_from_loader("wgtraf", loader)
 wt = importlib.util.module_from_spec(spec)
 loader.exec_module(wt)
-# The stand-in below plays a Linux system. Whatever this machine is, the tests begin as on Linux;
-# the sections for the other systems put their own in place and take it away again.
-HOST_OS = wt.OS
-wt.OS = wt.Linux()
-wt.DEFAULT_DIR = wt.OS.conf_dir
 
 REAL_EMIT = wt.emit
 passed = failed = 0
@@ -76,7 +71,7 @@ class System:
         self.ifconfig = ""      # OpenBSD: what 'ifconfig' prints
         self.route_get = {}     # OpenBSD: what 'route -n get' says of a network: {net: text}
 
-    def __call__(self, argv, mutate=False, check=True, stdin=None):
+    def __call__(self, argv, mutate=False, check=True, stdin=None, loose=False):
         if mutate and wt.DRY:
             wt.emit("+ " + " ".join(argv))
             return 0, ""
@@ -174,6 +169,14 @@ D = os.path.join(TMP, "wireguard")
 os.environ["WGTRAF_DIR"] = D
 sysm = wt.run = System()
 REAL_WHICH = shutil.which   # what is really installed here, for the tests that need to know
+# Whatever this machine is, the tests below are of what wgtraf asks of a Linux, played by a stand-in.
+# What it asks of other systems has a section of its own, which puts another object in OS's place.
+HERE_OS = wt.OS
+wt.OS = wt.Linux()
+wt.DEFAULT_DIR = wt.Linux.conf_dir
+os.environ["WGTRAF_OS"] = "linux"       # and so is every wgtraf the tests start
+# Linux answers on every address of 127/8; elsewhere only 127.0.0.1 is there to ping.
+LOOP_WIDE = sys.platform.startswith("linux")
 wt.shutil.which = lambda name: "/usr/bin/" + name       # qrencode is "installed"
 SAFE = [True]
 wt.trusted_path = lambda path: SAFE[0]                  # and wgtraf itself is somewhere only root can write
@@ -1343,9 +1346,6 @@ pr = wt.Prober(opener=refuse)
 check("ping: not allowed to ping is said once, not fatal", ([], "ping: Operation not permitted"),
       (pr.tick(WHO), pr.error))
 times = wt.ping("127.0.0.1", 2, 0.2) if os.name == "posix" and os.geteuid() == 0 else None
-# Linux answers on every address of 127/8; the BSDs only on those the loopback has been given. The
-# tests that ping stand-in peers at 127.9.0.x need the first.
-wide_loop = sys.platform.startswith("linux") or (times is not None and bool(wt.ping("127.9.0.2", 1, 0.3)))
 if times is not None:
     check("ping: this host answers on its own loopback, for real, in a time that is one", (2, True),
           (len(times), all(t is not None and 0 < t < 0.05 for t in times)))
@@ -3026,8 +3026,8 @@ sysm.route_dev = "wg1"
 check("OpenBSD: forwarding is read from sysctl, and where packets for an address go is said by the tunnel's name",
       (False, True, "wg0"), (wt.OS.forwarding(4), wt.OS.forwarding(6), wt.OS.route_dev("10.61.0.9")))
 check("the message that carries a packet's receive time has its own number on each system", True,
-      wt.SCM_TIMESTAMP == (4 if sys.platform.startswith("openbsd") else 2 if sys.platform.startswith("freebsd")
-                           else wt.SO_TIMESTAMP))
+      wt.SCM_TIMESTAMP == getattr(socket, "SCM_TIMESTAMP", 4 if sys.platform.startswith("openbsd") else
+                                  2 if "bsd" in sys.platform else wt.SO_TIMESTAMP))
 wt.OS, wt.DEFAULT_DIR = linux_os, linux_dir
 sysm.up, sysm.running, sysm.fail, sysm.dump, sysm.routes, sysm.route_dev = linux_state
 sysm.ifconfig, sysm.route_get, sysm.sysctl = "", {}, {}
@@ -3278,7 +3278,10 @@ check("replay: frames under their times", [(100.0, "a\nb"), (101.5, "c")], frame
 # ------------------------------------------------- the display itself (POSIX)
 
 try:
-    import curses    # noqa: F401
+    import curses
+    # What the terminal the display is drawn on can do, as this machine's database has it.
+    curses.setupterm("xterm-256color", os.open(os.devnull, os.O_WRONLY))
+    CAPS = {cap: curses.tigetstr(cap) is not None for cap in ("flash", "rmcup")}
     import pty
     have_screen = os.name == "posix"
 except ImportError:
@@ -3305,7 +3308,7 @@ if have_screen:
         if os.path.exists(shot):
             os.unlink(shot)
         env = {k: v for k, v in os.environ.items() if k not in ("LINES", "COLUMNS")}
-        env.update(TERM="xterm-256color", WGTRAF_DIR=M, TZ="UTC", LC_ALL="C.UTF-8", PYTHONUTF8="1", WGTRAF_OS="linux",
+        env.update(TERM="xterm-256color", WGTRAF_DIR=M, TZ="UTC", LC_ALL="C.UTF-8", PYTHONUTF8="1",
                    XDG_CONFIG_HOME=os.path.join(TMP, "config"))
         if live:
             env.update(WGTRAF_DIR=LIVE, WG_FAKE=FAKE, HOSTS=HOSTS, PATH=BIN + os.pathsep + env.get("PATH", ""))
@@ -3466,7 +3469,11 @@ if have_screen:
     calm = RAW[0]
     check("display: with the bell on, a tunnel going down rings the terminal; off, or with no trouble, it does not",
           (False, True, False), (b"\x07" in quiet, b"\x07" in rang, b"\x07" in calm))
-    check("display: flash is the same without the sound", (True, False), (b"\x1b[?5h" in flashed, b"\x07" in flashed))
+    if CAPS["flash"]:
+        check("display: flash is the same without the sound", (True, False),
+              (b"\x1b[?5h" in flashed, b"\x07" in flashed))
+    else:       # FreeBSD's terminal database gives xterm no flash: curses then rings instead
+        check("display: on a terminal that cannot flash, flash is the bell", True, b"\x07" in flashed)
     s = screen(["--keys", "?"])
     check("display: ? lists the keys", [True] * 3, [x in s for x in ("─ Keys ─", "the traffic page", "Esc back")])
     s = screen(["--keys", "??"])
@@ -3550,13 +3557,15 @@ if have_screen:
     s = screen(["--keys", "g"])
     check("display: g in a replay has nobody to ping", " This is a replay: there is nobody to ping",
           s.rstrip("\n").split("\n")[-1])
-    if wide_loop:
-        s = screen(["--keys", "g", "--snapshot-after", "2.6"], live=True)
-        row = [x for x in s.split("\n") if x.startswith("│wgt9") and " alice " in x]
+    s = screen(["--keys", "g", "--snapshot-after", "2.6"], live=True)
+    row = [x for x in s.split("\n") if x.startswith("│wgt9") and " alice " in x]
+    if LOOP_WIDE:
         check("display, live: g pings the peers that are up (here on the loopback) and shows how long they take",
-              (True, True), ("Ping" in s, bool(row) and (row[0].rstrip("│ ").endswith("ms") or "ping:" in s.split("\n")[0])))
+              (True, True),
+              ("Ping" in s, bool(row) and (row[0].rstrip("│ ").endswith("ms") or "ping:" in s.split("\n")[0])))
     else:
-        print("skip  pinging stand-in peers on the loopback: only 127.0.0.1 answers on this system")
+        check("display, live: g starts the pinging (nothing answers on these loopback addresses here)", True,
+              "Ping" in s)
     s = screen(["--keys", "xy"], live=True)
     check("display, live: x then y suspends the peer: in the file, and out of the running tunnel",
           (True, True, True, False),
@@ -3688,7 +3697,7 @@ WG_FAKE="$HOSTS/$host" WGTRAF_DIR="$HOSTS/$host/wireguard" exec sh -c "$*"
                                     str(int(time.time()) - 5), "1000", "2000", "off"]))
         write(os.path.join(HOSTS, host, "dump"), "\n".join(rows) + "\n")
         write(os.path.join(HOSTS, host, "up"), "wgt9\n")
-    far_env = dict(os.environ, WGTRAF_DIR=LIVE, WG_FAKE=FAKE, HOSTS=HOSTS, TZ="UTC", WGTRAF_OS="linux",
+    far_env = dict(os.environ, WGTRAF_DIR=LIVE, WG_FAKE=FAKE, HOSTS=HOSTS, TZ="UTC",
                    PATH=BIN + os.pathsep + os.environ.get("PATH", ""))
 
     def far_run(*argv):
@@ -3715,7 +3724,9 @@ WG_FAKE="$HOSTS/$host" WGTRAF_DIR="$HOSTS/$host/wireguard" exec sh -c "$*"
     rc, out, err = far_run("status", "--host", "osaka,evil", "--seconds", "0")
     check("hosts: escape sequences in what a host says do not reach the terminal",
           (True, False, False), ("evil: [2J[31mowned" in err, "\x1b" in err + out, "\x07" in err + out))
-    if times is not None and wide_loop:
+    if times is not None and not LOOP_WIDE:
+        print("skip  hosts pinging their peers on the loopback: only 127.0.0.1 answers here")
+    elif times is not None:
         rc, out, err = far_run("status", "--host", "osaka", "--ping", "--seconds", "2.5", "--json")
         pings = [p["ping"] for p in json.loads(out)["tunnels"][0]["peers"]] if rc == 0 else []
         check("hosts: --ping has each host ping its own peers (here on the loopback) and report, in "
@@ -3821,7 +3832,7 @@ if have_screen:
     check("display: a locale this machine does not have is not the end of it", True, " alice " in s)
     s = screen([], live=True, sig=(1.5, signal.SIGTERM))
     check("display, live: ended from outside, it gives the terminal back and exits cleanly",
-          (0, True), (RCODE[0], b"\x1b[?1049l" in RAW[0]))
+          (0, CAPS["rmcup"]), (RCODE[0], b"\x1b[?1049l" in RAW[0]))    # where there is a screen to go back to
     running_now()
     lfile, lfar = os.path.join(LIVE, "wgt9.conf"), os.path.join(TMP, "far.conf")
     os.replace(lfile, lfar)
@@ -3845,10 +3856,12 @@ if have_screen:
         write(os.path.join(TMP, "few.ti"), "wgtraf-few|xterm with four colour pairs,\n\tpairs#4, use=xterm,\n")
         made = subprocess.run(["tic", "-x", "-o", few, os.path.join(TMP, "few.ti")], stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE)
-        s = screen(["--theme", "blue"], env_more={"TERM": "wgtraf-few", "TERMINFO": few})
-        check("display, a terminal with too few colour pairs for a theme: it falls back to the theme without, "
-              "and draws", (0, 0, True, True),
-              (made.returncode, RCODE[0], "│wg0 " in s, "─ Peers by name ─" in s))
+        if made.returncode == 0:
+            s = screen(["--theme", "blue"], env_more={"TERM": "wgtraf-few", "TERMINFO": few})
+            check("display, a terminal with too few colour pairs for a theme: it falls back to the theme "
+                  "without, and draws", (0, True, True), (RCODE[0], "│wg0 " in s, "─ Peers by name ─" in s))
+        else:
+            print("skip  a terminal with too few colour pairs: tic here cannot build on its xterm")
     else:
         print("skip  a terminal with too few colour pairs: no tic here to make one")
     before = set(os.listdir(TMP))
@@ -3862,8 +3875,7 @@ if have_screen:
     check("display: without a terminal it says what to use instead", (1, True),
           (p.returncode, b"needs a terminal" in p.stderr))
     running_now()
-    env = dict(os.environ, WGTRAF_DIR=LIVE, WG_FAKE=FAKE, PATH=BIN + os.pathsep + os.environ.get("PATH", ""), TZ="UTC",
-               WGTRAF_OS="linux")
+    env = dict(os.environ, WGTRAF_DIR=LIVE, WG_FAKE=FAKE, PATH=BIN + os.pathsep + os.environ.get("PATH", ""), TZ="UTC")
     p = subprocess.Popen([sys.executable, TOOL, "watch", "--interval", "0.3"], stdout=subprocess.PIPE,
                          stderr=subprocess.PIPE, env=env, universal_newlines=True)
     time.sleep(1.5)
