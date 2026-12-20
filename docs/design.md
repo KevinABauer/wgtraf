@@ -635,6 +635,20 @@ What FreeBSD 15.1 taught, each by asking it:
   has instead of assuming.
 - **Only 127.0.0.1 answers on the loopback**, not all of 127/8: the tests
   that ping stand-in peers there are for Linux.
+- **Start at boot was proven by a reboot.** A tunnel made with `--boot` was
+  up fifteen seconds after the machine came back, brought up by the
+  package's service from the list wgtraf keeps in rc.conf.
+- **Replies leave from the address the peer called.** With two more
+  addresses on the same interface and a Linux client pointed at each in
+  turn, the packets on the wire (tcpdump) answered from that address, not
+  from the host's first one. A tunnel can be offered on any address the
+  host has; an address the provider routes to the host still has to be put
+  on an interface first.
+- **A Linux client against a FreeBSD server**, both by wgtraf (`peer add
+  -o` there, `import --up` here, `peer set --endpoint` to move it): a
+  handshake at once, 0.4 ms through the tunnel, 25 Mb/s each way for
+  minutes with the quota counting it, `--ping` timing it from the FreeBSD
+  side.
 
 Still to do: rate limits on dummynet and NAT on pf, each measured as on
 Linux; an rc.d script for `watch` and a cron line for `due`; a port.
