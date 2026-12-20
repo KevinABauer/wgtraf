@@ -34,6 +34,17 @@ All notable changes to wgtraf. The format follows
   red on blue, which cannot be read. It is white on red there, and a
   question or an error on the status line is a red bar.
 
+### Documentation
+- **The manual page says what every option does.** It named sixteen of the
+  seventy-five options nowhere (those that shape a peer's configuration,
+  `--name-b` and `--port-b` of `link`, the display's `--sort`, `--filter`,
+  `--dump` and others) and listed many more without a word on them. Every
+  command's options are now described, with new sections on the events,
+  the environment and each exit status, and the notes kept in a tunnel's
+  file are all listed. A test compares the page with the program: an
+  option, a value to choose from, an event, a variable or a note that the
+  page does not name fails it.
+
 ### Tests
 - A terminal with eight colours, one with none, and one with too few
   colour pairs for a theme (made with `tic`) are each drawn for real.

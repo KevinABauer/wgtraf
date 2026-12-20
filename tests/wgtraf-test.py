@@ -9,6 +9,7 @@ no WireGuard needed.
 
     python3 tests/wgtraf-test.py
 """
+import argparse
 import base64
 import collections
 import contextlib
@@ -2685,6 +2686,45 @@ else:
 fresh(BASE)
 sysm.up.discard("wgr1")
 sysm.running, sysm.fail, sysm.dump = {}, None, ""
+
+# ------------------------------------------------- the manual page
+
+MAN = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "docs", "wgtraf.1")
+if os.path.exists(MAN):
+    page = read(MAN).replace("\\-", "-")
+    takes = {}
+
+
+    def options_of(parser, name=""):
+        for act in parser._actions:
+            if isinstance(act, argparse._SubParsersAction):
+                for sub_name, sub_parser in act.choices.items():
+                    options_of(sub_parser, (name + " " + sub_name).strip())
+            elif act.help != argparse.SUPPRESS:
+                for o in act.option_strings:
+                    takes.setdefault(o, name or "wgtraf")
+                for word in (act.choices or ()) if act.option_strings else ():
+                    takes.setdefault("%s %s" % (act.option_strings[-1], word), name)
+
+
+    options_of(wt.build_parser())
+    absent = sorted(o for o in takes if " " not in o and not re.search(r"(?<![\w-])%s(?![\w-])" % re.escape(o), page))
+    unsaid = sorted(o for o in takes if " " in o and not re.search(r"(?<![\w-])%s(?![\w-])" % re.escape(o.split()[1]), page))
+    check("the manual page names every option every command takes, short and long, and every value one is "
+          "chosen from", ([], [], True), (absent, unsaid, len(takes) > 90))
+    check("and every event, every variable of the environment wgtraf reads or sets, every note it keeps in a "
+          "file, and every exit status",
+          ([], [], [], []),
+          ([k for k in wt.EVENT_KINDS if not re.search(r"(?<![\w-])%s(?![\w-])" % re.escape(k), page)],
+           [v for v in ("WGTRAF_DIR", "WGTRAF_DEBUG", "XDG_CONFIG_HOME", "WGTRAF_EVENT", "WGTRAF_TUNNEL",
+                        "WGTRAF_PEER", "WGTRAF_KEY", "WGTRAF_TEXT", "WGTRAF_TIME") if v not in page],
+           [n for n in ("Name", "Endpoint", "ClientDNS", "Suspended", "Resume", "Expires", "Quota", "Over",
+                        "Limit", "Held") if '"# %s ="' % n not in page],
+           [n for n in ("0", "1", "2", "130") if "\n.B %s\n" % n not in page]))
+    check("the manual page is of this version and its day", True,
+          page.startswith('.TH WGTRAF 1 "%s" "wgtraf %s"' % (wt.RELEASED, wt.VERSION)))
+else:
+    print("skip  the manual page: not beside the tests here")
 
 # ------------------------------------------------- names beyond ASCII
 

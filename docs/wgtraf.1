@@ -35,13 +35,15 @@ wgtraf \- WireGuard tunnel manager and live monitor
 .br
 .B wgtraf
 .BR list | check | doctor | usage | stale | due | limits | feed
+.RI [ argument ...]
 .br
 .B wgtraf link
 .I host\-a host\-b
 .B \-\-network
 .I net
 .RI [ option ...]
-.RI [ argument ...]
+.br
+.B wgtraf \-\-version
 .SH DESCRIPTION
 .B wgtraf
 adds, removes and configures WireGuard tunnels and their peers, and shows
@@ -61,7 +63,10 @@ ignore. Changes reach a running tunnel at once, without restarting it.
 With no command,
 .B wgtraf
 opens the display. Every command takes
-.BR \-\-help .
+.BR \-\-help ,
+and the options under
+.B OPTIONS
+below. Options are written out in full: an abbreviation is not accepted.
 Changing anything needs root.
 .SH COMMANDS
 .SS Watching
@@ -69,16 +74,43 @@ Changing anything needs root.
 .B monitor
 The display (the default). See
 .B THE DISPLAY
-below.
+below for its keys and its own options, and
+.B OPTIONS
+for those it shares with
+.BR watch .
 .TP
 .B watch
 The monitor without the display: one line per event on standard output, and
 events passed to syslog or to a command. Made to run as a service.
+.BR \-q ", " \-\-quiet
+prints nothing and only passes events on.
 .TP
-.BR status ", " top
-Tunnels and peers with their state and throughput, or the top users, as text;
+.B status
+Tunnels and peers with their state and throughput, as text.
+.BR \-s ", " \-\-seconds
+.I seconds
+is how long the rates are measured over (default 1; 0 for none),
+.B \-\-sort
+the order of the peers (default
+.BR name ),
 .B \-\-json
-for JSON.
+prints JSON, and
+.B \-\-ping
+also pings the peers that are up.
+.TP
+.B top
+The top users by traffic, as text.
+.BR \-c ", " \-\-count
+.I number
+says how many (default 10),
+.BR \-s ", " \-\-seconds
+.I seconds
+how long the rates are measured over (default 2), and
+.B \-\-sort
+what to rank by (default
+.BR rate ).
+.B \-\-json
+prints JSON.
 .TP
 .B list
 The tunnels configured here: state, whether they start at boot, port,
@@ -87,23 +119,74 @@ address, number of peers.
 .BI usage " \fR[\fPtunnel\fR]\fP"
 What each peer has used this period, against its quota.
 .BI \-\-reset " peer"
-starts one peer's count again.
+starts one peer's count again from nothing, and lets the peer go if it was
+held for its quota.
+.B \-\-json
+prints JSON.
+.PP
+.B status
+and
+.B top
+take
+.BR \-i ", " \-\-interface
+.I tunnel
+to show one tunnel only, and
+.BR \-\-host ,
+.B \-\-rates
+and
+.BR \-\-private .
+The orders for
+.B \-\-sort
+are
+.BR name ,
+.BR rate ,
+.B session
+(traffic since wgtraf started looking),
+.B total
+(traffic since the tunnel came up) and
+.B handshake
+(the latest first).
+.B top
+ranks by any but
+.BR name .
 .SS Tunnels
 .TP
 .BI add " tunnel " \-\-address " addr/prefix"
 A new tunnel with a new key.
-.BR \-\-port ,
+.I addr/prefix
+is this side's address in the tunnel; repeat the option, or use commas, for
+an IPv6 address as well.
+.RS
+.TP
+.BI \-\-port " port"
+The UDP port to listen on. Default: the first free one from 51820.
+.TP
 .B \-\-client
-(no listening port),
+No listening port: this side only calls out.
+.TP
 .BI \-\-endpoint " host"
-(where peers reach this side),
-.BR \-\-client\-dns ,
-.BR \-\-dns ,
-.BR \-\-mtu ,
+The public name or address at which peers reach this side. It goes into the
+configurations
+.B peer add
+makes, and is remembered.
+.TP
+.BI \-\-client\-dns " addr"
+DNS servers to put in those configurations.
+.TP
+.BI \-\-dns " addr"
+DNS servers this side itself uses while the tunnel is up.
+.TP
+.BI \-\-mtu " bytes"
+The tunnel's MTU, where wg\-quick's own choice will not do.
+.TP
 .B \-\-nat
-(let peers out to the Internet through this host),
-.BR \-\-up ,
-.BR \-\-boot .
+Let the peers out to the Internet through this host: forwarding and
+masquerading with nftables, switched on when the tunnel comes up and off when
+it goes down.
+.TP
+.BR \-\-up ", " \-\-boot
+Bring it up now; start it at boot.
+.RE
 .TP
 .BI import " tunnel file"
 Install a configuration you were given as a tunnel. A file with
@@ -115,17 +198,35 @@ or
 lines, which run as root, is refused unless
 .B \-\-allow\-hooks
 is given.
+.B \-\-up
+and
+.B \-\-boot
+as for
+.BR add .
 .TP
 .BI set " tunnel"
-Change address, port, MTU, DNS, endpoint or NAT.
+Change a tunnel:
+.BR \-\-address ,
+.BR \-\-port ,
+.BR \-\-mtu ,
+.BR \-\-dns ,
+.B \-\-endpoint
+and
+.BR \-\-client\-dns ,
+each as for
+.BR add ,
+and
+.BR \-\-nat " " on | off .
+The value
 .B none
-clears a setting.
+clears a setting. A new address, MTU, DNS or NAT takes effect when the
+tunnel is restarted, and wgtraf says so.
 .TP
 .BI remove " tunnel"
 Take it down and set its file aside as
 .IB tunnel .conf.removed\- date\fR.\fP
 .B \-\-purge
-deletes it.
+deletes the file instead, private key included.
 .TP
 .BR up ", " down ", " restart ", " enable ", " disable
 A tunnel now, and at boot (systemd's
@@ -141,78 +242,188 @@ it has used.
 .BI apply " tunnel"
 Bring a running tunnel in line with its file, after editing it by hand.
 .TP
+.BI rekey " tunnel"
+Give the tunnel a new key of its own. Every peer must then be given the new
+public key, which is printed.
+.TP
 .BI link " host\-a host\-b " \-\-network " net"
 Join two machines by a tunnel, made at both ends, each with the other as its
 peer.
 .B local
 is this machine; any other is reached over
 .BR ssh (1)
-and needs wgtraf installed. Each end makes its own key.
-.BR \-\-name ,
-.BR \-\-port ,
-.BR \-\-endpoint\-a ,
-.BR \-\-endpoint\-b ,
-.BR \-\-routes\-a ,
-.B \-\-routes\-b
-(networks behind each end),
-.BR \-\-up ,
-.BR \-\-boot ,
-.B \-\-psk
-(a preshared key as well: the first end makes it and the second is handed it
-over the SSH connection, never on a command line).
+and needs wgtraf installed. Each end makes its own key; no private key leaves
+the machine it was made on.
+.I net
+is the link's own network, for example
+.BR 10.90.0.0/30 :
+the first address goes to
+.IR host\-a ,
+the second to
+.IR host\-b .
+.RS
 .TP
-.BI rekey " tunnel"
-Give the tunnel a new key of its own. Every peer must then be given the new
-public key.
+.BI \-\-name " tunnel\fR,\fP " \-\-name\-b " tunnel"
+What the tunnel is called at both ends (default
+.BR wgl0 ),
+and at
+.I host\-b
+if not the same.
+.TP
+.BI \-\-port " port\fR,\fP " \-\-port\-b " port"
+The UDP port at both ends (default: each end's first free one), and at
+.I host\-b
+if not the same.
+.TP
+.BI \-\-endpoint\-a " host\fR,\fP " \-\-endpoint\-b " host"
+The name or address at which each end is reached by the other. Default: what
+it was called on the command line; needed for
+.BR local .
+.TP
+.BI \-\-routes\-a " net\fR,\fP " \-\-routes\-b " net"
+Networks behind each end, which the other end then routes into the link.
+.TP
+.BI \-\-keepalive " seconds"
+Each end keeps the link open with a packet this often (default 25; 0 for
+none).
+.TP
+.B \-\-psk
+A preshared key as well: the first end makes it and the second is handed it
+over the SSH connection, never on a command line.
+.TP
+.BR \-\-up ", " \-\-boot
+Bring both ends up now; start both at boot.
+.TP
+.BI \-\-ssh " command\fR,\fP " \-\-remote\-wgtraf " command"
+How the other machine is reached, and how wgtraf is run there.
+.RE
 .SS Peers
 .TP
 .BI "peer add" " tunnel name"
 Add a peer. Without
+.B \-\-public\-key
+its key pair is made here and its configuration printed once; the private
+key is kept nowhere.
+.RS
+.TP
 .BI \-\-public\-key " key"
-its key pair is made here and its configuration printed once
-.RB ( \-o
-.I file
-writes it to a file,
-.B \-\-qr
-also shows a QR code); the private key is kept nowhere. Its address is the
-next free one unless
-.B \-\-ip
-says otherwise.
-.BR \-\-allowed\-ips ,
-.BR \-\-endpoint ,
-.BR \-\-keepalive ,
-.BR \-\-psk ,
-.B \-\-psk\-stdin
-(the preshared key the other side made, read from standard input),
-.BI \-\-expires " when\fR,\fP"
-.BI \-\-quota " size\fR[\fP/period\fR],\fP"
-.BI \-\-over " rate\fR|\fPsuspend\fR\fP"
-(what is done over the quota: held to a rate, by default 1M, or suspended),
+The peer's own public key. No configuration is made for it then.
+.TP
+.BI \-\-ip " addr"
+Its address in the tunnel. Default: the next free one.
+.TP
+.BI \-\-allowed\-ips " nets"
+What is routed to it. Default: its address. Networks behind the peer go
+here, and get a route unless another device already has one to that network.
+.TP
+.BI \-\-endpoint " host:port"
+Where this side calls the peer, if it is to call at all.
+.TP
+.BI \-\-keepalive " seconds"
+This side sends the peer a keepalive this often.
+.TP
+.BR \-\-psk ", " \-\-psk\-stdin
+Add a preshared key: a new one, which is printed, or the one the other side
+made, read from standard input so that it is never on a command line.
+.TP
+.BI \-\-expires " when"
+Suspend the peer by itself then.
+.TP
+.BI \-\-quota " size\fR[\fP/period\fR]\fP"
+What it may use, both directions together:
+.BR 50G ,
+.BR 500M/day ,
+.BR 2T/total .
+The period is
+.BR day ,
+.BR week ,
+.B month
+(the default) or
+.BR total .
+There is a warning at 80% and at 95%.
+.TP
+.BI \-\-over " rate\fR|\fPsuspend"
+What is done with a peer over its quota: it is held to a rate (default
+.BR 1M ;
+.B 2M/512k
+for download/upload) until the period ends, or suspended.
+.TP
 .BI \-\-limit " rate\fR[\fP/rate\fR]\fP"
-(bits a second,
-.BR 20M/5M ;
-with a capital B bytes,
-.BR 2MB ).
+Hold the peer to a rate at all times:
+.BR 10M ,
+or
+.B 20M/5M
+for what the peer downloads and uploads. Bits a second; with a capital B,
+bytes:
+.BR 2MB .
+Needs
+.BR tc (8).
+.PP
+These shape the configuration that is made for the peer, and are also taken
+by
+.BR "peer rekey" :
+.TP
+.BI \-\-server\-endpoint " host\fR[\fP:port\fR]\fP"
+The public name or address of this side. Needed once, where
+.B add
+was not given
+.BR \-\-endpoint ;
+it is remembered.
+.TP
+.BI \-\-client\-allowed\-ips " nets"
+What the peer sends through the tunnel. Default: the tunnel's own networks.
+.TP
+.B \-\-full\-tunnel
+The peer sends everything through the tunnel.
+.TP
+.BI \-\-client\-dns " addr"
+DNS servers for the peer.
+.TP
+.BI \-\-client\-keepalive " seconds"
+The keepalive in the peer's configuration (default 25; 0 for none).
+.TP
+.BR \-o ", " \-\-out " \fIfile\fP"
+Write the configuration to a file, which must not exist, instead of printing
+it.
+.TP
+.B \-\-qr
+Also show it as a QR code. Needs
+.BR qrencode (1).
+.RE
 .TP
 .BI "peer set" " tunnel peer"
-Change a peer:
-.BR \-\-name ,
+Change a peer.
+.BI \-\-name " name"
+renames it;
 .BR \-\-allowed\-ips ,
 .BR \-\-endpoint ,
 .BR \-\-keepalive ,
-.BR \-\-new\-psk ,
-.BR \-\-no\-psk ,
 .BR \-\-expires ,
 .BR \-\-quota ,
-.BR \-\-over ,
-.BR \-\-limit .
+.B \-\-over
+and
+.B \-\-limit
+are as for
+.BR "peer add" ,
+and the value
+.B none
+clears one.
+.B \-\-new\-psk
+gives it a new preshared key and prints it;
+.B \-\-no\-psk
+takes its preshared key away.
 .TP
 .BI "peer rekey" " tunnel peer"
 Give a peer a new key pair and print its new configuration. The old key stops
-working at once.
+working at once. What the peer has used stays counted.
 .TP
-.BI "peer remove" " tunnel peer\fR,\fP " "peer list" " tunnel"
-Remove a peer; list the peers in a tunnel's file.
+.BI "peer remove" " tunnel peer"
+Remove a peer.
+.TP
+.BI "peer list" " tunnel"
+The peers in a tunnel's file, with what is set for each.
+.B \-\-json
+prints JSON.
 .PP
 A peer is named by its name, its public key, or the start of its public key.
 .SS Suspending, and things that happen later
@@ -230,17 +441,22 @@ Bring it back.
 Do what has come due: suspend the peers whose expiry date has passed, end the
 timed suspensions that are over, count usage and hold the peers that are over
 their quota.
-.B \-\-list
-shows the schedule. Run it from a timer; a running
+.BR \-l ", " \-\-list
+shows the schedule and does nothing;
+.BR \-q ", " \-\-quiet
+says nothing when nothing was due. Run it from a timer; a running
 .B watch
 or display does the same.
 .TP
 .BI stale " \fR[\fPtunnel\fR]\fP"
 The peers that have not connected for
 .B \-\-days
+.I days
 (default 90), or never.
 .B \-\-suspend
-suspends them.
+suspends them;
+.B \-\-json
+prints JSON.
 .PP
 .I when
 is
@@ -256,7 +472,10 @@ from now, or a date in local time
 .TP
 .BI check " \fR[\fPtunnel\fR]\fP"
 Problems in the files: shared ports and addresses, bad keys, loose
-permissions.
+permissions, forwarding switched off, lines it does not understand,
+.BR SaveConfig ,
+a file that is a symbolic link.
+Exit status 1 if it found an error.
 .TP
 .BI doctor " tunnel \fR[\fPpeer\fR]\fP"
 Why a tunnel, or one peer, is not working, and what to change. Exit status 1
@@ -265,13 +484,22 @@ if it found something to fix.
 .BI limits " tunnel"
 Put the tunnel's rate limits in place again;
 .B \-\-show
-prints the kernel's counters.
+prints the kernel's filters and their counters instead. wgtraf does this by
+itself; the tunnel's
+.B PostUp
+line calls it.
 .TP
 .B feed
 A sample a line as JSON, with the keys taken out: what
 .B \-\-host
 runs on each machine.
+.BI \-\-interval " seconds"
+between samples (default 1),
+.BI \-\-count " number"
+to stop after so many, and
+.BR \-\-ping .
 .SH OPTIONS
+Taken by every command:
 .TP
 .BI \-\-dir " dir"
 Where the tunnel files are. Default
@@ -282,10 +510,29 @@ or
 .BR \-n ", " \-\-dry\-run
 Show the commands and the change to the file (keys hidden), and do nothing.
 .TP
-.BI \-\-host " hosts"
-For
-.BR monitor ,
+.BR \-h ", " \-\-help
+What the command takes.
+.PP
+.B \-\-version
+by itself prints the version and its date.
+.PP
+Taken by
+.B monitor
+and
 .BR watch ,
+and where it says so by
+.B status
+and
+.BR top :
+.TP
+.BR \-i ", " \-\-interface " \fItunnel\fP"
+Only this tunnel.
+.TP
+.BI \-\-interval " seconds"
+The time between samples (default 1, at least 0.2).
+.TP
+.BI \-\-host " hosts"
+Also for
 .B status
 and
 .BR top :
@@ -295,39 +542,50 @@ as
 .IR host : tunnel .
 A comma list;
 .B local
-in it is this machine. Each needs wgtraf installed.
+in it is this machine. Each needs wgtraf installed. A host that stops
+answering is marked
+.B no news
+and tried again.
 .BI \-\-ssh " command"
 and
 .BI \-\-remote\-wgtraf " command"
-say how they are reached and how wgtraf is run there.
+say how they are reached and how wgtraf is run there. The default SSH command
+is
+.BR "ssh \-o BatchMode=yes \-o ConnectTimeout=10 \-o ServerAliveInterval=15 \-o ServerAliveCountMax=3" .
 .TP
 .B \-\-ping
-Ping the peers that are up, through the tunnel, and report the round trip
-and the share lost.
-.TP
-.BI \-\-on\-event " command\fR,\fP " \-\-syslog ", " \-\-notify " events"
-Pass events on: to a command run once per event without a shell, with the
-details in
-.BR WGTRAF_EVENT ,
-.BR WGTRAF_TUNNEL ,
-.BR WGTRAF_PEER ,
-.BR WGTRAF_KEY ,
-.B WGTRAF_TEXT
+Also for
+.BR status :
+ping the peers that are up, through the tunnel, and report the round trip
+and the share lost. Adds the events
+.B loss
 and
-.BR WGTRAF_TIME ;
-and to syslog.
+.BR reply .
 .TP
-.BI \-\-metrics\-file " path\fR,\fP " \-\-metrics\-listen " \fR[\fPaddr\fR:]\fPport"
-For
-.B monitor
+.BI \-\-on\-event " command"
+Run
+.I command
+once per event, without a shell, with the details in its environment (see
+.BR ENVIRONMENT ).
+At most four run at once; one that takes over 30 seconds is stopped.
+.TP
+.B \-\-syslog
+Log events to syslog, trouble as warnings.
+.TP
+.BI \-\-notify " events"
+Which events go to
+.B \-\-on\-event
 and
-.BR watch :
-keep Prometheus metrics in a file, replaced in one step, and serve them over
-HTTP at
-.BR /metrics ,
-on this machine only unless an address is given.
-.BI \-\-metrics\-interval " seconds"
-says how often (default 10).
+.BR \-\-syslog :
+a comma list of the names under
+.BR EVENTS ,
+or
+.BR all .
+Default: all but
+.B rekey
+and
+.BR idle ,
+which are routine.
 .TP
 .BI \-\-alert\-rate " rate\fR[\fP:seconds\fR]\fP"
 Add a
@@ -342,7 +600,21 @@ or bytes with a capital B:
 .BR 5MB )
 for
 .I seconds
-(default 10).
+(default 10), and
+.B rate\-ok
+when it ends.
+.TP
+.BI \-\-metrics\-file " path"
+Keep Prometheus metrics in a file, replaced in one step: for the node
+exporter's textfile collector.
+.TP
+.BI \-\-metrics\-listen " \fR[\fPaddr\fR:]\fPport"
+Serve them over HTTP at
+.BR /metrics ,
+on this machine only unless an address is given.
+.TP
+.BI \-\-metrics\-interval " seconds"
+How often they are brought up to date (default 10).
 .TP
 .BI \-\-replay " file"
 Show recorded
@@ -351,6 +623,51 @@ output (each dump under a line
 .BR "@ UNIX\-TIME" )
 instead of the running tunnels. Changes nothing and needs no root.
 .SH THE DISPLAY
+The display takes, besides the options above:
+.TP
+.BR \-\-page " " monitor | traffic
+The page to start on.
+.TP
+.BI \-\-sort " order"
+The order of the peers and of the top users:
+.BR name ,
+.BR rate ,
+.BR session ,
+.B total
+or
+.BR handshake .
+.TP
+.BR \-f ", " \-\-filter " \fItext\fP"
+Start with the peers filtered, as with
+.BR / .
+.TP
+.BI \-\-save\-dir " dir"
+Where
+.B F2
+saves the screen, as
+.IR wgtraf\-PAGE\-DATE\-TIME.txt .
+Default: the current directory.
+.TP
+.BR \-d ", " \-\-dump
+No display: print one line per event, as
+.B watch
+does.
+.TP
+.BI \-\-theme " name\fR,\fP " \-\-rates " \fRbits|bytes,\fP " \-\-private ", " \-\-bell " \fRoff|bell|flash\fP"
+Set an option of the display (see
+.B o
+below) for this run, without changing what is remembered.
+.B \-\-rates
+and
+.B \-\-private
+also work with
+.B status
+and
+.BR top .
+.PP
+It needs a terminal; over SSH, use
+.BR "ssh \-t" .
+Its keys:
 .TP
 .BR ? ", " h
 All the keys.
@@ -368,7 +685,11 @@ Suspend or resume the selected peer, or tunnel;
 the selected peer's whole tunnel.
 .TP
 .BR a ", " e ", " D
-Add a peer, change the selected one, remove it.
+Add a peer, change the selected one, remove it. A new peer's configuration
+stays on the screen until
+.B Esc
+or
+.BR q .
 .TP
 .BR u ", " R ", " U
 Take the selected tunnel down or bring it up; restart it; undo the last
@@ -390,19 +711,10 @@ hidden, for a screenshot or a shared screen), and a bell or a flash when a
 tunnel goes down, a peer stops answering or one goes over its quota.
 What is chosen is remembered in
 .IR ~/.config/wgtraf/options.json .
-.BI \-\-theme " name\fR,\fP"
-.BR \-\-rates " " bits | bytes ,
-.B \-\-private
-and
-.BR \-\-bell " " off | bell | flash
-set them for one run;
-.B \-\-rates
-and
-.B \-\-private
-also work with
-.B status
-and
-.BR top .
+On a terminal with eight colours a theme uses those; on one with none, or
+with too few colour pairs,
+.B mono
+is used whatever was chosen.
 .TP
 .BR F2 ", " w
 Save the screen to a text file in
@@ -411,57 +723,191 @@ Save the screen to a text file in
 .B q
 Quit.
 .PP
-Every change asks first.
+Every change asks first, and only a key pressed after the question has
+appeared answers it.
+.PP
+A peer's state is
+.B up
+(a handshake in the last three minutes),
+.B idle
+(an older one, and nothing here keeps the tunnel busy),
+.B down
+(an older one although this side sends it keepalives),
+.B never
+(none yet),
+.B susp
+(suspended) or
+.B off
+(its tunnel is down).
+.SH EVENTS
+What the display lists,
+.B watch
+prints, and
+.B \-\-notify
+chooses among:
+.TP
+.BR tun\-up ", " tun\-dn
+A tunnel came up; went down, or its host is no longer heard from.
+.TP
+.BR up ", " down ", " idle
+A peer's handshake arrived; a peer went
+.B down
+or
+.B idle
+(see the states above).
+.TP
+.BR rekey ", " roam
+A new handshake from a peer that was up, which happens every few minutes
+while there is traffic; a peer's endpoint changed.
+.TP
+.BR added ", " removed ", " susp ", " resume
+A peer was added to the running tunnel, removed from it, suspended, resumed.
+.TP
+.BR rate ", " rate\-ok
+A peer stayed at or above the rate given with
+.BR \-\-alert\-rate ;
+it is back under it.
+.TP
+.BR loss ", " reply
+With
+.BR \-\-ping :
+a peer stopped answering although its handshake is recent; it answers again.
+.TP
+.B quota
+A peer has used 80% or 95% of its quota, or is over it.
+.TP
+.B more
+More happened at once than is worth listing: the rest were counted.
+.SH ENVIRONMENT
+.TP
+.B WGTRAF_DIR
+Where the tunnel files are, where
+.B \-\-dir
+is not given.
+.TP
+.B WGTRAF_DEBUG
+If set, a fault inside wgtraf shows where it happened (a Python traceback)
+instead of one line.
+.TP
+.B XDG_CONFIG_HOME
+Where the display's options are remembered, in
+.IR wgtraf/options.json .
+Default
+.IR ~/.config .
+.TP
+.B TERM
+The terminal, which decides what a theme can use.
+.PP
+A command run by
+.B \-\-on\-event
+finds in its environment:
+.TP
+.B WGTRAF_EVENT
+The event's name, as under
+.BR EVENTS .
+.TP
+.BR WGTRAF_TUNNEL ", " WGTRAF_PEER ", " WGTRAF_KEY
+The tunnel; the peer's name and public key, empty for an event of the tunnel
+itself.
+.TP
+.BR WGTRAF_TEXT ", " WGTRAF_TIME
+What happened, in words; when, in seconds since 1970.
 .SH FILES
 .TP
 .IB /etc/wireguard/ tunnel .conf
 The tunnel, as
 .BR wg\-quick (8)
-reads it.
-.B "# Name ="
-in a
+reads it. wgtraf's own notes are comments. In the
+.B [Interface]
+section,
+.B "# Endpoint ="
+is the address peers reach this side at and
+.B "# ClientDNS ="
+the DNS servers for the configurations it makes;
+.B "# Suspended ="
+marks a tunnel that was suspended. In a
 .B [Peer]
-section names the peer;
+section,
+.B "# Name ="
+names the peer;
 .BR "# Expires =" ,
 .BR "# Quota =" ,
-.B "# Limit ="
+.B "# Over ="
 and
+.B "# Limit ="
+hold what the commands above set;
 .B "# Resume ="
-hold what the commands above set; a suspended peer is its block with
+is when a timed suspension ends, and
+.B "# Held ="
+says that the peer is being held for its quota. A suspended peer is its
+block with
 .B #suspended#
-before every line.
+before every line. Lines and comments wgtraf does not know are left as they
+are.
+.IP
 A file that is a symbolic link is not written through: the first change puts
 a file in the link's place, and what the link points to stays as it was.
 Every command warns of such a file as it starts, the display on its status
 line, and the change that replaces the link says that it did.
 .TP
 .IB tunnel .conf.bak
-The file as it was before the last change.
+The file as it was before the last change, byte for byte: what
+.B undo
+puts back. Not kept after a change that retired a key.
+.TP
+.IB tunnel .conf.removed\- date
+A tunnel's file set aside by
+.BR remove .
 .TP
 .I /etc/wireguard/.wgtraf\-usage.json
 What each peer has used, and when it last connected.
 .TP
 .I /etc/wireguard/.wgtraf.lock
-Held while a file is changed.
+Held while a file is changed, so that two commands, the display and the
+timer do not change one at the same time.
+.TP
+.I ~/.config/wgtraf/options.json
+The display's options. It belongs to whoever owns the directory, also when
+the display was run with
+.BR sudo (8).
 .SH EXIT STATUS
-0 on success, 1 on an error or when
+.TP
+.B 0
+Success.
+.TP
+.B 1
+An error, which is said in one line on standard error; or
 .B check
-or
+found an error, or
 .B doctor
-found something to fix, 2 for a command line that was not understood.
+something to fix.
+.TP
+.B 2
+A command line that was not understood, or a fault inside wgtraf (see
+.B WGTRAF_DEBUG
+above).
+.TP
+.B 130
+Interrupted from the keyboard.
 .SH EXAMPLES
 .nf
 wgtraf add wg0 \-\-address 10.8.0.1/24 \-\-endpoint vpn.example.com \-\-nat \-\-up \-\-boot
 wgtraf peer add wg0 alice\-laptop \-\-quota 50G \-\-limit 20M/5M
+wgtraf peer add wg0 bob\-phone \-\-full\-tunnel \-\-qr
+wgtraf peer rekey wg0 alice\-laptop \-o alice.conf
 wgtraf suspend wg0 alice\-laptop \-\-for 2h
 wgtraf doctor wg0 alice\-laptop
+wgtraf link root@osaka root@toronto \-\-network 10.90.0.0/30 \-\-psk \-\-up
 wgtraf \-\-host osaka,toronto \-\-page traffic
-wgtraf watch \-\-syslog \-\-alert\-rate 50M:30
+wgtraf watch \-\-quiet \-\-syslog \-\-alert\-rate 50M:30
+wgtraf top \-\-sort total \-\-count 5 \-\-json
 .fi
 .SH SEE ALSO
 .BR wg (8),
 .BR wg\-quick (8),
 .BR tc (8),
-.BR ssh (1)
+.BR nft (8),
+.BR ssh (1),
+.BR qrencode (1)
 .SH AUTHOR
 Kevin Bauer <kevin@bauer.jp>
