@@ -19,6 +19,13 @@ All notable changes to wgtraf. The format follows
   kernel with a real client in a jail.
 
 ### Fixed
+- **The display ends when its terminal has gone.** Where that is told by
+  a signal it always did. FreeBSD only lets the reading of keys come back
+  empty, and the display took that for nobody typing: closing its window,
+  or the tmux session it was in, left it running unseen, and suspending
+  peers over their quota as a running display does. Found on a FreeBSD
+  box, with thirty-nine of them left behind by one afternoon's
+  screenshots.
 - On Linux too, `up` and `down` no longer wait on wg-quick's output
   through a pipe: a `PostUp` line that left a process running would have
   made wgtraf wait for it for ever, as FreeBSD's own wg-quick did.

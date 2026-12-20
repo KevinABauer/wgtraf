@@ -4727,6 +4727,15 @@ def read_key(scr):
     return (ord(got), None) if got.isascii() else (WIDE, got)
 
 
+def terminal_gone():
+    """Whether there is no terminal to read from any more: input that is ready, when a moment ago
+    curses found nothing to read in it, is its end (or an error), not a key."""
+    try:
+        return bool(select.select([sys.stdin.fileno()], [], [], 0)[0])
+    except (OSError, ValueError):
+        return True
+
+
 def read_escape(scr):
     """After an ESC: 'F2' for the sequences terminals send for it, 'esc' for the key alone."""
     seq = ""
@@ -4811,9 +4820,14 @@ def run_ui(scr, args, mon, cache, frames, notifier=None, sources=None):
         ch, wide = read_key(scr)
         if ch == -1:
             # Nothing typed in a tenth of a second is the usual. Nothing, at once, again and again, is
-            # a terminal that has gone away: then this must not spin.
+            # a terminal that has gone away: its window closed, the session it was in ended. Linux
+            # says so with a signal as well; FreeBSD only lets the reading come back empty. A display
+            # nobody can see is ended, not kept: it would go on doing what is due, unseen, for ever.
             idle = idle + 1 if time.monotonic() - tick < 0.02 else 0
             if idle > 50:
+                if terminal_gone():
+                    args.gone = True
+                    return
                 time.sleep(0.1)
             continue
         idle = 0
@@ -4947,9 +4961,18 @@ def cmd_monitor(a):
     except Stop:
         pass
     except curses.error as e:
-        raise Fail("the display could not use this terminal (TERM=%s): %s"
-                   % (os.environ.get("TERM", "unset"), e))
+        if not getattr(a, "gone", False):       # giving back a terminal that is no longer there may fail
+            raise Fail("the display could not use this terminal (TERM=%s): %s"
+                       % (os.environ.get("TERM", "unset"), e))
     finally:
+        if getattr(a, "gone", False):
+            # Nothing can be written to it either: what is still held for it must not turn a clean
+            # end into an error as the program leaves.
+            for stream in (sys.stdout, sys.stderr):
+                try:
+                    os.dup2(os.open(os.devnull, os.O_WRONLY), stream.fileno())
+                except (OSError, ValueError):
+                    pass
         if mon.metrics:
             mon.metrics.close()
         if notifier:
