@@ -50,9 +50,9 @@ with podman and about 2 GB free for images; they are not kept.
 
 ## Status
 
-Last release: v0.13.1 (tag, tarball, single file and checksums on GitHub).
-The files here are at 0.18.0, which is ready to be tagged: `SUBMIT.md` has
-the steps for the signed tag, the release and COPR. The repository is
+Last release: v0.18.0, the first with a signed tag (tag, tarball, single
+file, checksums and their signatures on GitHub). `SUBMIT.md` has the steps
+for the signed tag, the release and COPR. The repository is
 private, so the spec and the PKGBUILD cannot fetch the tarball by themselves
 yet: `test-build.sh` is given it directly, and COPR is given a source
 package.
