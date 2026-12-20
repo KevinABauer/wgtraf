@@ -286,7 +286,9 @@ PY
   if ip link add wgtdum type dummy 2>/dev/null; then
     ip addr add 10.96.5.1/24 dev wgtdum && ip link set wgtdum up
     check "a peer for a network that already has a route by another device: said, and the route left where it is" sh -c "'$W' peer add wgt8 lan --public-key \"\$(wg genkey | wg pubkey)\" --allowed-ips 10.96.5.0/24 | grep -q '10.96.5.0/24 already has a route by wgtdum' && ip route show exact 10.96.5.0/24 | grep -q 'dev wgtdum' && ! ip route show exact 10.96.5.0/24 | grep -q 'dev wgt8'"
+    check "check warns that the tunnel will not start while that route is there" sh -c "'$W' check wgt8 | grep -q '10.96.5.0/24, an AllowedIP of lan, already has a route by wgtdum'"
     ip link del wgtdum 2>/dev/null
+    check "and no longer, once the route is gone" sh -c "! '$W' check wgt8 | grep -q 'already has a route'"
   fi
   # A file that is a symbolic link: said as a command opens, and said again by the change that
   # puts a file in the link's place.

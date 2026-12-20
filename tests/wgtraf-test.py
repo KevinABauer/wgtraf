@@ -2636,6 +2636,26 @@ check("a route another device already has is left to it, and said; one at anothe
       (rc, any("192.168.60.0/24" in c for c in calls), "ip -4 route replace 192.168.61.0/24 dev wgr1" in calls,
        "ip -4 route replace 192.168.62.0/24 dev wgr1" in calls,
        "192.168.60.0/24 already has a route by eth0" in out and "192.168.61" not in out))
+fresh(BASE + rpeer(1, "a", "10.50.0.2/32,192.168.60.0/24") + rpeer(2, "b", "10.50.0.3/32,192.168.61.0/24"))
+sysm.routes = {"192.168.60.0/24": "192.168.60.0/24 dev eth0 proto kernel scope link src 192.168.60.5 \n",
+               "192.168.61.0/24": "192.168.61.0/24 dev eth0 proto dhcp scope link src 192.168.61.5 metric 100 \n"}
+rc, out, err = rwg("check")
+rc2, out2, err2 = rwg("doctor", "wgr1")
+check("check: a peer's network that another device already has a route to is a warning that says the tunnel "
+      "will not start; one at another metric is not; doctor says the same",
+      (0, True, True, False, True),
+      (rc, "wgr1: warning: 192.168.60.0/24, an AllowedIP of a, already has a route by eth0" in out,
+       "wg-quick will not bring wgr1 up" in out, "192.168.61.0/24" in out,
+       "file: 192.168.60.0/24, an AllowedIP of a, already has a route by eth0" in out2))
+fresh(BASE + "Table = off\n" + rpeer(1, "a", "10.50.0.2/32,192.168.60.0/24"))
+sysm.routes = {"192.168.60.0/24": "192.168.60.0/24 dev eth0 proto kernel scope link src 192.168.60.5 \n"}
+rc, out, err = rwg("check")
+fresh(BASE + rpeer(1, "a", "10.50.0.2/32,192.168.60.0/24"))
+sysm.routes = {"192.168.60.0/24": "192.168.60.0/24 dev eth0 proto kernel scope link src 192.168.60.5 \n"}
+rwg("suspend", "wgr1", "a")
+rc2, out2, err2 = rwg("check")
+check("check: where wg-quick adds no routes (Table = off), or the peer is suspended, there is nothing to warn of",
+      (False, False), ("already has a route" in out, "already has a route" in out2))
 sysm.routes = {"fd00:60::/64": "fd00:60::/64 dev eth0 proto kernel metric 256 pref medium\n",
                "fd00:61::/64": "fd00:61::/64 dev eth0 metric 1024 pref medium\n"}
 check("the same for IPv6, where a route with no metric given has 1024", (None, "eth0"),

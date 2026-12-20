@@ -1,4 +1,4 @@
-.TH WGTRAF 1 "2026-12-20" "wgtraf 0.17.3" "User Commands"
+.TH WGTRAF 1 "2026-12-20" "wgtraf 0.17.4" "User Commands"
 .SH NAME
 wgtraf \- WireGuard tunnel manager and live monitor
 .SH SYNOPSIS
@@ -474,7 +474,8 @@ from now, or a date in local time
 Problems in the files: shared ports and addresses, bad keys, loose
 permissions, forwarding switched off, lines it does not understand,
 .BR SaveConfig ,
-a file that is a symbolic link.
+a file that is a symbolic link, and a peer's network that another device
+already has a route to: wg\-quick would not bring the tunnel up.
 Exit status 1 if it found an error.
 .TP
 .BI doctor " tunnel \fR[\fPpeer\fR]\fP"

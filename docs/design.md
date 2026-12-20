@@ -546,6 +546,10 @@ looser would hand one person's count to another after a remove and an add.
   whole command was the other choice; but `apply()` runs after the file is
   saved, from a dozen commands and the timer, and a note is what each of
   them can deliver.
+  What `apply()` cannot do, `check` and `doctor` do since 0.17.4: the
+  file is looked at for such a route before a restart finds it, because
+  `wg-quick up` uses `ip route add`, fails on it, and takes the tunnel down
+  again. Both facts were taken from the kernel, not from reading wg-quick.
 - **Root writing into a directory that is not root's** is the one place
   wgtraf does that (`sudo` that keeps HOME, and the options file). The file
   is given to the directory's owner with `fchown` on the descriptor of the

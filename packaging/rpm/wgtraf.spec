@@ -1,5 +1,5 @@
 Name:           wgtraf
-Version:        0.17.3
+Version:        0.17.4
 Release:        1%{?dist}
 Summary:        WireGuard tunnel manager and live monitor in the style of iptraf-ng
 
@@ -57,5 +57,5 @@ sed -i '1s|^#!.*|#!/usr/bin/python3|' %{buildroot}%{_bindir}/wgtraf
 %{_unitdir}/wgtraf-watch.service
 
 %changelog
-* Sun Dec 20 2026 Kevin Bauer <kevin@bauer.jp> - 0.17.3-1
+* Sun Dec 20 2026 Kevin Bauer <kevin@bauer.jp> - 0.17.4-1
 - Initial package

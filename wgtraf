@@ -76,7 +76,7 @@ try:
 except ImportError:          # not a Unix: no locking, and no tunnels to manage either
     fcntl = None
 
-VERSION = "0.17.3"
+VERSION = "0.17.4"
 RELEASED = "2026-12-20"
 
 DEFAULT_DIR = "/etc/wireguard"
@@ -1526,8 +1526,9 @@ def apply(d, iface, conf, old=None):
         if other:
             # 'ip route replace' would take the route away from whoever has it: a network this
             # machine is itself on, say. That is not this command's to do.
-            emit("note: %s already has a route by %s, which is left as it is: nothing for %s goes through %s. "
-                 "Take that route away, or the network out of the peer's AllowedIPs" % (n, other, n, iface))
+            emit("note: %s already has a route by %s, which is left as it is: nothing for %s goes through %s, "
+                 "and wg-quick will not bring %s up again while both are there. Take that route away, or the "
+                 "network out of the peer's AllowedIPs" % (n, other, n, iface, iface))
             continue
         run(["ip", "-%d" % n.version, "route", "replace", str(n), "dev", iface] + table, mutate=True, check=False)
     for n in sorted(was - new, key=str):
@@ -5887,6 +5888,19 @@ def check_conf(d, name, conf, ports):
                 check_host(ep, need_port=True)
             except Fail:
                 out.append(("error", "peer %s: Endpoint %s is not HOST:PORT" % (who, ep)))
+    # A network of a peer's that this machine already has a route to, by another device and at the
+    # metric the tunnel's would have. 'wg-quick up' adds its routes with 'ip route add', which then
+    # fails ("RTNETLINK answers: File exists"), and wg-quick takes the tunnel down again: it cannot
+    # start at all. Seen on the kernel; a route at another metric is beside the tunnel's, not in its way.
+    table = ["table", route_table(conf)] if route_table(conf) else []
+    for n in sorted(routes(conf), key=str):
+        other = route_owner(n, name, table)
+        if other:
+            out.append(("warning", "%s, an AllowedIP of %s, already has a route by %s. wg-quick will not bring "
+                                   "%s up while that route is there (its 'ip route add' fails, and the tunnel is "
+                                   "taken down again), and a tunnel that is up sends nothing for that network. "
+                                   "Take the route away, or the network out of the AllowedIPs"
+                        % (n, nets.get(str(n), "a peer"), other, name)))
     if len([p for p in conf.peers if not p.suspended]) > 1 and it.get("ListenPort"):
         for proc, fam in (("/proc/sys/net/ipv4/ip_forward", 4), ("/proc/sys/net/ipv6/conf/all/forwarding", 6)):
             if not any(i.version == fam for i in iface_networks(conf)):

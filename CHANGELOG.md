@@ -6,6 +6,19 @@ All notable changes to wgtraf. The format follows
 
 ## [Unreleased]
 
+## [0.17.4] - 2026-12-20
+
+### Added
+- **`check` and `doctor` warn of a route that is in a tunnel's way.** Where
+  a peer's AllowedIPs name a network that another device already has a
+  route to, at the metric the tunnel's route would have, `wg-quick up`
+  fails ("RTNETLINK answers: File exists") and takes the tunnel down
+  again: it cannot start, at the next restart or the next boot. Confirmed
+  on the kernel, as was that a route at another metric is no hindrance.
+  0.17.3 left such a route alone when a change was applied; the file is
+  now also looked at before a restart finds out. The note printed when a
+  change meets such a route says the same.
+
 ## [0.17.3] - 2026-12-20
 
 ### Fixed

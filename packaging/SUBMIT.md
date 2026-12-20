@@ -4,7 +4,7 @@ For the maintainer. What is needed to get from the tree to a signed release
 and a first build in COPR. Every step here needs the maintainer's own key or
 account; nothing in the repository does them by itself.
 
-The version below is 0.17.3; put the one being released in its place.
+The version below is 0.17.4; put the one being released in its place.
 
 ## 1. Before the tag
 
@@ -19,8 +19,8 @@ The version below is 0.17.3; put the one being released in its place.
   ```
 - The packages, from a tarball of the commit that will be tagged:
   ```sh
-  git archive --format=tar.gz --prefix=wgtraf-0.17.3/ -o /tmp/wgtraf-0.17.3.tar.gz HEAD
-  packaging/test-build.sh /tmp/wgtraf-0.17.3.tar.gz fedora el9 el10 debian arch
+  git archive --format=tar.gz --prefix=wgtraf-0.17.4/ -o /tmp/wgtraf-0.17.4.tar.gz HEAD
+  packaging/test-build.sh /tmp/wgtraf-0.17.4.tar.gz fedora el9 el10 debian arch
   ```
   `el9` and `el10` build the same spec on AlmaLinux, which is what COPR's
   `epel-9` and `epel-10` chroots will do.
@@ -36,15 +36,15 @@ packaging/release.sh sign       # the same, then the signed tag, dist/ and its s
 ```
 
 `sign` asks for the key's passphrase on the terminal (over SSH: `ssh -t`),
-makes and verifies the tag `v0.17.3`, and leaves in `dist/` the tarball, the
+makes and verifies the tag `v0.17.4`, and leaves in `dist/` the tarball, the
 single file, `SHA256SUMS`, a detached signature of the tarball and of the
 checksums, and `notes.md`, this version's section of the CHANGELOG. It ends
 by printing the commands that publish, which it does not run:
 
 ```sh
-git push origin v0.17.3
-gh release create v0.17.3 dist/wgtraf-0.17.3.tar.gz dist/wgtraf-0.17.3.tar.gz.asc \
-    dist/wgtraf dist/SHA256SUMS dist/SHA256SUMS.asc --title "wgtraf 0.17.3" --notes-file dist/notes.md
+git push origin v0.17.4
+gh release create v0.17.4 dist/wgtraf-0.17.4.tar.gz dist/wgtraf-0.17.4.tar.gz.asc \
+    dist/wgtraf dist/SHA256SUMS dist/SHA256SUMS.asc --title "wgtraf 0.17.4" --notes-file dist/notes.md
 ```
 
 The key is the one git would use (`git config user.signingkey`), or
@@ -74,9 +74,9 @@ git remote add signbox ssh://root@SIGNBOX/root/wgtraf.git
 # each release
 git push signbox master
 ssh -t root@SIGNBOX 'cd ~/wgtraf-release && git pull -q && packaging/release.sh sign'
-git fetch signbox tag v0.17.3
+git fetch signbox tag v0.17.4
 scp -r root@SIGNBOX:wgtraf-release/dist .
-git push origin v0.17.3         # and gh release create, as above
+git push origin v0.17.4         # and gh release create, as above
 ```
 
 For GitHub to show the tag as verified, the public key must be among the
@@ -118,7 +118,7 @@ For each release, one of the two:
   installed:
   ```sh
   rpmbuild -bs packaging/rpm/wgtraf.spec --define "_sourcedir $PWD/dist" --define "_srcrpmdir $PWD/dist"
-  copr-cli build wgtraf dist/wgtraf-0.17.3-1.*.src.rpm
+  copr-cli build wgtraf dist/wgtraf-0.17.4-1.*.src.rpm
   ```
   Whatever is built in COPR is public, the source package included, and the
   package's `URL` then points at a repository visitors cannot open.
