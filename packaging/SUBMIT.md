@@ -27,19 +27,61 @@ The version below is 0.17.3; put the one being released in its place.
 
 ## 2. The signed tag and the release
 
+`packaging/release.sh` does the part that needs the key, and nothing that
+leaves the machine:
+
 ```sh
-git tag -s v0.17.3 -m "wgtraf 0.17.3"
-git tag -v v0.17.3
-git push origin v0.17.3
-make dist                       # dist/wgtraf-0.17.3.tar.gz, dist/wgtraf, dist/SHA256SUMS
-make notes > dist/notes.md      # this version's section of the CHANGELOG
-gpg --armor --detach-sign dist/wgtraf-0.17.3.tar.gz
-gh release create v0.17.3 dist/wgtraf-0.17.3.tar.gz dist/wgtraf-0.17.3.tar.gz.asc \
-    dist/wgtraf dist/SHA256SUMS --title "wgtraf 0.17.3" --notes-file dist/notes.md
+packaging/release.sh check      # the versions agree, the tree is clean, the tests pass, which key
+packaging/release.sh sign       # the same, then the signed tag, dist/ and its signatures
 ```
+
+`sign` asks for the key's passphrase on the terminal (over SSH: `ssh -t`),
+makes and verifies the tag `v0.17.3`, and leaves in `dist/` the tarball, the
+single file, `SHA256SUMS`, a detached signature of the tarball and of the
+checksums, and `notes.md`, this version's section of the CHANGELOG. It ends
+by printing the commands that publish, which it does not run:
+
+```sh
+git push origin v0.17.3
+gh release create v0.17.3 dist/wgtraf-0.17.3.tar.gz dist/wgtraf-0.17.3.tar.gz.asc \
+    dist/wgtraf dist/SHA256SUMS dist/SHA256SUMS.asc --title "wgtraf 0.17.3" --notes-file dist/notes.md
+```
+
+The key is the one git would use (`git config user.signingkey`), or
+`KEY=<fingerprint> packaging/release.sh sign`. A tag that exists is never
+made again: `packaging/release.sh files` signs the files of one that is
+there.
 
 `make dist` takes the tarball from the tag with `git archive`, so anybody
 with the repository can make the same bytes and compare the checksum.
+
+### Where the key is not where the pushing is done
+
+The key may live on one machine (SIGNBOX below) and the login to GitHub on
+another. Neither needs what the other has: the commits go to a bare
+repository on the signing machine over SSH, the tag is made in a clone of
+that, and the tag and the files come back the same way.
+
+```sh
+# once, on the signing machine
+git init --bare -b master ~/wgtraf.git
+git clone ~/wgtraf.git ~/wgtraf-release
+git -C ~/wgtraf-release config user.signingkey <fingerprint>
+
+# once, where the repository is worked on
+git remote add signbox ssh://root@SIGNBOX/root/wgtraf.git
+
+# each release
+git push signbox master
+ssh -t root@SIGNBOX 'cd ~/wgtraf-release && git pull -q && packaging/release.sh sign'
+git fetch signbox tag v0.17.3
+scp -r root@SIGNBOX:wgtraf-release/dist .
+git push origin v0.17.3         # and gh release create, as above
+```
+
+For GitHub to show the tag as verified, the public key must be among the
+account's GPG keys (Settings, SSH and GPG keys), and the tagger's e-mail
+address one of the key's.
 
 Then, in a commit after the tag (a tarball cannot hold its own checksum), put
 the tarball's line from `dist/SHA256SUMS` into `sha256sums` in
@@ -56,7 +98,7 @@ One time:
    save the API token from https://copr.fedorainfracloud.org/api/ as
    `~/.config/copr`. The token expires after 180 days.
 2. Install the client: `dnf install copr-cli`, or `pipx install copr-cli`
-   where there is no package.
+   where there is no package (Debian: `apt install pipx` first).
 3. Create the project. It is noarch, so one architecture is enough:
    ```sh
    copr-cli create wgtraf \
@@ -70,8 +112,10 @@ One time:
 For each release, one of the two:
 
 - **While the repository is private**, COPR cannot fetch the tarball, so it
-  is given a source package. `test-build.sh` leaves one in `packaging-out/`,
-  or make it where rpmbuild is installed:
+  is given a source package. `packaging/release.sh srpm` builds one from
+  the tag's tarball in a Fedora container (`test-build.sh`, so the suite runs
+  once more) and leaves it in `packaging-out/`; or make it where rpmbuild is
+  installed:
   ```sh
   rpmbuild -bs packaging/rpm/wgtraf.spec --define "_sourcedir $PWD/dist" --define "_srcrpmdir $PWD/dist"
   copr-cli build wgtraf dist/wgtraf-0.17.3-1.*.src.rpm

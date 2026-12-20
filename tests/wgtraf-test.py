@@ -139,6 +139,7 @@ TMP = tempfile.mkdtemp(prefix="wgtraf-test-")
 D = os.path.join(TMP, "wireguard")
 os.environ["WGTRAF_DIR"] = D
 sysm = wt.run = System()
+REAL_WHICH = shutil.which   # what is really installed here, for the tests that need to know
 wt.shutil.which = lambda name: "/usr/bin/" + name       # qrencode is "installed"
 SAFE = [True]
 wt.trusted_path = lambda path: SAFE[0]                  # and wgtraf itself is somewhere only root can write
@@ -3449,7 +3450,7 @@ if have_screen:
     s = screen(["--theme", "blue"], env_more={"TERM": "vt100"})
     check("display, a terminal with no colours: the theme without is used, and nothing is asked for in colour",
           (0, True, False), (RCODE[0], "│wg0 " in s, bool(re.search(rb"\x1b\[[0-9;]*[34][0-7]m", RAW[0]))))
-    if shutil.which("tic"):
+    if REAL_WHICH("tic"):
         few = os.path.join(TMP, "terminfo")
         os.mkdir(few)
         write(os.path.join(TMP, "few.ti"), "wgtraf-few|xterm with four colour pairs,\n\tpairs#4, use=xterm,\n")
