@@ -4,6 +4,8 @@ wgtraf — Cross-platform WireGuard operations and multi-host management.
 
 One file, Python 3 standard library only, Linux, FreeBSD/OpenBSD support.
 
+Website: <https://wgtraf.net>
+
 - **Manage:** add, remove and configure tunnels and their peers. wgtraf edits
   the ordinary wg-quick files in `/etc/wireguard` and applies changes to a
   running tunnel without restarting it.

@@ -4,8 +4,8 @@ Release:        2%{?dist}
 Summary:        WireGuard tunnel manager and live monitor in the style of iptraf-ng
 
 License:        MIT
-URL:            https://github.com/KevinABauer/wgtraf
-Source0:        %{url}/releases/download/v%{version}/%{name}-%{version}.tar.gz
+URL:            https://wgtraf.net
+Source0:        https://github.com/KevinABauer/wgtraf/releases/download/v%{version}/%{name}-%{version}.tar.gz
 # In 0.18.0's suite two checks ping when the builder may not; gone with the next release.
 Patch0:         wgtraf-0.18.0-ping-test.patch
 

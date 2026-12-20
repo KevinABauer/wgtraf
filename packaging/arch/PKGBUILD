@@ -4,12 +4,12 @@ pkgver=0.18.0
 pkgrel=1
 pkgdesc='WireGuard tunnel manager and live monitor in the style of iptraf-ng'
 arch=('any')
-url='https://github.com/KevinABauer/wgtraf'
+url='https://wgtraf.net'
 license=('MIT')
 depends=('python' 'wireguard-tools' 'iproute2')
 optdepends=('qrencode: QR codes for new peers'
             'openssh: several servers in one screen')
-source=("$url/releases/download/v$pkgver/$pkgname-$pkgver.tar.gz")
+source=("https://github.com/KevinABauer/wgtraf/releases/download/v$pkgver/$pkgname-$pkgver.tar.gz")
 # Not released yet. Zeros match no tarball, so this cannot be built from a download until the
 # released tarball's checksum (dist/SHA256SUMS) is put here, in a commit after the tag.
 sha256sums=('6dbcee795819fc623b054e8088467761edb5913867943b70d76444fabf06ecd8')
