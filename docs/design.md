@@ -734,6 +734,25 @@ with the figures.
 - **No firewall rule was added.** Each end calls the other, so a host that
   lets nothing in (the Linux one, by ufw) links to hosts that do.
 
+## What the first COPR build taught
+
+0.18.0 passed in five package builds here and failed in all five of COPR's.
+The builds here ran as root in a container, where a raw socket pings; COPR
+builds as an ordinary user in a namespace where neither a raw socket nor an
+echo datagram is allowed (`net.ipv4.ping_group_range` is `1 0`). Two checks
+were guarded by a name, `times`, that an unrelated line 700 lines further up
+had since given another meaning. The cure is to ask the question where it is
+needed, and the way to see it again before COPR does:
+
+```sh
+podman run --rm --sysctl "net.ipv4.ping_group_range=1 0" --user 1000 -e HOME=/tmp \
+    -v "$PWD":/w:ro -w /w docker.io/library/python:3.14-slim python -I tests/wgtraf-test.py
+```
+
+(not with `--network host`, which does not let a container have its own
+sysctls). A released tarball is not changed: the spec carries the two-line
+cure as a patch until the next release.
+
 ## What the real kernel taught
 
 Stand-ins for `wg` and `tc` check that wgtraf asks for the right thing; only

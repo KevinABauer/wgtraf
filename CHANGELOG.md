@@ -6,6 +6,14 @@ All notable changes to wgtraf. The format follows
 
 ## [Unreleased]
 
+### Tests
+- **Two checks pinged where the suite may not.** The checks of hosts
+  pinging their peers were to be left out where the process may not ping,
+  but the name that said so had come to mean something else further up the
+  suite, so they ran, and failed, wherever an unprivileged build may not
+  send an echo: COPR's builders. They ask afresh now. 0.18.0's packages
+  carry this as a patch (`0.18.0-2`); the program itself is unchanged.
+
 ## [0.18.0] - 2026-12-21
 
 The first release that runs on three systems: Linux, FreeBSD and OpenBSD.

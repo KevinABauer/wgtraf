@@ -104,15 +104,16 @@ One time:
    copr-cli create wgtraf \
        --chroot fedora-rawhide-x86_64 --chroot fedora-45-x86_64 --chroot fedora-44-x86_64 \
        --chroot epel-9-x86_64 --chroot epel-10-x86_64 \
-       --description "WireGuard tunnel manager and live monitor in the style of iptraf-ng" \
+       --description "wgtraf — Cross-platform WireGuard operations and multi-host management. FreeBSD and OpenBSD cross support with monitoring." \
        --instructions "dnf copr enable kevinabauer/wgtraf && dnf install wgtraf"
    ```
    `copr-cli list-chroots` shows the Fedora releases current on the day.
 
-For each release, one of the two:
+The project exists since 0.18.0. For each release, one of the two:
 
-- **While the repository is private**, COPR cannot fetch the tarball, so it
-  is given a source package. `packaging/release.sh srpm` builds one from
+- **A source package**, which is what was sent for 0.18.0 and what a
+  private repository needs, since COPR cannot fetch its tarball.
+  `packaging/release.sh srpm` builds one from
   the tag's tarball in a Fedora container (`test-build.sh`, so the suite runs
   once more) and leaves it in `packaging-out/`; or make it where rpmbuild is
   installed:
@@ -120,10 +121,10 @@ For each release, one of the two:
   rpmbuild -bs packaging/rpm/wgtraf.spec --define "_sourcedir $PWD/dist" --define "_srcrpmdir $PWD/dist"
   copr-cli build wgtraf dist/wgtraf-0.18.0-1.*.src.rpm
   ```
-  Whatever is built in COPR is public, the source package included, and the
-  package's `URL` then points at a repository visitors cannot open.
-- **Once the repository is public** and the release is published (not a
-  draft), COPR fetches the tarball named in the spec by itself:
+  Whatever is built in COPR is public, the source package included.
+- **The spec alone**, now that the repository is public: once the release
+  is published (not a draft), COPR fetches the tarball named in the spec by
+  itself:
   ```sh
   copr-cli build wgtraf packaging/rpm/wgtraf.spec
   ```

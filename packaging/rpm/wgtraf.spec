@@ -1,11 +1,13 @@
 Name:           wgtraf
 Version:        0.18.0
-Release:        1%{?dist}
+Release:        2%{?dist}
 Summary:        WireGuard tunnel manager and live monitor in the style of iptraf-ng
 
 License:        MIT
 URL:            https://github.com/KevinABauer/wgtraf
 Source0:        %{url}/releases/download/v%{version}/%{name}-%{version}.tar.gz
+# In 0.18.0's suite two checks ping when the builder may not; gone with the next release.
+Patch0:         wgtraf-0.18.0-ping-test.patch
 
 BuildArch:      noarch
 BuildRequires:  make
@@ -34,7 +36,7 @@ It is a single Python 3 script with no dependencies beyond the standard
 library, wireguard-tools and iproute.
 
 %prep
-%autosetup
+%autosetup -p1
 
 %build
 # A single Python script: nothing to build.
@@ -57,5 +59,8 @@ sed -i '1s|^#!.*|#!/usr/bin/python3|' %{buildroot}%{_bindir}/wgtraf
 %{_unitdir}/wgtraf-watch.service
 
 %changelog
+* Mon Dec 21 2026 Kevin Bauer <kevin@bauer.jp> - 0.18.0-2
+- The suite's two checks that ping are left out where the builder may not ping
+
 * Mon Dec 21 2026 Kevin Bauer <kevin@bauer.jp> - 0.18.0-1
 - Initial package

@@ -56,6 +56,7 @@ build_fedora() {
 set -e
 dnf -y -q install rpm-build rpmlint make python3 systemd-rpm-macros procps-ng >/dev/null
 mkdir -p ~/rpmbuild/SOURCES && cp /w/wgtraf-$V.tar.gz ~/rpmbuild/SOURCES/
+cp /w/packaging/rpm/*.patch ~/rpmbuild/SOURCES/ 2>/dev/null || true
 rpmbuild -ba /w/packaging/rpm/wgtraf.spec > /out/rpm-build.log 2>&1 || { tail -30 /out/rpm-build.log; exit 1; }
 grep -E "passed, [0-9]+ failed" /out/rpm-build.log | tail -1
 cp ~/rpmbuild/RPMS/noarch/*.rpm ~/rpmbuild/SRPMS/*.rpm /out/
@@ -73,6 +74,7 @@ build_el() { # RELEASE
 set -e
 dnf -y -q install rpm-build make python3 systemd-rpm-macros procps-ng >/dev/null
 mkdir -p ~/rpmbuild/SOURCES && cp /w/wgtraf-$V.tar.gz ~/rpmbuild/SOURCES/
+cp /w/packaging/rpm/*.patch ~/rpmbuild/SOURCES/ 2>/dev/null || true
 rpmbuild -ba /w/packaging/rpm/wgtraf.spec > /out/el-build.log 2>&1 || { tail -30 /out/el-build.log; exit 1; }
 grep -E "passed, [0-9]+ failed" /out/el-build.log | tail -1
 ls ~/rpmbuild/RPMS/noarch/

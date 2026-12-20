@@ -1,0 +1,21 @@
+diff --git a/tests/wgtraf-test.py b/tests/wgtraf-test.py
+index b26042d..85d4941 100755
+--- a/tests/wgtraf-test.py
++++ b/tests/wgtraf-test.py
+@@ -3729,9 +3729,14 @@ WG_FAKE="$HOSTS/$host" WGTRAF_DIR="$HOSTS/$host/wireguard" exec sh -c "$*"
+     rc, out, err = far_run("status", "--host", "osaka,evil", "--seconds", "0")
+     check("hosts: escape sequences in what a host says do not reach the terminal",
+           (True, False, False), ("evil: [2J[31mowned" in err, "\x1b" in err + out, "\x07" in err + out))
+-    if times is not None and not LOOP_WIDE:
++    # Asked afresh, and of the real ping: 'times' has meant something else since, and a host may
++    # ping without being root (or may not, as in a package builder's own user and namespace).
++    may_ping = REAL_PING("127.9.0.2", 2, 0.2) if LOOP_WIDE else None
++    if not LOOP_WIDE:
+         print("skip  hosts pinging their peers on the loopback: only 127.0.0.1 answers here")
+-    elif times is not None:
++    elif not may_ping:
++        print("skip  hosts pinging their peers on the loopback: this process may not ping")
++    else:
+         rc, out, err = far_run("status", "--host", "osaka", "--ping", "--seconds", "2.5", "--json")
+         pings = [p["ping"] for p in json.loads(out)["tunnels"][0]["peers"]] if rc == 0 else []
+         check("hosts: --ping has each host ping its own peers (here on the loopback) and report, in "

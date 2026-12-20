@@ -52,10 +52,10 @@ with podman and about 2 GB free for images; they are not kept.
 
 Last release: v0.18.0, the first with a signed tag (tag, tarball, single
 file, checksums and their signatures on GitHub). `SUBMIT.md` has the steps
-for the signed tag, the release and COPR. The repository is
-private, so the spec and the PKGBUILD cannot fetch the tarball by themselves
-yet: `test-build.sh` is given it directly, and COPR is given a source
-package.
+for the signed tag, the release and COPR. The repository is public, so the
+spec and the PKGBUILD fetch the release's tarball by themselves. RPMs for
+Fedora and for RHEL 9 and 10 with EPEL are built in COPR:
+`dnf copr enable kevinabauer/wgtraf && dnf install wgtraf`.
 
 Built and install-tested at 0.18.0, from a tarball of the commit, with
 `test-build.sh` on Debian 13 with podman 5.4: Fedora 45 (rpmlint: only
