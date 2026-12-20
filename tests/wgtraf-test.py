@@ -64,6 +64,10 @@ class System:
         self.running = {}       # what 'wg show TUNNEL fwmark' and the like say: {(tunnel, what): value}
         self.fail = None        # the start of a command that is to fail
         self.routes = {}        # what 'ip route show exact NET' says: {net: text}
+        self.rc = {}            # FreeBSD's rc.conf, as sysrc reads and writes it
+        self.netstat = ""       # FreeBSD: what 'netstat -rn' prints
+        self.sysctl = {}        # FreeBSD: what 'sysctl -n NAME' says
+        self.pf = ""            # FreeBSD: what 'pfctl -s info' says
 
     def __call__(self, argv, mutate=False, check=True, stdin=None):
         if mutate and wt.DRY:
@@ -79,6 +83,21 @@ class System:
             return 0, " ".join(sorted(self.up)) + "\n"
         if argv[0] == "ip" and "exact" in argv:
             return 0, self.routes.get(argv[argv.index("exact") + 1], "")
+        if argv[0] == "sysrc":
+            if argv[1] == "-n":
+                return (0, self.rc[argv[2]] + "\n") if argv[2] in self.rc else (1, "")
+            name, _, value = argv[1].partition("=")
+            self.rc[name] = value
+            return 0, ""
+        if argv[0] == "netstat":
+            return 0, self.netstat
+        if argv[0] == "sysctl" and argv[1] == "-n":
+            return (0, self.sysctl[argv[2]] + "\n") if argv[2] in self.sysctl else (1, "")
+        if argv[0] == "pfctl":
+            return (0, self.pf) if self.pf else (1, "")
+        if argv[:3] == ["route", "-n", "get"]:
+            return 0, "   route to: %s\ndestination: 10.0.0.0\n  interface: %s\n      flags: <UP,DONE>\n" % (
+                argv[-1], self.route_dev)
         if argv[:4] == ["wg", "show", "all", "dump"]:
             return 0, self.dump
         if argv[0] == "timedatectl":
@@ -111,6 +130,8 @@ class System:
         calls, self.calls = self.calls, []
         return [" ".join(c) for c in calls if c[:2] != ["wg", "show"] and c[0] != "timedatectl"
                 and c[:3] != ["ip", "-o", "route"] and not (c[0] == "ip" and "exact" in c)
+                and c[:2] != ["sysrc", "-n"] and c[0] not in ("netstat", "pfctl")
+                and c[:2] != ["sysctl", "-n"] and c[:3] != ["route", "-n", "get"]
                 and c[:2] not in (["systemctl", "is-enabled"], ["systemctl", "is-active"])]
 
 
@@ -2706,6 +2727,165 @@ else:
 fresh(BASE)
 sysm.up.discard("wgr1")
 sysm.running, sysm.fail, sysm.dump = {}, None, ""
+
+# ------------------------------------------------------------- FreeBSD
+
+FB = os.path.join(TMP, "freebsd")
+os.mkdir(FB)
+linux_os, linux_dir = wt.OS, wt.DEFAULT_DIR
+wt.OS = wt.FreeBSD()
+wt.DEFAULT_DIR = FB              # the directory rc.conf's service reads: pretend the test directory is it
+linux_state = (set(sysm.up), dict(sysm.running), sysm.fail, sysm.dump, dict(sysm.routes))
+sysm.up, sysm.running, sysm.fail, sysm.dump, sysm.routes, sysm.rc = set(), {}, None, "", {}, {}
+sysm.take()
+
+
+def fwg(*argv):
+    return wg(*(argv + ("--dir", FB)))
+
+
+def fconf(name="wg0"):
+    return wt.Conf.parse(read(os.path.join(FB, name + ".conf")))
+
+
+check("FreeBSD: the files are where its wireguard-tools keeps them, and it says what it does not do yet",
+      ("/usr/local/etc/wireguard", False, False, "FreeBSD"),
+      (wt.FreeBSD.conf_dir, wt.OS.can_shape, wt.OS.can_nat, wt.OS.name))
+rc, out, err = fwg("add", "wg0", "--address", "10.60.0.1/24", "--endpoint", "vpn.example.com", "--boot", "--up")
+check("FreeBSD, add --boot --up: the tunnel is named in rc.conf and the service switched on; it is brought "
+      "up by wg-quick, and nothing is asked of systemd",
+      (0, "wg0", "YES", ["sysrc wireguard_interfaces=wg0", "sysrc wireguard_enable=YES", "wg-quick up wg0"]),
+      (rc, sysm.rc.get("wireguard_interfaces"), sysm.rc.get("wireguard_enable"), sysm.take()))
+fwg("add", "wg1", "--address", "10.61.0.1/24", "--boot")
+rc, out, err = fwg("list")
+check("FreeBSD: a second tunnel is added to the list in rc.conf, not put in place of the first; list shows both "
+      "as starting at boot",
+      ("wg0 wg1", 2), (sysm.rc.get("wireguard_interfaces"), len([x for x in out.split("\n") if " yes " in x])))
+sysm.take()
+rc, out, err = fwg("disable", "wg1")
+check("FreeBSD, disable: that tunnel alone leaves the list", (0, "wg0", ["sysrc wireguard_interfaces=wg0"]),
+      (rc, sysm.rc.get("wireguard_interfaces"), sysm.take()))
+sysm.rc["wireguard_enable"] = "NO"
+rc, out, err = fwg("list")
+check("FreeBSD: a tunnel in the list does not start at boot while the service is switched off", 0,
+      len([x for x in out.split("\n") if " yes " in x]))
+sysm.rc["wireguard_enable"] = "YES"
+rc, out, err = fwg("suspend", "wg0")
+check("FreeBSD, suspend TUNNEL: down by wg-quick, and out of rc.conf's list",
+      (0, "boot", ["wg-quick down wg0", "sysrc wireguard_interfaces="]),
+      (rc, fconf().interface.cget("Suspended"), sysm.take()))
+rc, out, err = fwg("resume", "wg0")
+check("FreeBSD, resume TUNNEL: in the list again, and up",
+      ["sysrc wireguard_interfaces=wg0", "sysrc wireguard_enable=YES", "wg-quick up wg0"], sysm.take())
+rc, out, err = wg("enable", "wg0", "--dir", os.path.join(TMP, "elsewhere"))
+rc2, out2, err2 = wg("add", "wgz", "--address", "10.62.0.1/24", "--boot", "--dir", os.path.join(TMP, "elsewhere"))
+check("FreeBSD: starting at boot is only for the directory the service reads, and it is named for what it is",
+      (1, True, False, 1, True),
+      (rc, "the wireguard service of rc.conf" in err or "no tunnel" in err, "systemd" in err + err2, rc2,
+       "the wireguard service of rc.conf" in err2))
+
+# routes
+rc, out, err = fwg("peer", "add", "wg0", "site", "--public-key", RP[1], "--allowed-ips", "10.60.0.2/32,192.168.70.0/24")
+fb_calls = sysm.take()
+check("FreeBSD, peer add: a network behind the peer gets its route by route(8), into the tunnel",
+      (0, True, False),
+      (rc, "route -q -n add -inet 192.168.70.0/24 -interface wg0" in fb_calls, any(x.startswith("ip ") for x in fb_calls)))
+rc, out, err = fwg("peer", "set", "wg0", "site", "--allowed-ips", "10.60.0.2/32,fd70::/64")
+fb_calls = sysm.take()
+check("FreeBSD, peer set: the old network's route is taken away and the new one's, here IPv6, added",
+      (True, True), ("route -q -n delete -inet 192.168.70.0/24 -interface wg0" in fb_calls,
+                     "route -q -n add -inet6 fd70::/64 -interface wg0" in fb_calls))
+sysm.netstat = ("Routing tables\n\nInternet:\nDestination        Gateway            Flags     Netif Expire\n"
+                "default            203.0.113.1        UGS      vtnet0\n"
+                "10.60.0.0/24       link#3             U           wg0\n"
+                "192.168.80.0/24    link#1             U        vtnet0\n"
+                "192.168.81.0/24    link#3             U           wg0\n"
+                "192.168.82.9       link#1             UH       vtnet0\n")
+net = ipaddress.ip_network
+check("FreeBSD: who already has a route to a network is read from netstat: another interface is in the way, "
+      "the tunnel itself is not, a network nobody has is free; one address is found without its /32",
+      ("vtnet0", None, None, "vtnet0", "vtnet0"),
+      (wt.route_owner(net("192.168.80.0/24"), "wg0"), wt.route_owner(net("192.168.81.0/24"), "wg0"),
+       wt.route_owner(net("192.168.83.0/24"), "wg0"), wt.route_owner(net("192.168.82.9/32"), "wg0"),
+       wt.route_owner(net("0.0.0.0/0"), "wg0")))
+rc, out, err = fwg("peer", "add", "wg0", "lan", "--public-key", RP[2], "--allowed-ips", "192.168.80.0/24")
+fb_calls = sysm.take()
+rc2, out2, err2 = fwg("check", "wg0")
+check("FreeBSD: a network another interface already has a route to is left to it and said, by the change and "
+      "by check", (0, False, True, True),
+      (rc, any("192.168.80.0/24" in x for x in fb_calls), "192.168.80.0/24 already has a route by vtnet0" in out,
+       "192.168.80.0/24, an AllowedIP of lan, already has a route by vtnet0" in out2))
+sysm.netstat = ""
+
+# what is not done yet is refused in words, fb_before anything is written
+fb_before = read(os.path.join(FB, "wg0.conf"))
+rc, out, err = fwg("peer", "set", "wg0", "site", "--limit", "10M")
+rc2, out2, err2 = fwg("peer", "set", "wg0", "site", "--quota", "50G")
+rc3, out3, err3 = fwg("peer", "set", "wg0", "site", "--quota", "50G", "--over", "suspend")
+check("FreeBSD: a rate limit, and a quota that would hold to a rate, are refused in words and nothing is "
+      "written; a quota that suspends is taken",
+      (1, True, 1, True, 0, "50G/month", "suspend"),
+      (rc, "not done on FreeBSD yet" in err, rc2, "--over suspend" in err2, rc3,
+       fconf().find_peer("site").cget("Quota"), fconf().find_peer("site").cget("Over")))
+rc, out, err = fwg("add", "wgn", "--address", "10.63.0.1/24", "--nat")
+rc2, out2, err2 = fwg("set", "wg0", "--nat", "on")
+check("FreeBSD: --nat is refused in words, at add and at set, and no tunnel is made for it",
+      (1, True, False, 1), (rc, "--nat is not done on FreeBSD yet" in err,
+                            os.path.exists(os.path.join(FB, "wgn.conf")), rc2))
+
+# a file brought from Linux: a quota that says "a rate", and a limit
+fb_conf = fconf()
+fb_conf.find_peer("site").cset("Over", "2M")
+fb_conf.find_peer("lan").cset("Limit", "10M/5M")
+write(os.path.join(FB, "wg0.conf"), fb_conf.text())
+sysm.dump = "\t".join(["wg0", "x", RP[0], "51820", "off"]) + "\n" + "\n".join(
+    "\t".join(["wg0", RP[i], "(none)", "198.51.100.7:4000", "10.60.0.%d/32" % i, str(int(time.time()) - 5),
+               str(60 * 2 ** 30), "0", "off"]) for i in (1, 2)) + "\n"
+write(os.path.join(FB, ".wgtraf-usage.json"), json.dumps(
+    {"wg0/" + RP[1]: {"used": 60 * 2 ** 30, "all": 60 * 2 ** 30, "period": MONTH, "warned": 95, "rx": 60 * 2 ** 30, "tx": 0}}))
+sysm.take()
+
+# check and doctor
+sysm.sysctl = {"net.inet.ip.forwarding": "0", "net.inet6.ip6.forwarding": "1"}
+rc, out, err = fwg("check", "wg0")
+check("FreeBSD, check: forwarding is read from sysctl", (True, False),
+      ("IPv4 forwarding is off" in out, "IPv6 forwarding is off" in out))
+sysm.sysctl = {"net.inet.ip.forwarding": "1"}
+sysm.pf = "Status: Enabled for 3 days 02:11:07           Debug: Urgent\n"
+sysm.route_dev = "vtnet0"
+keep_ping = wt.ping
+wt.ping = lambda host, *a, **k: []
+rc, out, err = fwg("doctor", "wg0")
+rc2, out2, err2 = fwg("doctor", "wg0", "site")
+wt.ping = keep_ping
+check("FreeBSD, doctor: pf is spoken of where ufw would be, nothing is asked of timedatectl, and where a "
+      "peer's packets leave is read from route(8)",
+      (True, False, False, True),
+      ("pf is on, and wgtraf does not read its rules" in out, "ufw" in out, "clock" in out,
+       "leave by vtnet0, not wg0" in out2))
+sysm.route_dev, sysm.pf, sysm.sysctl = "wg0", "", {}
+
+
+rc, out, err = fwg("due")
+fb_calls = sysm.take()
+site = fconf().find_peer("site")
+check("FreeBSD: a peer over a quota whose file says to hold it to a rate is suspended instead, and told why: "
+      "a quota nothing enforces would be none",
+      (True, "quota", True, False),
+      (site.suspended, site.cget("Held"), "cannot be held to a rate on FreeBSD yet" in out,
+       any(x.startswith("tc ") for x in fb_calls)))
+rc, out, err = fwg("apply", "wg0")
+check("FreeBSD: a rate in a file is said not to be in place, and no tc is asked for", (0, True, False),
+      (rc, "not put in place on FreeBSD yet" in out, any(x.startswith("tc ") for x in sysm.take())))
+rc, out, err = fwg("limits", "wg0", "--show")
+check("FreeBSD, limits --show: says so too", (0, True), (rc, "no rate limits are put in place on FreeBSD yet" in out))
+
+wt.OS, wt.DEFAULT_DIR = linux_os, linux_dir
+sysm.up, sysm.running, sysm.fail, sysm.dump, sysm.routes = linux_state
+sysm.rc = {}
+sysm.take()
+check("the kernel's receive time is asked for by the number this system gives it", True,
+      wt.SO_TIMESTAMP == getattr(socket, "SO_TIMESTAMP", 0x400 if "bsd" in sys.platform else 29))
 
 # ------------------------------------------------- the manual page
 

@@ -565,6 +565,54 @@ looser would hand one person's count to another after a remove and an add.
   (`"red/blue"`: red where there are eight colours, the theme's blue where
   203 is to be had for the letters).
 
+## Other systems: FreeBSD (begun, not yet run there)
+
+wgtraf talks to `wg`, `wg-quick` and the tunnel files, which FreeBSD has as
+Linux does (kernel WireGuard since 13.2, the wireguard-tools package). What
+is not the same sits behind one object, `OS`: a `Linux` class holding what
+used to be spread over twenty call sites, and a `FreeBSD` class that
+overrides where it must. Tests swap `wt.OS` and play `sysrc`, `route`,
+`netstat`, `sysctl` and `pfctl`.
+
+| | Linux | FreeBSD |
+| --- | --- | --- |
+| tunnel files | `/etc/wireguard` | `/usr/local/etc/wireguard` |
+| at boot | `systemctl enable wg-quick@X` | `sysrc wireguard_interfaces=...`, `wireguard_enable=YES` |
+| up, down | through systemd where enabled, else wg-quick | wg-quick |
+| routes | `ip route replace/del/show exact` | `route -q -n add/delete`, `netstat -rn` |
+| forwarding | `/proc/sys/net/...` | `sysctl net.inet.ip.forwarding` |
+| doctor's firewall | ufw's rules | pf: only that it is on |
+| doctor's clock | `timedatectl` | not asked |
+| rate limits | tc policers | refused (to be dummynet) |
+| NAT | nftables table per tunnel | refused (to be pf) |
+
+Decisions:
+
+- **Refuse, never half do.** `--limit`, a quota whose `Over` is a rate, and
+  `--nat` fail before anything is written. A file brought from Linux that
+  already says them is not rejected: a peer over a quota that says "a rate"
+  is suspended instead and told why (a quota nothing enforces is none), and
+  a `# Limit` is said not to be in place at every apply.
+- **The whole list is written to rc.conf**, read first and set again, not
+  appended to with `sysrc +=`.
+- **No metric.** Linux tells two routes to one network apart by metric;
+  FreeBSD's table has one route per destination and FIB, so any route by
+  another interface is in the way.
+
+To settle on a real machine, each by asking it and not the documentation:
+
+1. `wg syncconf` on the FreeBSD kernel: does it reset the port and the key
+   as on Linux, and does it leave a preshared key (`sync_text`, `drop_psks`)?
+   Is there a firewall mark at all?
+2. The names in rc.conf and whether `service wireguard` can start one
+   tunnel, so that `up` could go through it as it does through systemd.
+3. What its wg-quick does with a route that exists, and with `Table`.
+4. `netstat -rn`: the columns, a host route's form, IPv6 with a scope.
+5. Ping: the raw socket, `SO_TIMESTAMP`'s number and the size of its time.
+6. The display: curses from the packaged Python, the terminal types.
+7. A live test: a VNET jail and an epair where Linux uses a namespace.
+8. Then rate limits on dummynet and NAT on pf, each measured as on Linux.
+
 ## What the real kernel taught
 
 Stand-ins for `wg` and `tc` check that wgtraf asks for the right thing; only
