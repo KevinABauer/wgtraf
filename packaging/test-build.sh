@@ -113,7 +113,13 @@ echo "--- autopkgtest"
 apt-get install -y -qq --no-install-recommends autopkgtest >/dev/null 2>&1
 cd /b && autopkgtest ./wgtraf_*_all.deb ./wgtraf-$V -- null > /out/deb-autopkgtest.log 2>&1 ||
   { tail -30 /out/deb-autopkgtest.log; exit 1; }
-grep -E "^offline +PASS|passed, [0-9]+ failed" /out/deb-autopkgtest.log | tail -2'
+grep -E "^offline +PASS|passed, [0-9]+ failed" /out/deb-autopkgtest.log | tail -2
+# Last, since it makes the .dsc anew: the source-only upload, unsigned, as debsign and dput are given it.
+echo "--- source-only upload"
+mkdir /out/deb-source && (cd /b/wgtraf-$V && dpkg-buildpackage -S -sa -us -uc -d > /out/deb-source-build.log 2>&1) &&
+  lintian -I --pedantic --profile debian /b/wgtraf_*_source.changes 2>&1 | tee /out/deb-source-lint.txt &&
+  cp /b/wgtraf_*.orig.tar.gz /b/wgtraf_*.debian.tar.* /b/wgtraf_*.dsc /b/wgtraf_*_source.changes /b/wgtraf_*_source.buildinfo /out/deb-source/ &&
+  ls /out/deb-source'
 }
 
 build_arch() {

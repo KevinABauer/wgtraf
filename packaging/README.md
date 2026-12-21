@@ -1,15 +1,18 @@
 # Packaging
 
-For the maintainer. Three packages are described here, all built from the
-release tarball `wgtraf-X.Y.Z.tar.gz` (`make dist`, from the tag `vX.Y.Z`):
+For the maintainer. Five packages are described here. The first three are
+built from the release tarball `wgtraf-X.Y.Z.tar.gz` (`make dist`, from the
+tag `vX.Y.Z`); the two ports fetch GitHub's own tarball of the tag:
 
 | | File | Installs |
 | --- | --- | --- |
 | RPM (Fedora, EPEL, openSUSE) | `packaging/rpm/wgtraf.spec` | `/usr/bin/wgtraf`, the man page, the three systemd units |
 | Debian, Ubuntu | `debian/` at the top of the repository | the same |
 | Arch | `packaging/arch/PKGBUILD` | the same |
+| FreeBSD | `packaging/freebsd/net-mgmt/wgtraf` | `/usr/local/bin/wgtraf`, the man page, the documents |
+| OpenBSD | `packaging/openbsd/net/wgtraf` | the same, and a `pkg-readme` |
 
-All three depend on Python 3, wireguard-tools and iproute, and recommend
+The first three depend on Python 3, wireguard-tools and iproute, and recommend
 qrencode (QR codes for new peers) and an SSH client (`--host`). They run the
 whole offline test suite at build time. The systemd units are installed but
 not enabled: `wgtraf-due.timer` is the one most installations want
@@ -47,17 +50,38 @@ with podman and about 2 GB free for images; they are not kept.
   download. `test-build.sh` leaves the check out for that case only.
 - `debian/` is left out of the tarball (`export-ignore`), as Debian takes it
   from the repository.
+- The two ports name a release and the checksum of GitHub's tarball of its
+  tag, so they too move in a commit after the tag: `DISTVERSION` and
+  `make makesum` on FreeBSD, `GH_TAGNAME` and `make makesum` on OpenBSD.
+  Until then they are for the release before.
+
+## The ports
+
+Each is tried on its own system, in that system's ports tree:
+
+```sh
+# FreeBSD: copy packaging/freebsd/net-mgmt/wgtraf to /usr/ports/net-mgmt/wgtraf
+make makesum && portlint -AC && make stage-qa check-plist test package
+
+# OpenBSD: copy packaging/openbsd/net/wgtraf to /usr/ports/net/wgtraf
+make makesum && make package && make test && /usr/ports/infrastructure/bin/portcheck
+```
+
+`make test` is the whole suite. Neither port installs a service: starting
+tunnels at boot is `rc.conf` on FreeBSD and `/etc/rc.local` on OpenBSD, which
+wgtraf writes itself, and `wgtraf due` is a cron line the package's message
+gives.
 
 ## Status
 
-Last release: v0.18.1. Tags are signed since v0.18.0 (tag, tarball, single
+Last release: v0.18.2. Tags are signed since v0.18.0 (tag, tarball, single
 file, checksums and their signatures on GitHub). `SUBMIT.md` has the steps
 for the signed tag, the release and COPR. The repository is public, so the
 spec and the PKGBUILD fetch the release's tarball by themselves. RPMs for
 Fedora and for RHEL 9 and 10 with EPEL are built in COPR:
 `dnf copr enable kevinabauer/wgtraf && dnf install wgtraf`.
 
-Built and install-tested at 0.18.1, from a tarball of the commit, with
+Built and install-tested at 0.18.2, from a tarball of the commit, with
 `test-build.sh` on Debian 13 with podman 5.4: Fedora 45 (rpmlint: only
 spelling complaints about names), AlmaLinux 9 and 10 for the `epel-9` and
 `epel-10` chroots, Debian unstable, and Arch (namcap: the usual notes about

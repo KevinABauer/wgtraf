@@ -6,6 +6,21 @@ All notable changes to wgtraf. The format follows
 
 ## [Unreleased]
 
+## [0.18.2] - 2026-12-21
+
+No change to the program: where it can be had from.
+
+### Packaging
+- **A FreeBSD port** (`packaging/freebsd/net-mgmt/wgtraf`) and **an OpenBSD
+  port** (`packaging/openbsd/net/wgtraf`), each built, checked by its
+  system's own tools (portlint and the staging checks; portcheck), installed
+  and run on that system, with the test suite as its test target. They
+  install the program, its manual page and the documents, and say after
+  installing what differs on that system and the cron line `due` needs.
+- **Debian:** the package's one-line description is the one its bug has,
+  and the changelog closes that bug; `lintian -I --pedantic` has nothing
+  left to say. `test-build.sh` also makes the source-only upload.
+
 ## [0.18.1] - 2026-12-21
 
 ### Security

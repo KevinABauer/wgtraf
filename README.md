@@ -16,7 +16,7 @@ Website: <https://wgtraf.net>
   tunnel.
 
 ```
- wgtraf 0.18.1  WireGuard tunnels                                                   replay  10:14:50
+ wgtraf 0.18.2  WireGuard tunnels                                                   replay  10:14:50
 ┌─ Overall flow ───────────────────────────────────────────────────────────────────────────────────┐
 │Rx now               31.9 Mb/s   Rx history, full scale 44.2 Mb/s                                 │
 │Tx now               14.0 Mb/s      ## ###   ##       #     # #   #  #  #     ####      #    #  # │
@@ -95,7 +95,8 @@ install -m 644 docs/wgtraf.1 /usr/local/share/man/man1/wgtraf.1
 echo '* * * * * root /usr/local/bin/wgtraf due -q' > /etc/cron.d/wgtraf     # expiry, quotas, timed suspensions
 ```
 
-(The Makefile is for GNU make and GNU install.) What is different there:
+(The Makefile is for GNU make and GNU install.) A port that does the same
+is in `packaging/freebsd/net-mgmt/wgtraf`. What is different there:
 
 - The tunnel files are in `/usr/local/etc/wireguard`.
 - `--boot`, `enable` and `disable` keep `wireguard_interfaces` and
@@ -120,7 +121,7 @@ install -m 644 docs/wgtraf.1 /usr/local/man/man1/wgtraf.1 && makewhatis /usr/loc
 (crontab -l 2>/dev/null; echo '* * * * * /usr/local/bin/wgtraf due -q') | crontab -   # expiry, quotas, timed suspensions
 ```
 
-What is different there:
+A port is in `packaging/openbsd/net/wgtraf`. What is different there:
 
 - The tunnel files are in `/etc/wireguard`, as on Linux.
 - **A tunnel's name is not its interface's.** OpenBSD cannot rename an

@@ -1,0 +1,10 @@
+wgtraf adds, removes and configures WireGuard tunnels and their peers,
+working on the ordinary wg-quick files, and shows them on a full-screen
+terminal display in the style of iptraf-ng: every tunnel and peer with its
+endpoint, latest handshake, throughput and state, a live list of events,
+the overall flow, and the top users.
+
+Peers and tunnels can be suspended and resumed, given expiry dates and
+traffic quotas, and several servers can be watched on one screen over SSH.
+It is a single Python 3 script with no dependencies beyond the standard
+library.

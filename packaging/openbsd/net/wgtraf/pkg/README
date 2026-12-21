@@ -1,0 +1,25 @@
++-------------------------------------------------------------------------------
+| Running ${PKGSTEM} on OpenBSD
++-------------------------------------------------------------------------------
+
+wgtraf keeps the tunnel files in /etc/wireguard, where wg-quick reads them.
+A tunnel runs on the first free wgN interface, with its name in the
+interface's description; wgtraf calls it by its name everywhere.
+
+Starting at boot
+================
+"wgtraf enable TUNNEL" (or --boot) adds one line for the tunnel to
+/etc/rc.local, and "wgtraf disable TUNNEL" takes it out. No other line of
+that file is touched.
+
+Expiry, quotas and timed suspensions
+====================================
+These need "wgtraf due" run every minute, for example with this line in
+root's crontab (crontab -e):
+
+  * * * * * ${TRUEPREFIX}/bin/wgtraf due -q
+
+Not available on OpenBSD yet
+============================
+Rate limits, a quota that holds a peer to a rate, and NAT are refused with a
+message. For QR codes of new peers' configurations, install libqrencode.

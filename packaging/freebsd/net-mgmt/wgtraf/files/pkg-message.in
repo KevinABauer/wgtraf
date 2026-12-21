@@ -1,0 +1,16 @@
+[
+{ type: install
+  message: <<EOM
+wgtraf keeps the tunnel files in %%LOCALBASE%%/etc/wireguard, where wg-quick
+reads them.
+
+Expiry dates, quotas and timed suspensions need "wgtraf due" run every
+minute, for example with this line in root's crontab (crontab -e):
+
+  * * * * * %%PREFIX%%/bin/wgtraf due -q
+
+Rate limits, a quota that holds a peer to a rate, and NAT are not available
+on FreeBSD yet; wgtraf refuses them with a message. "man wgtraf" has the rest.
+EOM
+}
+]

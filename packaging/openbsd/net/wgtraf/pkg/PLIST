@@ -1,0 +1,7 @@
+bin/wgtraf
+@man man/man1/wgtraf.1
+share/doc/pkg-readmes/${PKGSTEM}
+share/doc/wgtraf/
+share/doc/wgtraf/CHANGELOG.md
+share/doc/wgtraf/README.md
+share/doc/wgtraf/design.md

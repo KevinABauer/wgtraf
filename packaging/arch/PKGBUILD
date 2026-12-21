@@ -1,6 +1,6 @@
 # Maintainer: Kevin Bauer <kevin at bauer dot jp>
 pkgname=wgtraf
-pkgver=0.18.1
+pkgver=0.18.2
 pkgrel=1
 pkgdesc='WireGuard tunnel manager and live monitor in the style of iptraf-ng'
 arch=('any')
@@ -12,7 +12,7 @@ optdepends=('qrencode: QR codes for new peers'
 source=("https://github.com/KevinABauer/wgtraf/releases/download/v$pkgver/$pkgname-$pkgver.tar.gz")
 # The released tarball's checksum (dist/SHA256SUMS), put here in a commit after the tag. Until
 # then it is zeros, which match no tarball: a version not yet released cannot be built from a download.
-sha256sums=('64719ac024f9bdeb6c370b3d84e8d524c7df5cdbedae4dfdcf650e17e96a6dd1')
+sha256sums=('0000000000000000000000000000000000000000000000000000000000000000')
 
 check() {
   cd "$pkgname-$pkgver"
